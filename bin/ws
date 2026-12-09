@@ -1,0 +1,118 @@
+#!/usr/bin/env nu
+
+# Standalone CLI wrapper around the Nushell-native `ws` module.
+use ../ws
+
+def emit [data: any, --json] {
+    if $json {
+        $data | to json --raw
+    } else {
+        $data
+    }
+}
+
+# Workspace manager (`ws` / `workspace`).
+def main [] {
+    help main
+}
+
+# List discovered workspaces across configured groups and pins.
+def "main list" [
+    --group (-g): string  # Filter by configured group name
+    --kind (-k): string   # Filter by kind (default, repo, worktree)
+    --json                # Output compact JSON
+] {
+    emit (ws list --group=$group --kind=$kind) --json=$json
+}
+
+# Inspect a single workspace and its explicit children.
+def "main info" [
+    target?: string  # Path, group/name, or unique workspace name (defaults to PWD)
+    --json           # Output compact JSON
+] {
+    emit (ws info $target) --json=$json
+}
+
+# Resolve a workspace target to its canonical path.
+def "main path" [
+    target?: string  # Path, group/name, or unique workspace name
+] {
+    ws path $target
+}
+
+# Create a new default (or git repo) workspace directory.
+def "main create" [
+    name_or_path: string  # Directory name (with --group) or path
+    --group (-g): string  # Create inside a configured group directory
+    --git                 # Initialize a git repository
+    --json                # Output compact JSON
+] {
+    emit (ws create $name_or_path --group=$group --git=$git) --json=$json
+}
+
+# Create a linked git worktree, copy .worktreeinclude, and optionally attach to a parent workspace.
+def "main worktree add" [
+    branch: string         # Branch name to check out or create
+    --repo (-r): string    # Source repository target (defaults to PWD)
+    --base (-b): string    # Base ref for new branches
+    --dest (-d): path      # Explicit destination directory
+    --parent (-p): string  # Parent workspace to place worktree inside and register as owned child
+    --json                 # Output compact JSON
+] {
+    emit (ws worktree add $branch --repo=$repo --base=$base --dest=$dest --parent=$parent) --json=$json
+}
+
+# Remove a linked git worktree while keeping its git branch.
+def "main worktree rm" [
+    target?: string  # Worktree target (defaults to PWD)
+    --force (-f)     # Remove even with uncommitted changes
+    --json           # Output compact JSON
+] {
+    emit (ws worktree rm $target --force=$force) --json=$json
+}
+
+# Attach an existing directory as a child of a parent workspace (.ws.toml).
+def "main child add" [
+    target: string         # Child workspace target
+    --parent (-p): string  # Parent workspace target (defaults to PWD)
+    --owned                # Mark child as owned by parent workspace
+    --json                 # Output compact JSON
+] {
+    emit (ws child add $target --parent=$parent --owned=$owned) --json=$json
+}
+
+# Detach a child from a parent workspace (and optionally delete if owned).
+def "main child rm" [
+    target: string         # Child path, relative path, or name
+    --parent (-p): string  # Parent workspace target (defaults to PWD)
+    --delete               # Also remove the child directory/worktree on disk (owned children only)
+    --force (-f)           # Force removal if child is dirty or a git repo
+    --json                 # Output compact JSON
+] {
+    emit (ws child rm $target --parent=$parent --delete=$delete --force=$force) --json=$json
+}
+
+# Safely remove a workspace with child and repository guardrails.
+def "main rm" [
+    target?: string   # Workspace target (defaults to PWD)
+    --recursive (-r)  # Detach non-owned children and remove owned children
+    --force (-f)      # Force removal of dirty worktrees or git repositories
+    --json            # Output compact JSON
+] {
+    emit (ws rm $target --recursive=$recursive --force=$force) --json=$json
+}
+
+# Show structured git status for a workspace and its explicit children.
+def "main status" [
+    target?: string  # Workspace target (defaults to PWD)
+    --json           # Output compact JSON
+] {
+    emit (ws status $target) --json=$json
+}
+
+# Run health checks on ws configuration, groups, git, children, and worktrees.
+def "main doctor" [
+    --json  # Output compact JSON
+] {
+    emit (ws doctor) --json=$json
+}
