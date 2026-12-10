@@ -20,8 +20,8 @@ def registrations [dir: string] {
     | split row "\u{0}\u{0}"
     | where { is-not-empty }
     | each {|block|
-        let fields = ($block | split row "\u{0}")
-        let first = ($fields | first)
+        let fields = $block | split row "\u{0}"
+        let first = $fields | first
         if not ($first | str starts-with 'worktree /') {
             error make {msg: $"invalid Git worktree registration at ($dir)"}
         }
@@ -51,7 +51,7 @@ export def inspect [dir: string, kind: string] {
     let bare = ($kind == 'repo' and $common == $dir)
     let top = if $bare { $dir } else { git-path $dir '--show-toplevel' }
     let members = (registrations $common)
-    let own = ($members | where path == $dir)
+    let own = $members | where path == $dir
     if $dir != $top or ($own | length) != 1 {
         error make {msg: $"not a registered Git ($kind): ($dir)"}
     }
@@ -59,7 +59,7 @@ export def inspect [dir: string, kind: string] {
         if $admin == $common or ($admin | path dirname) != ($common | path join 'worktrees') {
             error make {msg: $"not a linked git worktree: ($dir)"}
         }
-        let back = (open --raw ($admin | path join 'gitdir') | str replace --regex '\n\z' '')
+        let back = open --raw ($admin | path join 'gitdir') | str replace --regex '\n\z' ''
         if ($admin | path join $back | path expand --strict) != ($dir | path join '.git') {
             error make {msg: $"broken Git worktree backlink: ($dir)"}
         }
@@ -69,13 +69,19 @@ export def inspect [dir: string, kind: string] {
     } else if (not $bare and $common != ($dir | path join '.git')) or $admin != $common {
         error make {msg: $"unexpected Git common directory for main repository: ($dir)"}
     }
-    {common: $common, admin: $admin, common_id: (identity $common), admin_id: (identity $admin), members: $members}
+    {
+        common: $common
+        admin: $admin
+        common_id: (identity $common)
+        admin_id: (identity $admin)
+        members: $members
+    }
 }
 
-def covered [p: string, roots: list] {
-    let parts = ($p | path split)
+def covered [p: string, roots: list<any>] {
+    let parts = $p | path split
     $roots | any {|root|
-        let prefix = ($root | path split)
+        let prefix = $root | path split
         ($parts | take ($prefix | length)) == $prefix
     }
 }
@@ -83,15 +89,21 @@ def covered [p: string, roots: list] {
 # Only untracked entries inside an actual child action may disappear as a side
 # effect of that action. Even currently clean tracked files there would become
 # deletions in the index's worktree, so catch those *before* removing the child.
-export def check-clean [dir: string, roots: list, disposable: bool] {
-    let index = (git-read $dir ls-files '--stage' '-z' | split row "\u{0}" | where { is-not-empty })
+export def check-clean [dir: string, roots: list<any>, disposable: bool] {
+    let index = (
+        git-read $dir ls-files '--stage' '-z'
+        | split row "\u{0}"
+        | where { is-not-empty }
+    )
     for row in $index {
-        let name = ($row | split row --number 2 "\t" | last)
+        let name = $row | split row --number 2 "\t" | last
         if ($row | str starts-with '160000 ') {
             error make {msg: $"worktree contains a submodule; use --force: ($dir)"}
         }
         if (covered ($dir | path join $name) $roots) {
-            error make {msg: $"child removal would dirty tracked files in worktree: ($dir)"}
+            error make {
+                msg: $"child removal would dirty tracked files in worktree: ($dir)"
+            }
         }
     }
     let changes = (git-read $dir '-c' core.fsmonitor=false status '--porcelain=v1' '-z' '--no-renames' '--untracked-files=all' '--ignore-submodules=none'
@@ -101,7 +113,9 @@ export def check-clean [dir: string, roots: list, disposable: bool] {
         if $row == '?? .ws.toml' and $disposable {
             $move_manifest = true
         } else if not (($row | str starts-with '?? ') and (covered ($dir | path join ($row | str substring 3..)) $roots)) {
-            error make {msg: $"refusing to remove dirty worktree without --force: ($dir) \(($row)\)"}
+            error make {
+                msg: $"refusing to remove dirty worktree without --force: ($dir) \(($row)\)"
+            }
         }
     }
     $move_manifest
@@ -109,13 +123,24 @@ export def check-clean [dir: string, roots: list, disposable: bool] {
 
 # Don't upgrade to --force just to ignore a disposable manifest. Let Git do its
 # own last clean check; preserve the original file (including mode) on failure.
-export def remove [dir: string, common: string, dir_id: record, move_manifest: bool, force: bool] {
-    let manifest = ($dir | path join '.ws.toml')
+export def remove [
+    dir: string
+    common: string
+    dir_id: record
+    move_manifest: bool
+    force: bool
+] {
+    let manifest = $dir | path join '.ws.toml'
     let hold = if $move_manifest {
         mktemp -d --tmpdir-path ($dir | path dirname) '.ws-manifest-XXXXXXXX'
     }
     if $hold != null {
-        try { mv $manifest $hold } catch {|e| rm $hold; error make {msg: $e.msg} }
+        try {
+            mv $manifest $hold
+        } catch {|e|
+            rm $hold
+            error make {msg: $e.msg}
+        }
     }
     let args = if $force { ['--force'] } else { [] }
     let failure = (try {
@@ -124,17 +149,31 @@ export def remove [dir: string, common: string, dir_id: record, move_manifest: b
     } catch {|e| $e.msg })
     if $failure != null {
         if $hold != null {
-            let original_dir = (try { check-ancestors $dir; (identity $dir) == $dir_id } catch { false })
+            let original_dir = (
+                try {
+                    check-ancestors $dir
+                    (identity $dir) == $dir_id
+                } catch {
+                    false
+                }
+            )
             if not $original_dir or ($manifest | path exists --no-symlink) {
-                error make {msg: $"git worktree remove failed: ($failure); original manifest preserved in ($hold)"}
+                error make {
+                    msg: $"git worktree remove failed: ($failure); original manifest preserved in ($hold)"
+                }
             }
             mv --no-clobber ($hold | path join '.ws.toml') $manifest
             if (($hold | path join '.ws.toml') | path exists --no-symlink) {
-                error make {msg: $"git worktree remove failed: ($failure); original manifest preserved in ($hold)"}
+                error make {
+                    msg: $"git worktree remove failed: ($failure); original manifest preserved in ($hold)"
+                }
             }
             rm $hold
         }
         error make {msg: $"git worktree remove failed for ($dir): ($failure)"}
     }
-    if $hold != null { rm ($hold | path join '.ws.toml'); rm $hold }
+    if $hold != null {
+        rm ($hold | path join '.ws.toml')
+        rm $hold
+    }
 }

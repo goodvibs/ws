@@ -4,8 +4,14 @@ use std/assert
 use ../ws/config.nu
 use ../ws/status.nu
 
-def expect-check [rows: list<record>, name: string, target: string, ok: bool, detail?: string] {
-    let matches = ($rows | where {|r| $r.check == $name and $r.target == $target })
+def expect-check [
+    rows: list<record>
+    name: string
+    target: string
+    ok: bool
+    detail?: string
+] {
+    let matches = $rows | where {|r| $r.check == $name and $r.target == $target }
     assert equal ($matches | length) 1 $"expected one ($name) check at ($target): ($rows | to nuon)"
     assert equal $matches.0.ok $ok $"unexpected check: ($matches.0 | to nuon)"
     if $detail != null {
@@ -14,8 +20,8 @@ def expect-check [rows: list<record>, name: string, target: string, ok: bool, de
 }
 
 def test-config [tmp: path] {
-    let home_cfg = ($env.HOME | path join .config ws config.toml)
-    let xdg_cfg = ($env.XDG_CONFIG_HOME | path join ws config.toml)
+    let home_cfg = $env.HOME | path join .config ws config.toml
+    let xdg_cfg = $env.XDG_CONFIG_HOME | path join ws config.toml
     mkdir ($home_cfg | path dirname) ($xdg_cfg | path dirname)
     "pins = ['~/home-pin']" | save $home_cfg
     "pins = ['~/xdg-pin']" | save $xdg_cfg
@@ -30,13 +36,23 @@ def test-config [tmp: path] {
 
     # A missing explicit config is optional; do not silently use the XDG one.
     assert equal (config load) (config default-config)
-    expect-check (status run-doctor) config $env.WS_CONFIG true 'using empty defaults'
+    (expect-check
+        (status run-doctor)
+        config
+        $env.WS_CONFIG
+        true
+        'using empty defaults'
+    )
     mkdir ($tmp | path join real-root)
     ^ln -s ($tmp | path join real-root) ($tmp | path join aliased-root)
     ^ln -s ($tmp | path join real-root) ($tmp | path join aliased-pin)
     let custom = {
-        groups: {personal: ($tmp | path join aliased-root)}
-        pins: [($tmp | path join aliased-pin)]
+        groups: {
+            personal: ($tmp | path join aliased-root)
+        }
+        pins: [
+            ($tmp | path join aliased-pin)
+        ]
         worktree: {include_file: '.local/includes', separator: '+'}
     }
     $custom | to toml | save $env.WS_CONFIG
@@ -48,40 +64,58 @@ def test-config [tmp: path] {
         ^ln -s ($tmp | path join explicit) $env.WS_CONFIG
         assert equal (config load) $custom 'parser must ignore config filename suffix'
     }
-    let absent = ($tmp | path join missing-directory)
-    {groups: {missing: $absent}, pins: [$absent]} | to toml | save --force $env.WS_CONFIG
+    let absent = $tmp | path join missing-directory
+    {
+        groups: {missing: $absent}
+        pins: [$absent]
+    } | to toml | save --force $env.WS_CONFIG
     let missing = (status run-doctor)
-    expect-check $missing group $"missing -> ($absent)" false 'directory missing'
+    (expect-check
+        $missing
+        group
+        $"missing -> ($absent)"
+        false
+        'directory missing'
+    )
     expect-check $missing pin $absent false 'directory missing'
 
     for bad in [
-        ['text' 'field'];
-        ['invalid = [' 'TOML']
-        ['groups = 12' 'groups']
-        ['[groups]' null]
-        ['groups = {work = false}' 'groups.work']
-        ['groups = {work = " "}' 'groups.work']
-        ['groups = {"bad/name" = "."}' 'group name']
-        ['pins = "foo"' 'pins']
-        ['pins = [{path = "foo"}]' 'pins[0]']
-        ['pins = ["valid", " "]' 'pins[1]']
-        ['worktree = []' 'worktree']
-        ['worktree = {separator = 3}' 'worktree.separator']
-        ['worktree = {separator = "../x/"}' 'worktree.separator']
-        ['worktree = {include_file = true}' 'worktree.include_file']
-        ['worktree = {include_file = ""}' 'worktree.include_file']
-        ['worktree = {include_file = "/absolute"}' 'worktree.include_file']
-        ['worktree = {include_file = "a/../outside"}' 'worktree.include_file']
-        ['worktree = {include_file = ".../outside"}' 'worktree.include_file']
-        ['worktree = {include_file = ".git/config"}' 'worktree.include_file']
+        ['text', 'field'];
+        ['invalid = [', 'TOML']
+        ['groups = 12', 'groups']
+        ['[groups]', null]
+        ['groups = {work = false}', 'groups.work']
+        ['groups = {work = " "}', 'groups.work']
+        ['groups = {"bad/name" = "."}', 'group name']
+        ['pins = "foo"', 'pins']
+        ['pins = [{path = "foo"}]', 'pins[0]']
+        ['pins = ["valid", " "]', 'pins[1]']
+        ['worktree = []', 'worktree']
+        ['worktree = {separator = 3}', 'worktree.separator']
+        ['worktree = {separator = "../x/"}', 'worktree.separator']
+        ['worktree = {include_file = true}', 'worktree.include_file']
+        ['worktree = {include_file = ""}', 'worktree.include_file']
+        ['worktree = {include_file = "/absolute"}', 'worktree.include_file']
+        ['worktree = {include_file = "a/../outside"}', 'worktree.include_file']
+        ['worktree = {include_file = ".../outside"}', 'worktree.include_file']
+        ['worktree = {include_file = ".git/config"}', 'worktree.include_file']
     ] {
         $bad.text | save --force $env.WS_CONFIG
         if $bad.field == null {
             assert equal (config load) (config default-config)
             continue
         }
-        let err = (try { config load | ignore; null } catch {|e| $e.msg })
-        assert ($err != null and ($err | str contains $env.WS_CONFIG) and ($err | str contains $bad.field)) $"unexpected config error: ($err)"
+        let err = (
+            try {
+                config load | ignore
+                null
+            } catch {|e|
+                $e.msg
+            }
+        )
+        assert (
+            $err != null and ($err | str contains $env.WS_CONFIG) and ($err | str contains $bad.field)
+        ) $"unexpected config error: ($err)"
         with-env {PATH: []} {
             let doc = (status run-doctor)
             expect-check $doc config $env.WS_CONFIG false $bad.field
@@ -96,15 +130,15 @@ def test-config [tmp: path] {
 }
 
 def test-workspaces [tmp: path] {
-    let parent = ($tmp | path join root parent)
-    let middle = ($tmp | path join middle)
-    let broken = ($middle | path join broken)
-    let bare = ($tmp | path join bare)
-    let not_inside = ($middle | path join not-inside)
-    let malformed = ($middle | path join malformed)
-    let repo = ($tmp | path join root repo)
-    let linked = ($middle | path join linked)
-    let copied = ($middle | path join copied)
+    let parent = $tmp | path join root parent
+    let middle = $tmp | path join middle
+    let broken = $middle | path join broken
+    let bare = $tmp | path join bare
+    let not_inside = $middle | path join not-inside
+    let malformed = $middle | path join malformed
+    let repo = $tmp | path join root repo
+    let linked = $middle | path join linked
+    let copied = $middle | path join copied
     mkdir $parent $broken $not_inside $malformed $copied
     ^git init -q --bare $bare
     ^git init -q -b main $repo
@@ -116,31 +150,62 @@ def test-workspaces [tmp: path] {
     assert equal (^git -C $not_inside rev-parse --is-inside-work-tree | str trim) 'false'
     let invalid = 'children = ['
     $invalid | save ($malformed | path join .ws.toml)
-    {children: [{path: $middle, owned: true} {path: missing}]} | to toml | save ($parent | path join .ws.toml)
+    {
+        children: [
+            {path: $middle, owned: true}
+            {path: missing}
+        ]
+    } | to toml | save ($parent | path join .ws.toml)
     # Shared roots and a cycle: all registered paths are visited exactly once.
-    {children: [{path: $parent} {path: broken} {path: not-inside} {path: malformed} {path: linked} {path: copied}]} | to toml | save ($middle | path join .ws.toml)
-    let cfg = {groups: {work: ($tmp | path join root)}, pins: [$parent]}
+    {
+        children: [
+            {path: $parent}
+            {path: broken}
+            {path: not-inside}
+            {path: malformed}
+            {path: linked}
+            {path: copied}
+        ]
+    } | to toml | save ($middle | path join .ws.toml)
+    let cfg = {
+        groups: {
+            work: ($tmp | path join root)
+        }
+        pins: [$parent]
+    }
     $cfg | to toml | save --force $env.WS_CONFIG
     let doc = (status run-doctor)
     expect-check $doc worktree $broken false 'broken worktree'
     expect-check $doc worktree $not_inside false 'not inside a work tree'
     expect-check $doc worktree $copied false 'backlink'
     expect-check $doc child $"($parent) -> missing" false 'missing child'
-    expect-check $doc ownership $"($parent) -> ($middle)" false 'inside parent'
-    expect-check $doc manifest ($malformed | path join .ws.toml) false 'invalid .ws.toml'
+    (expect-check
+        $doc
+        ownership
+        $"($parent) -> ($middle)"
+        false
+        'inside parent'
+    )
+    (expect-check
+        $doc
+        manifest
+        ($malformed | path join .ws.toml)
+        false
+        'invalid .ws.toml'
+    )
     assert ($linked not-in ($doc | where ok == false | get target))
 
     let rows = (status workspace-status $middle (config load))
-    let failed = ($rows | where path == $broken | first)
+    let failed = $rows | where path == $broken | first
     assert equal $failed.dirty null
     assert equal $failed.changes null
     assert ($failed.error | str contains 'git status failed')
-    let clean = ($rows | where path == $linked | first)
+    let clean = $rows | where path == $linked | first
     assert equal $clean.dirty false
     assert equal $clean.branch diag-test
     'local change' | save ($linked | path join note)
     assert equal (status git-status $linked worktree).changes 1
-    let missing = (status workspace-status $parent (config load) | where missing | first)
+    let missing = status workspace-status $parent (config load) | where missing | first
     assert equal $missing.role child
     assert equal $missing.kind missing
 
@@ -166,7 +231,7 @@ def test-workspaces [tmp: path] {
 }
 
 export def run-tests [] {
-    let tmp = (mktemp -d | path expand)
+    let tmp = mktemp -d | path expand
     try {
         hide-env ...($env | columns | where $it =~ '^GIT_')
         with-env {

@@ -2,7 +2,7 @@
 
 # Use the active Nu environment's HOME, including inside `with-env`, and keep
 # the last directory entry (a pin or group root may itself be an alias).
-def lexical-path [value: string]: nothing -> path {
+def lexical-path [value: string]: nothing -> string {
     let path = if $value == '~' {
         $env.HOME
     } else if ($value | str starts-with '~/') {
@@ -13,13 +13,13 @@ def lexical-path [value: string]: nothing -> path {
     $path | path expand --no-symlink
 }
 
-export def config-path []: nothing -> path {
-    let from_env = ($env.WS_CONFIG? | default '')
+export def config-path []: nothing -> string {
+    let from_env = $env.WS_CONFIG? | default ''
     if ($from_env | str trim | is-not-empty) {
         return (lexical-path $from_env)
     }
 
-    let xdg = ($env.XDG_CONFIG_HOME? | default '')
+    let xdg = $env.XDG_CONFIG_HOME? | default ''
     if ($xdg | str trim | is-not-empty) {
         return (lexical-path $xdg | path join 'ws' 'config.toml')
     }
@@ -31,14 +31,11 @@ export def default-config []: nothing -> record {
     {
         groups: {}
         pins: []
-        worktree: {
-            separator: '--'
-            include_file: '.worktreeinclude'
-        }
+        worktree: {separator: '--', include_file: '.worktreeinclude'}
     }
 }
 
-def nonblank-string [value: any]: nothing -> bool {
+def nonblank-string [value]: nothing -> bool {
     ($value | describe) == 'string' and ($value | str trim | is-not-empty) and not ($value | str contains (char nul))
 }
 
@@ -46,11 +43,11 @@ def valid-group-name [name: string]: nothing -> bool {
     (nonblank-string $name) and $name not-in ['.' '..'] and not ($name =~ '^~|[/\\]')
 }
 
-def valid-include-file [value: any]: nothing -> bool {
+def valid-include-file [value]: nothing -> bool {
     if not (nonblank-string $value) or ($value =~ '^[/~]|\\') {
         return false
     }
-    let parts = ($value | str lowercase | split row '/')
+    let parts = $value | str lowercase | split row '/'
     ($parts | last) not-in ['' '.'] and '.git' not-in $parts and not ($parts | any {|p| $p =~ '^\.\.+$' })
 }
 
@@ -60,7 +57,7 @@ def validate [raw: record]: nothing -> record {
     let defaults = (default-config)
     mut errors = []
     mut groups = {}
-    let raw_groups = ($raw.groups? | default {})
+    let raw_groups = $raw.groups? | default {}
     if not (($raw_groups | describe) | str starts-with 'record') {
         $errors = ($errors | append 'groups must be a table of directory paths')
     } else {
@@ -68,7 +65,10 @@ def validate [raw: record]: nothing -> record {
             if not (valid-group-name $g.name) {
                 $errors = ($errors | append $"invalid group name: '($g.name)'")
             } else if not (nonblank-string $g.root) {
-                $errors = ($errors | append $"groups.($g.name) must be a nonempty directory path string")
+                $errors = (
+                    $errors
+                    | append $"groups.($g.name) must be a nonempty directory path string"
+                )
             } else {
                 $groups = ($groups | insert $g.name (lexical-path $g.root))
             }
@@ -76,13 +76,16 @@ def validate [raw: record]: nothing -> record {
     }
 
     mut pins = []
-    let raw_pins = ($raw.pins? | default [])
+    let raw_pins = $raw.pins? | default []
     if not (($raw_pins | describe) =~ '^(list|table)') {
         $errors = ($errors | append 'pins must be an array of directory paths')
     } else {
         for item in ($raw_pins | enumerate) {
             if not (nonblank-string $item.item) {
-                $errors = ($errors | append $"pins[($item.index)] must be a nonempty directory path string")
+                $errors = (
+                    $errors
+                    | append $"pins[($item.index)] must be a nonempty directory path string"
+                )
             } else {
                 $pins = ($pins | append (lexical-path $item.item))
             }
@@ -90,13 +93,16 @@ def validate [raw: record]: nothing -> record {
     }
 
     mut worktree = $defaults.worktree
-    let wt = ($raw.worktree? | default {})
+    let wt = $raw.worktree? | default {}
     if not (($wt | describe) | str starts-with 'record') {
         $errors = ($errors | append 'worktree must be a table')
     } else {
         if 'separator' in $wt {
             if not (nonblank-string $wt.separator) or ($wt.separator =~ '[/\\]') {
-                $errors = ($errors | append 'worktree.separator must be a nonempty string without path separators')
+                $errors = (
+                    $errors
+                    | append 'worktree.separator must be a nonempty string without path separators'
+                )
             } else {
                 $worktree.separator = $wt.separator
             }
@@ -104,14 +110,20 @@ def validate [raw: record]: nothing -> record {
         if 'include_file' in $wt {
             let f = $wt.include_file
             if not (valid-include-file $f) {
-                $errors = ($errors | append 'worktree.include_file must name a relative file inside the repository, outside .git')
+                $errors = (
+                    $errors
+                    | append 'worktree.include_file must name a relative file inside the repository, outside .git'
+                )
             } else {
                 $worktree.include_file = $f
             }
         }
     }
 
-    {config: {groups: $groups, pins: $pins, worktree: $worktree}, errors: $errors}
+    {
+        config: {groups: $groups, pins: $pins, worktree: $worktree}
+        errors: $errors
+    }
 }
 
 # Read TOML independently of the filename. A dangling symlink or a directory
@@ -120,16 +132,28 @@ export def inspect-config []: nothing -> record {
     let path = (config-path)
     let result = try {
         if not ($path | path exists --no-symlink) {
-            {config: (default-config), exists: false, errors: []}
+            {
+                config: (default-config)
+                exists: false
+                errors: []
+            }
         } else if ($path | path expand | path type) != 'file' {
-            {config: (default-config), exists: true, errors: ['expected a regular TOML file']}
+            {
+                config: (default-config)
+                exists: true
+                errors: ['expected a regular TOML file']
+            }
         } else {
-            let doc = (open --raw $path | from toml)
+            let doc = open --raw $path | from toml
             validate $doc | insert exists true
         }
     } catch {|err|
-        let detail = ($err.details.help? | default $err.msg)
-        {config: (default-config), exists: null, errors: [$"could not read TOML: ($detail)"]}
+        let detail = $err.details.help? | default $err.msg
+        {
+            config: (default-config)
+            exists: null
+            errors: [$"could not read TOML: ($detail)"]
+        }
     }
     $result | insert path $path
 }
@@ -137,7 +161,9 @@ export def inspect-config []: nothing -> record {
 export def load []: nothing -> record {
     let result = (inspect-config)
     if ($result.errors | is-not-empty) {
-        error make {msg: $"invalid ws config at ($result.path): ($result.errors | str join '; ')"}
+        error make {
+            msg: $"invalid ws config at ($result.path): ($result.errors | str join '; ')"
+        }
     }
     $result.config
 }

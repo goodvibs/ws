@@ -26,7 +26,14 @@ def make-git-repo [dir: path] {
 }
 
 def assert-error [pattern: string, block: closure] {
-    let msg = (try { do $block | ignore; null } catch {|err| $err.msg })
+    let msg = (
+        try {
+            do $block | ignore
+            null
+        } catch {|err|
+            $err.msg
+        }
+    )
     assert ($msg != null) $"expected a diagnostic matching: ($pattern)"
     assert ($msg =~ $pattern) $"expected '($pattern)' in: ($msg)"
 }
@@ -39,22 +46,26 @@ def configure [] {
             work: ($env.PWD | path join work)
             personal: ($env.PWD | path join personal)
         }
-        pins: [($env.PWD | path join pinned-proj)]
-        worktree: {
-            separator: '--'
-            include_file: '.worktreeinclude'
-        }
+        pins: [
+            ($env.PWD | path join pinned-proj)
+        ]
+        worktree: {separator: '--', include_file: '.worktreeinclude'}
     } | to toml | save $env.WS_CONFIG
 }
 
 def main [] {
-    let bin_ws = ($env.FILE_PWD | path expand | path dirname | path join bin ws)
+    let bin_ws = (
+        $env.FILE_PWD
+        | path expand
+        | path dirname
+        | path join bin ws
+    )
     isolated 'discovery, resolution, doctor and CLI' {
         configure
         let tmp = $env.PWD
-        let work_dir = ($tmp | path join work)
-        let personal_dir = ($tmp | path join personal)
-        let external_dir = ($tmp | path join external-linked)
+        let work_dir = $tmp | path join work
+        let personal_dir = $tmp | path join personal
+        let external_dir = $tmp | path join external-linked
         mkdir $external_dir ($work_dir | path join '.hidden-dir')
         ^ln -s $external_dir ($personal_dir | path join 'linked-ws')
         let plain = (ws create 'notes' --group personal)
@@ -67,7 +78,7 @@ def main [] {
         assert not ($tmp | path join escape | path exists)
         assert-error $bad_name { ws create 'a/b' --group personal }
         assert not ($personal_dir | path join a | path exists)
-        let absolute_escape = ($tmp | path join absolute-escape)
+        let absolute_escape = $tmp | path join absolute-escape
         assert-error $bad_name { ws create $absolute_escape --group personal }
         assert not ($absolute_escape | path exists)
 
@@ -81,7 +92,7 @@ def main [] {
         ws create 'shared' --group personal | ignore
 
         let all = (ws list)
-        let names = ($all | get name)
+        let names = $all | get name
         assert ('notes' in $names)
         assert ('alpha' in $names)
         assert ('backend' in $names)
@@ -104,7 +115,7 @@ def main [] {
 
         # Local $PWD subdirectories must NOT shadow configured workspaces or group/name,
         # while explicit ./ and non-colliding local subdirectories still resolve.
-        let scratch = ($tmp | path join 'scratch')
+        let scratch = $tmp | path join 'scratch'
         mkdir ($scratch | path join 'notes') ($scratch | path join 'work' 'shared') ($scratch | path join 'local-only')
         do {
             cd $scratch
@@ -116,14 +127,14 @@ def main [] {
         }
 
         let broken_ws = (ws create 'broken-manifest' --group personal)
-        let manifest = ($broken_ws.path | path join '.ws.toml')
+        let manifest = $broken_ws.path | path join '.ws.toml'
         let bad_toml = 'this is = [not valid toml'
         $bad_toml | save $manifest
         assert ('broken-manifest' in (ws list | get name))
         assert equal (ws path 'broken-manifest') $broken_ws.path
         let doc = (ws doctor)
         assert ($doc | where check == 'binary' | first | get ok)
-        let bad_manifest = ($doc | where check == 'manifest' and ok == false)
+        let bad_manifest = $doc | where check == 'manifest' and ok == false
         assert equal ($bad_manifest | get target) [$manifest]
         assert equal (open --raw $manifest) $bad_toml
 
@@ -135,7 +146,7 @@ def main [] {
 
     isolated 'worktree includes, conflicts and disposable owned children' {
         configure
-        let backend_path = ($env.PWD | path join work backend)
+        let backend_path = $env.PWD | path join work backend
         make-git-repo $backend_path
         let notes = (ws create notes --group personal)
         mkdir ($backend_path | path join '.cursor')
@@ -159,7 +170,7 @@ def main [] {
         # Reject --base on existing branch and combining --dest with --parent
         let before = (git-ok -C $backend_path worktree list --porcelain)
         let refs = (git-ok -C $backend_path show-ref --heads)
-        let conflict_dest = ($env.PWD | path join wt-conflict)
+        let conflict_dest = $env.PWD | path join wt-conflict
         assert-error '(--base.*exist|exist.*--base)' {
             ws worktree add 'feat/test-branch' --repo 'work/backend' --base main --dest $conflict_dest
         }
@@ -181,13 +192,13 @@ def main [] {
         assert equal ($piped_res | first | get branch) 'feat/test-branch'
 
         # A dirty worktree must fail preflight before touching even its owned children.
-        let owned_sub = (ws create ($wt.path | path join sub-owned))
-        let sentinel = ($owned_sub.path | path join keep)
+        let owned_sub = ws create ($wt.path | path join sub-owned)
+        let sentinel = $owned_sub.path | path join keep
         'owned child contents' | save $sentinel
         ws child add $owned_sub.path --parent $wt.path --owned | ignore
-        let manifest = ($wt.path | path join '.ws.toml')
+        let manifest = $wt.path | path join '.ws.toml'
         let registration = (open --raw $manifest)
-        let dirty = ($wt.path | path join dirty-target.txt)
+        let dirty = $wt.path | path join dirty-target.txt
         'dirty target' | save $dirty
         assert-error 'dirty worktree without --force' { ws rm $wt.path --recursive }
         assert equal (open --raw $sentinel) 'owned child contents'
@@ -207,9 +218,9 @@ def main [] {
     isolated 'single non-origin remote and bare repository' {
         configure
         let tmp = $env.PWD
-        let bare_remote = ($tmp | path join 'upstream.git')
+        let bare_remote = $tmp | path join 'upstream.git'
         git-ok init --bare -b main $bare_remote | ignore
-        let seed = ($tmp | path join 'seed-upstream')
+        let seed = $tmp | path join 'seed-upstream'
         git-ok clone $bare_remote $seed | ignore
         'seed' | save ($seed | path join 'README.md')
         git-ok -C $seed add .
@@ -221,7 +232,7 @@ def main [] {
         git-ok -C $seed commit -m 'upstream branch' | ignore
         git-ok -C $seed push origin 'feat/from-upstream' | ignore
 
-        let up_repo = ($tmp | path join work uprepo)
+        let up_repo = $tmp | path join work uprepo
         git-ok clone --origin upstream $bare_remote $up_repo | ignore
         let up_wt = (ws worktree add 'feat/from-upstream' --repo 'work/uprepo')
         assert equal (open --raw ($up_wt.path | path join 'up.txt')) 'from upstream'
@@ -229,7 +240,7 @@ def main [] {
         assert not ($up_wt.path | path exists)
         assert equal (git-ok -C $up_repo rev-parse 'feat/from-upstream') (git-ok -C $seed rev-parse HEAD)
 
-        let bare_wt = ($tmp | path join 'bare-wt')
+        let bare_wt = $tmp | path join 'bare-wt'
         let bare_before = (git-ok -C $bare_remote worktree list --porcelain)
         git-ok -C $bare_remote worktree add $bare_wt main | ignore
         let bare_rm = (ws worktree rm $bare_wt)
@@ -240,10 +251,10 @@ def main [] {
 
     isolated 'multi-repository workspace lifecycle' {
         configure
-        let backend_path = ($env.PWD | path join work backend)
+        let backend_path = $env.PWD | path join work backend
         make-git-repo $backend_path
         let notes = (ws create notes --group personal)
-        let external_sentinel = ($notes.path | path join keep)
+        let external_sentinel = $notes.path | path join keep
         'non-owned notes' | save $external_sentinel
         let feature_ws = (ws create 'dai-100' --group work)
         "owner = 'team-a'\n" | save ($feature_ws.path | path join '.ws.toml')
@@ -259,11 +270,11 @@ def main [] {
         let info = (ws info 'work/dai-100')
         assert equal ($info.children | length) 2
 
-        let single_res = (ws exec {|w| { name: $w.name, cwd: $env.PWD } } 'work/backend')
+        let single_res = ws exec {|w| { name: $w.name, cwd: $env.PWD } } 'work/backend'
         assert equal $single_res.name 'backend'
         assert equal $single_res.cwd $backend_path
 
-        let child_res = (ws exec --children {|w| $w.name } 'work/dai-100')
+        let child_res = ws exec --children {|w| $w.name } 'work/dai-100'
         assert equal ($child_res | sort) ['backend' 'notes']
 
         # Piping ws status (which lacks a children column) into ws exec --children
@@ -276,11 +287,11 @@ def main [] {
 
         'dirty change' | save ($child_wt.path | path join 'dirty.txt')
         let st = (ws status 'work/dai-100')
-        let child_backend_st = ($st | where role == 'child' and name == 'backend' | first)
+        let child_backend_st = $st | where role == 'child' and name == 'backend' | first
         assert equal $child_backend_st.dirty true
         assert equal $child_backend_st.branch 'feat/dai-100'
 
-        let manifest = ($feature_ws.path | path join '.ws.toml')
+        let manifest = $feature_ws.path | path join '.ws.toml'
         let manifest_bytes = (open --raw $manifest)
         let worktrees = (git-ok -C $backend_path worktree list --porcelain)
         let refs = (git-ok -C $backend_path show-ref --heads)
@@ -306,7 +317,7 @@ def main [] {
         ws child add 'personal/notes' --parent 'work/dai-100' | ignore
 
         # A missing owned child is still detachable, but was not deleted.
-        let gone_dir = (ws create ($feature_ws.path | path join ephemeral))
+        let gone_dir = ws create ($feature_ws.path | path join ephemeral)
         ws child add $gone_dir.path --parent 'work/dai-100' --owned | ignore
         rm --recursive --force $gone_dir.path
         let gone_rm = (ws child rm 'ephemeral' --parent 'work/dai-100' --delete)
@@ -328,7 +339,7 @@ def main [] {
 
     isolated 'manifest' { manifest run-tests }
     isolated 'removal' { removal run-tests }
-    worktree_add run-tests  # owns an isolated fixture per case
+    worktree_add run-tests # owns an isolated fixture per case
     isolated 'diagnostics' { diagnostics run-tests }
     isolated 'interfaces' { interfaces run-tests }
     print 'All ws tests passed!'

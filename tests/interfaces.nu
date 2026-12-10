@@ -3,31 +3,45 @@ use std/assert
 use ../ws
 
 def rejects [message: string, action: closure] {
-    let err = (try { do $action | ignore; null } catch {|e| $e.msg })
+    let err = (
+        try {
+            do $action | ignore
+            null
+        } catch {|e|
+            $e.msg
+        }
+    )
     assert ($err != null and ($err | str contains $message)) $"expected '($message)', got '($err)'"
 }
 
 def aliases [root: string] {
-    let external = ($root | path join elsewhere)
-    let alias = ($root | path join group alias)
+    let external = $root | path join elsewhere
+    let alias = $root | path join group alias
     mkdir $external
     'keep' | save ($external | path join sentinel)
     ^ln -s $external $alias
-    let listed = (ws list --group g | where name == alias | first)
+    let listed = ws list --group g | where name == alias | first
     assert equal (ws info 'g/alias') $listed
     assert equal (ws info alias).name alias
     assert equal (ws path alias) $external
     assert equal (ws exec {|w| $w.name } alias) alias
-    let ref = (ws create ($root | path join reference))
+    let ref = ws create ($root | path join reference)
     ws child add $ref.path --parent alias | ignore
     assert equal (ws child rm reference --parent alias).deleted false
     assert ($ref.path | path exists)
-    for bad in ['g/' 'g/.' 'g/..' 'g/...' 'g/a/b' 'g//alias'] {
+    for bad in [
+        'g/'
+        'g/.'
+        'g/..'
+        'g/...'
+        'g/a/b'
+        'g//alias'
+    ] {
         rejects 'one direct directory entry' { ws rm $bad --force }
     }
     rejects 'cannot be empty' { ws rm '   ' }
     rejects 'not a directory' { ws info ($external | path join sentinel) }
-    let other = ($root | path join other)
+    let other = $root | path join other
     mkdir ($other | path join alias)
     rejects 'ambiguous workspace' { ws rm alias }
     assert equal (ws path 'other/alias') ($other | path join alias)
@@ -50,12 +64,17 @@ def aliases [root: string] {
 
     # Canonical deduplication is a display rule. It must not hide an alias
     # from explicit or basename selection, including aliases registered as pins.
-    let direct = ($root | path join group direct)
-    let pinned = ($root | path join pinned-alias)
+    let direct = $root | path join group direct
+    let pinned = $root | path join pinned-alias
     mkdir $direct
     ^ln -s $direct $pinned
-    let pin_config = ($root | path join pin-config)
-    {groups: {g: ($root | path join group)}, pins: [$pinned]} | to toml | save $pin_config
+    let pin_config = $root | path join pin-config
+    {
+        groups: {
+            g: ($root | path join group)
+        }
+        pins: [$pinned]
+    } | to toml | save $pin_config
     with-env {WS_CONFIG: $pin_config} {
         assert equal (ws list | where path == $direct | length) 1
         assert equal (ws info pinned-alias).name pinned-alias
@@ -69,10 +88,10 @@ def aliases [root: string] {
 def closures [root: string] {
     for p in [one two] {
         let parent = (ws create $p --group g)
-        let child = (ws create ($parent.path | path join $"child-($p)"))
+        let child = ws create ($parent.path | path join $"child-($p)")
         ws child add $child.path --parent $p --owned | ignore
     }
-    let rows = ([one two] | each {|p| ws status $p | first })
+    let rows = [one two] | each {|p| ws status $p | first }
     let actual = ($rows | ws exec --children {|w|
         let input = $in
         {name: $w.name, same_input: ($w == $input), in_workspace: ($env.PWD == $w.path)}
@@ -82,7 +101,7 @@ def closures [root: string] {
     assert equal (ws exec {|w| $in.name } one) one
     assert equal (['one' 'two'] | ws exec {|w| $w.name }) [one two]
     assert equal ('one' | ws exec {|w| $w.name }) [one]
-    let missing = (ws create ($root | path join gone))
+    let missing = ws create ($root | path join gone)
     ws child add $missing.path --parent one | ignore
     rm --recursive $missing.path
     assert equal (ws status one | where missing | ws exec {|w| $w.path }) []
@@ -101,13 +120,26 @@ def standalone [root: string, cli: string] {
     assert equal $repo.kind repo
     ^git -C $repo.path -c user.name=Tests -c user.email=tests@localhost commit --allow-empty -m initial | ignore
     let parent = (cli-json $cli create bundle --group g)
-    let child = (cli-json $cli worktree add topic --repo g/source --parent g/bundle --base HEAD)
+    let child = (
+        (cli-json
+            $cli
+            worktree
+            add
+            topic
+            --repo
+            g/source
+            --parent
+            g/bundle
+            --base
+            HEAD
+        )
+    )
     assert equal $child.kind worktree
     assert equal (cli-json $cli info g/bundle | get children.0.path) $child.path
     assert equal (cli-json $cli status g/bundle) (ws status g/bundle)
     assert equal (cli-json $cli list -g g -k worktree | get path) (ws list --group g --kind worktree | get path)
     assert equal (^$cli path g/bundle | str trim --right) $parent.path
-    let alias = ($root | path join group topic-alias)
+    let alias = $root | path join group topic-alias
     ^ln -s $child.path $alias
     let refused = (^$cli worktree rm g/topic-alias --force | complete)
     assert ($refused.exit_code != 0)
@@ -119,7 +151,7 @@ def standalone [root: string, cli: string] {
     assert equal $deleted.kind worktree
     assert equal $deleted.missing false
     assert (not ($child.path | path exists))
-    let dest = ($root | path join 'explicit checkout')
+    let dest = $root | path join 'explicit checkout'
     let added = (cli-json $cli worktree add topic -r g/source -d $dest)
     assert equal $added.path $dest
     assert (cli-json $cli worktree rm $dest -f | get removed)
@@ -135,12 +167,17 @@ def standalone [root: string, cli: string] {
 }
 
 export def run-tests [] {
-    let tmp = (mktemp -d | path expand)
+    let tmp = mktemp -d | path expand
     const cli = path self ../bin/ws
     try {
         mkdir ($tmp | path join group) ($tmp | path join other) ($tmp | path join home)
-        let cfg = ($tmp | path join config)
-        {groups: {g: ($tmp | path join group), other: ($tmp | path join other)}} | to toml | save $cfg
+        let cfg = $tmp | path join config
+        {
+            groups: {
+                g: ($tmp | path join group)
+                other: ($tmp | path join other)
+            }
+        } | to toml | save $cfg
         with-env {HOME: ($tmp | path join home), WS_CONFIG: $cfg, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null'} {
             aliases $tmp
             closures $tmp

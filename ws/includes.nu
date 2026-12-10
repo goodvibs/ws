@@ -12,11 +12,12 @@ def metadata-name [s: string] {
 def git-entry [p: path] {
     if (metadata-name ($p | path basename)) { return true }
     if ($p | path type) == 'symlink' { return false }
-    let git = ($p | path dirname | path join '.git')
+    let git = $p | path dirname | path join '.git'
     (($git | path type) in ['dir' 'file']) and ((^test $p -ef $git | complete).exit_code == 0)
 }
 
 def eligible [p: path, target: path] {
+
     # Nu expands multi-dot components, and a case-insensitive filesystem can
     # return an alternate spelling for a literal glob prefix. Exclude both.
     if ($p | path expand --no-symlink) != $p or (git-entry $p) or ($p == $target) or (
@@ -34,15 +35,15 @@ def eligible [p: path, target: path] {
 # on the other side of the link. Here it only ever sees one approved directory.
 def matches [dir: path, parts: list<string>, target: path]: nothing -> list<string> {
     if ($parts | is-empty) { return [$dir] }
-    let part = ($parts | first)
-    let rest = ($parts | skip 1)
+    let part = $parts | first
+    let rest = $parts | skip 1
     cd $dir
     let deep = ($part == '**')
     let children = if $deep {
         ls --all --full-paths $dir | get name
     } else if $part !~ '[\\*?{}\[\]()<>]' {
         # glob's literal-prefix optimization misses dangling symlinks.
-        let literal = ($dir | path join $part)
+        let literal = $dir | path join $part
         if ($literal | path type) != null { [$literal] } else { [] }
     } else {
         glob --depth 1 $"./($part)"
@@ -53,7 +54,7 @@ def matches [dir: path, parts: list<string>, target: path]: nothing -> list<stri
         if ($p | path dirname) != $dir or not (eligible $p $target) {
             continue
         }
-        let kind = ($p | path type)
+        let kind = $p | path type
         if ($rest | is-empty) {
             $found = ($found | append $p)
         } else if $kind == 'dir' {
@@ -75,10 +76,16 @@ def parents-safe [root: path, parts: list<string>] {
     mut dir = $root
     for part in $parts {
         $dir = ($dir | path join $part)
-        if (git-entry $dir) { warn $dir; return false }
+        if (git-entry $dir) {
+            warn $dir
+            return false
+        }
         match ($dir | path type) {
-            'symlink' => { warn $dir; return false }
-            'dir' | null => {}
+            'symlink' => {
+                warn $dir
+                return false
+            }
+            'dir' | null => { }
             _ => { error make {msg: $"worktree include type collision: ($dir) is not a directory"} }
         }
     }
@@ -86,7 +93,12 @@ def parents-safe [root: path, parts: list<string>] {
 }
 
 def under [p: path, root: path] {
-    try { $p | path relative-to $root | ignore; true } catch { false }
+    try {
+        $p | path relative-to $root | ignore
+        true
+    } catch {
+        false
+    }
 }
 
 def link-text [p: path] {
@@ -98,9 +110,14 @@ def link-text [p: path] {
 # Resolve link text component by component. Unlike canonicalize(), this
 # handles dangling internal links and rejects an escape *before* following it.
 # A link must stay internal in both checkouts (which can have different trees).
-def internal-link [root: path, from: path, value: string, avoid: any] {
+def internal-link [
+    root: path
+    from: path
+    value: string
+    avoid
+] {
     if ($value | str starts-with '/') { return false }
-    mut parts = ($value | split row '/')
+    mut parts = $value | split row '/'
     mut dir = $from
     mut hops = 0
     while ($parts | is-not-empty) {
@@ -113,9 +130,9 @@ def internal-link [root: path, from: path, value: string, avoid: any] {
             continue
         }
         if ($s =~ '^\.{3,}$') or (metadata-name $s) { return false }
-        let p = ($dir | path join $s)
+        let p = $dir | path join $s
         if (git-entry $p) { return false }
-        let t = ($p | path type | default 'missing')
+        let t = $p | path type | default 'missing'
         if $t == 'symlink' {
             $hops += 1
             let next = (link-text $p)
@@ -131,15 +148,21 @@ def internal-link [root: path, from: path, value: string, avoid: any] {
 
 def copy-item [src: path, repo: path, target: path] {
     if not (eligible $src $target) { return }
-    let rel = ($src | path relative-to $repo)
-    let parts = ($rel | path split)
-    let parents = ($parts | drop 1)
+    let rel = $src | path relative-to $repo
+    let parts = $rel | path split
+    let parents = $parts | drop 1
     if not (parents-safe $repo $parents) or not (parents-safe $target $parents) { return }
-    let dest = ($target | path join $rel)
-    if (git-entry $dest) { warn $dest; return }
-    let dst_type = ($dest | path type | default 'missing')
-    let kind = ($src | path type | default 'missing')
-    if $dst_type == 'symlink' { warn $dest; return }
+    let dest = $target | path join $rel
+    if (git-entry $dest) {
+        warn $dest
+        return
+    }
+    let dst_type = $dest | path type | default 'missing'
+    let kind = $src | path type | default 'missing'
+    if $dst_type == 'symlink' {
+        warn $dest
+        return
+    }
     if $kind == 'symlink' {
         let link = (link-text $src)
         if not (internal-link $repo ($src | path dirname) $link $target) or not (internal-link $target ($dest | path dirname) $link null) {
@@ -175,30 +198,33 @@ def copy-item [src: path, repo: path, target: path] {
 }
 
 export def copy [repo: path, target: path, include_name: string] {
-    let parts = ($include_name | split row '/')
+    let parts = $include_name | split row '/'
     if ($parts | any {|p| $p == '' or $p =~ '^\.{2,}$' or (metadata-name $p) }) {
         warn $include_name
         return
     }
     if not (parents-safe $repo ($parts | drop 1)) { return }
-    let file = ($repo | path join $include_name)
+    let file = $repo | path join $include_name
     match ($file | path type) {
         null => { return }
-        'symlink' => { warn $file; return }
-        'file' => {}
+        'symlink' => {
+            warn $file
+            return
+        }
+        'file' => { }
         _ => { error make {msg: $"worktree include list is not a file: ($file)"} }
     }
     mut selected = []
     for line in (open --raw $file | lines | each { str trim }) {
         if $line == '' or ($line | str starts-with '#') { continue }
-        let components = ($line | split row '/')
+        let components = $line | split row '/'
         if ($line | str starts-with '/') or ($line | str starts-with '~') or ($components | any {|p|
             ($p =~ '^\.{2,}$') or (metadata-name $p)
         }) {
             warn $line
             continue
         }
-        let pattern = ($components | where {|p| $p not-in ['.' ''] })
+        let pattern = $components | where {|p| $p not-in ['.' ''] }
         let pattern = if ($pattern | is-empty) { ['*'] } else { $pattern }
         $selected = ($selected | append (matches $repo $pattern $target))
     }

@@ -12,13 +12,13 @@ def complete-kinds []: nothing -> list<string> {
     ['default' 'repo' 'worktree']
 }
 
-def selected-record [target: any, cfg: record] {
+def selected-record [target, cfg: record] {
     let s = (select-target $target $cfg)
     make-record $s.entry $cfg --group=$s.group
 }
 
-def normalize-workspace [item: any, cfg: record]: nothing -> record {
-    let t = ($item | describe)
+def normalize-workspace [item, cfg: record]: nothing -> record {
+    let t = $item | describe
     if ($t | str starts-with 'record') and ('path' in $item) {
         if ('kind' in $item) and ('name' in $item) and ('children' in $item) {
             $item
@@ -29,14 +29,14 @@ def normalize-workspace [item: any, cfg: record]: nothing -> record {
     } else if $t == 'string' {
         selected-record $item $cfg
     } else {
-        error make { msg: $"unsupported workspace input type: ($t)" }
+        error make {msg: $"unsupported workspace input type: ($t)"}
     }
 }
 
 def pick-workspace [cfg: record]: nothing -> record {
     let items = (list-workspaces $cfg)
     if ($items | is-empty) {
-        error make { msg: 'no workspaces discovered from configured groups or pins' }
+        error make {msg: 'no workspaces discovered from configured groups or pins'}
     }
     let chosen = (
         $items | input list --fuzzy --display {|w|
@@ -44,8 +44,8 @@ def pick-workspace [cfg: record]: nothing -> record {
             $"($grp)($w.name) \(($w.kind)\) — ($w.path)"
         } 'Select workspace'
     )
-    if ($chosen == null) {
-        error make { msg: 'selection cancelled' }
+    if $chosen == null {
+        error make {msg: 'selection cancelled'}
     }
     $chosen
 }
@@ -80,7 +80,7 @@ def ws-path [
     let cfg = (load)
     if $pick {
         if $target != null {
-            error make { msg: 'cannot pass both a target and --pick' }
+            error make {msg: 'cannot pass both a target and --pick'}
         }
         return (pick-workspace $cfg | get path)
     }
@@ -116,18 +116,24 @@ export def exec [
     let cfg = (load)
 
     let parents = if $piped == null {
-        [(selected-record $target $cfg)]
+        [
+            (selected-record $target $cfg)
+        ]
     } else {
-        let items = if (($piped | describe) =~ '^(list|table)') { $piped } else { [$piped] }
-        $items | where {|item| not (($item | describe) =~ '^record' and ($item.missing? | default false)) }
+        let items = if ($piped | describe) =~ '^(list|table)' { $piped } else { [$piped] }
+        $items
+        | where {|item| not (($item | describe) =~ '^record' and ($item.missing? | default false)) }
         | each {|item| normalize-workspace $item $cfg }
     }
     if not $children and $piped == null {
         return (run-in-workspace $parents.0 $action)
     }
     let selected = if $children {
-        $parents | each {|p| $p.children } | flatten
-        | where {|child| not $child.missing } | each {|child| normalize-workspace $child $cfg }
+        $parents
+        | each {|p| $p.children }
+        | flatten
+        | where {|child| not $child.missing }
+        | each {|child| normalize-workspace $child $cfg }
     } else { $parents }
     $selected | each {|rec| run-in-workspace $rec $action }
 }
@@ -151,7 +157,7 @@ export def "worktree add" [
     --parent (-p): string@complete-targets # Parent workspace to place worktree inside and register as owned child
 ]: nothing -> record {
     let cfg = (load)
-    let repo_path = (select-target $repo $cfg | get path)
+    let repo_path = select-target $repo $cfg | get path
     let parent_path = if $parent != null {
         select-target $parent $cfg | get path
     } else {
@@ -178,8 +184,8 @@ export def "child add" [
     --owned                                # Mark child as owned by parent workspace
 ]: nothing -> record {
     let cfg = (load)
-    let parent_path = (select-target $parent $cfg | get path)
-    let child_entry = (select-target $target $cfg | get entry)
+    let parent_path = select-target $parent $cfg | get path
+    let child_entry = select-target $target $cfg | get entry
     add-child $parent_path $child_entry --owned=$owned
 }
 
@@ -193,7 +199,13 @@ export def "child rm" [
     let cfg = (load)
     let parent_sel = (select-target $parent $cfg)
     if ($target | str trim | is-empty) { error make {msg: 'child target cannot be empty'} }
-    let hint = (try { select-target $target $cfg --allow-dangling | get entry } catch { null })
+    let hint = (
+        try {
+            select-target $target $cfg --allow-dangling | get entry
+        } catch {
+            null
+        }
+    )
     # Detach edits the selected parent's manifest; only deletion requires a
     # real path all the way to the directory being removed.
     let dir = if $delete { $parent_sel.entry } else { $parent_sel.path }

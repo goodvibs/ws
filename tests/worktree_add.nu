@@ -25,7 +25,14 @@ def state [] {
 }
 
 def fails [pattern: string, f: closure] {
-    let msg = (try { do $f | ignore; null } catch {|e| $e.msg })
+    let msg = (
+        try {
+            do $f | ignore
+            null
+        } catch {|e|
+            $e.msg
+        }
+    )
     assert ($msg != null and ($msg =~ $pattern)) $"expected ($pattern), got: ($msg)"
     assert (not ($msg | str contains 'cleanup incomplete')) $msg
 }
@@ -34,7 +41,7 @@ export def run-tests [] {
     isolated 'worktree include boundaries, merges and metadata' {
         repo
         let cfg = (default-config)
-        let outside = ($env.PWD | path join outside)
+        let outside = $env.PWD | path join outside
         mkdir $outside repo/settings
         'preserve outside' | save outside/note
         'base only' | save repo/settings/base
@@ -63,7 +70,7 @@ export def run-tests [] {
             'destination-link/note' 'source-link/note' '.git' '../outside/note'
         ]
         $entries | str join "\n" | save repo/.worktreeinclude
-        let target = ($env.PWD | path join repo container checkout)
+        let target = $env.PWD | path join repo container checkout
         let wt = (add-worktree topic $cfg --repo repo --dest $target)
         assert equal $wt.path $target
         assert equal (open --raw ($target | path join settings base)) 'base only'
@@ -82,8 +89,8 @@ export def run-tests [] {
         assert equal (^readlink ($target | path join pending-link)) 'not-created-yet'
         assert equal (open --raw ($target | path join .env.local)) 'local env'
         for item in ['.env.local' settings] {
-            let src = (ls -lD (['repo' $item] | path join) | first)
-            let dst = (ls -lD ($target | path join $item) | first)
+            let src = ls -lD (['repo' $item] | path join) | first
+            let dst = ls -lD ($target | path join $item) | first
             assert equal ($dst | select mode modified) ($src | select mode modified)
         }
     }

@@ -8,7 +8,7 @@ export def direct-name [name: string]: nothing -> bool {
 }
 
 export def infer-group [dir: path, cfg: record]: nothing -> any {
-    let parent = ($dir | path expand --no-symlink | path dirname)
+    let parent = $dir | path expand --no-symlink | path dirname
     let matches = (
         $cfg.groups
         | transpose name root
@@ -29,13 +29,9 @@ def dir-modified [dir: path]: nothing -> any {
     }
 }
 
-export def make-record [
-    dir: path
-    cfg: record
-    --group: any
-]: nothing -> record {
-    let expanded = ($dir | path expand)
-    let resolved_group = if ($group != null) {
+export def make-record [dir: path, cfg: record, --group: any]: nothing -> record {
+    let expanded = $dir | path expand
+    let resolved_group = if $group != null {
         $group
     } else {
         infer-group $dir $cfg
@@ -57,18 +53,20 @@ export def create-workspace [
     --group: string
     --git
 ]: nothing -> record {
-    let clean = ($name_or_path | str trim)
+    let clean = $name_or_path | str trim
     if ($clean | is-empty) {
-        error make { msg: 'workspace name or path cannot be empty' }
+        error make {msg: 'workspace name or path cannot be empty'}
     }
 
-    let target = if ($group != null) {
+    let target = if $group != null {
         if not ($group in ($cfg.groups | columns)) {
-            let available = ($cfg.groups | columns | str join ', ')
-            error make { msg: $"unknown group '($group)' (available: ($available))" }
+            let available = $cfg.groups | columns | str join ', '
+            error make {msg: $"unknown group '($group)' (available: ($available))"}
         }
         if not (direct-name $clean) {
-            error make { msg: $"workspace name with --group must be a simple directory name: ($clean)" }
+            error make {
+                msg: $"workspace name with --group must be a simple directory name: ($clean)"
+            }
         }
         ($cfg.groups | get $group) | path join $clean
     } else {
@@ -76,7 +74,7 @@ export def create-workspace [
     }
 
     if ($target | path type) != null {
-        error make { msg: $"workspace path already exists: ($target)" }
+        error make {msg: $"workspace path already exists: ($target)"}
     }
 
     mkdir $target
@@ -85,7 +83,7 @@ export def create-workspace [
         let init_res = (^git -C $target init -b main | complete)
         if $init_res.exit_code != 0 {
             rm --recursive --force $target
-            error make { msg: $"git init failed: ($init_res.stderr | str trim)" }
+            error make {msg: $"git init failed: ($init_res.stderr | str trim)"}
         }
     }
 
@@ -94,17 +92,19 @@ export def create-workspace [
 
 # Keep entry identity until the caller chooses whether to deduplicate by
 # destination (list) or by selected directory entry (basename resolution).
-export def entries [
-    cfg: record
-    --group: string
-]: nothing -> list<record> {
+export def entries [cfg: record, --group: string]: nothing -> list<record> {
     if ($group != null) and not ($group in ($cfg.groups | columns)) {
-        let available = ($cfg.groups | columns | str join ', ')
-        error make { msg: $"unknown group '($group)' (available: ($available))" }
+        let available = $cfg.groups | columns | str join ', '
+        error make {msg: $"unknown group '($group)' (available: ($available))"}
     }
 
-    let group_rows = if ($group != null) {
-        [{ name: $group, root: ($cfg.groups | get $group) }]
+    let group_rows = if $group != null {
+        [
+            {
+                name: $group
+                root: ($cfg.groups | get $group)
+            }
+        ]
     } else {
         $cfg.groups | transpose name root
     }
@@ -125,13 +125,9 @@ export def entries [
     $grouped | append $pins | uniq-by entry
 }
 
-export def list-workspaces [
-    cfg: record
-    --group: string
-    --kind: string
-]: nothing -> list<record> {
+export def list-workspaces [cfg: record, --group: string, --kind: string]: nothing -> list<record> {
     if ($kind != null) and not ($kind in ['default' 'repo' 'worktree']) {
-        error make { msg: $"invalid kind '($kind)' (expected: default, repo, worktree)" }
+        error make {msg: $"invalid kind '($kind)' (expected: default, repo, worktree)"}
     }
     entries $cfg --group=$group
     | insert path {|e| $e.entry | path expand }

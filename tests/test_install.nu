@@ -4,10 +4,10 @@ use std/assert
 use fixture.nu isolated
 
 def main [] {
-    let root = ($env.FILE_PWD | path dirname | path expand)
+    let root = $env.FILE_PWD | path dirname | path expand
     isolated 'installer' {
         let home = $env.HOME
-        let installer = ($root | path join install.nu)
+        let installer = $root | path join install.nu
         let config = (^$nu.current-exe -n -c '$nu.default-config-dir' | str trim | path expand)
         assert ($config | str starts-with $"($home)/") 'test Nu config must be isolated'
 
@@ -17,8 +17,8 @@ def main [] {
         assert equal ($config | path join autoload ws.nu | path exists) false
         assert equal ($config | path join scripts ws | path expand) ($root | path join ws)
 
-        let bin = ($home | path join .local bin)
-        let cli = ($bin | path join ws)
+        let bin = $home | path join .local bin
+        let cli = $bin | path join ws
         assert equal (ls --short-names $bin | get name) [ws]
         assert (open --raw $cli | str contains 'exec nu --no-config-file ')
         assert equal (^$cli info $home --json | from json | get path) $home
@@ -29,7 +29,7 @@ def main [] {
         assert equal $nu_res.path $home
 
         # Reinstall with autoload; unrelated executables must be left alone.
-        let unrelated = ($bin | path join other-tool)
+        let unrelated = $bin | path join other-tool
         'unrelated' | save $unrelated
         let reinstall = (^$nu.current-exe -n $installer | complete)
         assert equal $reinstall.exit_code 0 $reinstall.stderr

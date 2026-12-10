@@ -6,7 +6,7 @@ export def detect-kind [dir: path]: nothing -> string {
     if ($dir | path type) != 'dir' {
         return 'missing'
     }
-    let dotgit = ($dir | path join '.git')
+    let dotgit = $dir | path join '.git'
     match ($dotgit | path type) {
         'dir' => 'repo'
         'file' => 'worktree'
@@ -14,21 +14,23 @@ export def detect-kind [dir: path]: nothing -> string {
     }
 }
 
-export def manifest-path [parent: path]: nothing -> path {
+export def manifest-path [parent: path]: nothing -> string {
     $parent | path expand | path join $MANIFEST_NAME
 }
 
 # Unlike `path type`, distinguish an unavailable entry from a failed lookup.
 def entry-type [p: string] {
-    let kind: any = ($p | path type)
+    let kind: any = $p | path type
     if $kind != null { return $kind }
-    try { ls --all --directory $p | first | get type } catch {|err|
+    try {
+        ls --all --directory $p | first | get type
+    } catch {|err|
         if $err.details.code in ['nu::shell::io::not_found' 'nu::shell::io::file_not_found'] {
             null
         } else if $err.details.help == 'no matches found' {
             # ls can report a glob miss for a *literal* missing path containing
             # brackets. Confirm absence from the actual parent in that case.
-            let dir = ($p | path dirname)
+            let dir = $p | path dirname
             if ($dir != $p) and ((entry-type $dir) == null) { return null }
             if (ls --all $dir | any {|row| ($row.name | path basename) == ($p | path basename) }) {
                 error make $err
@@ -46,16 +48,16 @@ def manifest-content [manifest: string] {
     if $kind != 'file' {
         error make {msg: $"($manifest) must be a regular file, not ($kind)"}
     }
-    let text = (open --raw $manifest | collect)
+    let text = open --raw $manifest | collect
     if ($text | describe) != 'string' { error make {msg: 'manifest is not valid UTF-8'} }
     $text
 }
 
-def check-schema [doc: any, marker: string] {
+def check-schema [doc, marker: string] {
     if not ($doc | describe | str starts-with 'record') {
         error make {msg: 'root must be a TOML table'}
     }
-    let entries = ($doc.children? | default [])
+    let entries = $doc.children? | default []
     if not (($entries | describe) =~ '^(list|table)') {
         error make {msg: "'children' must be an array of tables"}
     }
@@ -90,7 +92,7 @@ def editable-doc [content: string, marker: string]: nothing -> record {
 }
 
 def render [doc: record, marker: string]: nothing -> string {
-    let text = ($doc | to toml | str replace --all --regex ('"' + $marker + '([^"]+)"') '$1')
+    let text = $doc | to toml | str replace --all --regex ('"' + $marker + '([^"]+)"') '$1'
     if ($text | str contains $marker) { error make {msg: 'could not preserve TOML literal'} }
     $text
 }
@@ -100,11 +102,21 @@ def snapshot [parent: path]: nothing -> record {
     let manifest = (manifest-path $parent)
     try {
         let content = (manifest-content $manifest)
-        let doc = if $content == null { {} } else { $content | from toml }
+        let doc = if $content == null {
+            {}
+        } else {
+            $content | from toml
+        }
         let marker = $"!ws-(random uuid)!"
         let editable = if ($content != null) and ($content =~ $TEMPORAL) { editable-doc $content $marker } else { $doc }
         check-schema $editable $marker
-        {manifest: $manifest, content: $content, doc: $doc, editable: $editable, marker: $marker}
+        {
+            manifest: $manifest
+            content: $content
+            doc: $doc
+            editable: $editable
+            marker: $marker
+        }
     } catch {|err|
         error make {msg: $"invalid manifest ($manifest): ($err.msg)"}
     }
@@ -117,7 +129,11 @@ export def load-manifest [parent: path]: nothing -> record {
 export def validate-manifest [parent: path]: nothing -> record {
     try {
         let state = (snapshot $parent)
-        {exists: ($state.content != null), ok: true, error: null}
+        {
+            exists: ($state.content != null)
+            ok: true
+            error: null
+        }
     } catch {|err|
         {exists: true, ok: false, error: $err.msg}
     }
@@ -128,18 +144,27 @@ export def validate-manifest [parent: path]: nothing -> record {
 def absolute-spelling [base: string, raw: string]: nothing -> string {
     if ($raw | str starts-with '/') { return $raw }
     if ($raw | str starts-with '~') {
-        let parts = ($raw | path split)
-        return ([($parts.0 | path expand --no-symlink)] | append ($parts | skip 1) | path join)
+        let parts = $raw | path split
+        return (
+            [
+                ($parts.0 | path expand --no-symlink)
+            ]
+            | append ($parts | skip 1)
+            | path join
+        )
     }
     $base | path join $raw
 }
 
-export def child-entry-path [parent: path, raw_path: string]: nothing -> path {
+export def child-entry-path [parent: path, raw_path: string]: nothing -> string {
     absolute-spelling ($parent | path expand --no-symlink) $raw_path | path expand --no-symlink
 }
 
 def child-record [parent: path, entry: record]: nothing -> record {
-    let resolved = (absolute-spelling ($parent | path expand --no-symlink) $entry.path | path expand)
+    let resolved = (
+        absolute-spelling ($parent | path expand --no-symlink) $entry.path
+        | path expand
+    )
     let kind = (detect-kind $resolved)
     {
         name: ($resolved | path basename)
@@ -160,23 +185,27 @@ export def read-children [parent: path]: nothing -> list<record> {
 }
 
 def strictly-under [child: string, parent: string]: nothing -> bool {
-    try { $child | path relative-to $parent | is-not-empty } catch { false }
+    try {
+        $child | path relative-to $parent | is-not-empty
+    } catch {
+        false
+    }
 }
 
 export def assert-owned [parent: path, child: record] {
     if not $child.owned { error make {msg: $"refusing to delete non-owned child: ($child.raw_path)"} }
-    let base = ($parent | path expand --no-symlink)
-    let real_base = ($parent | path expand --strict)
+    let base = $parent | path expand --no-symlink
+    let real_base = $parent | path expand --strict
     let spelling = (absolute-spelling $base $child.raw_path)
-    let selected = ($spelling | path expand --no-symlink)
+    let selected = $spelling | path expand --no-symlink
     let reason = $"owned child must be strictly inside parent ($base): ($child.raw_path)"
     if not (strictly-under $selected $base) { error make {msg: $reason} }
 
     # Check every intermediate entry below (or diverging from) the supplied
     # parent. A final symlink is an entry, but may not claim an external target.
-    let parts = ($spelling | path split)
+    let parts = $spelling | path split
     mut prefix = $parts.0
-    let end = (($parts | length) - 2)
+    let end = ($parts | length) - 2
     for step in ($parts | skip 1 | enumerate) {
         let part = $step.item
         if $part == '..' {
@@ -191,7 +220,9 @@ export def assert-owned [parent: path, child: record] {
             if ($step.index == $end) or ($prefix == $base) or (strictly-under $base $prefix) { continue }
             let t = (entry-type $prefix)
             if ($t != null) and ($t != 'dir') {
-                error make {msg: $"unsafe intermediate ($t) in owned child path: ($prefix)"}
+                error make {
+                    msg: $"unsafe intermediate ($t) in owned child path: ($prefix)"
+                }
             }
         }
     }
@@ -200,7 +231,13 @@ export def assert-owned [parent: path, child: record] {
         # No intermediate symlinks, so a missing suffix projects below real_base.
         $real_base | path join ($selected | path relative-to $base)
     } else {
-        let real = (try { $selected | path expand --strict } catch { error make {msg: $"unresolvable owned child: ($selected)"} })
+        let real = (
+            try {
+                $selected | path expand --strict
+            } catch {
+                error make {msg: $"unresolvable owned child: ($selected)"}
+            }
+        )
         if ($real | path type) != 'dir' { error make {msg: $"owned child is not a directory: ($selected)"} }
         $real
     }
@@ -223,7 +260,7 @@ def replace-manifest [state: record, doc: record] {
         if $state.content != null { rm $state.manifest }
         return
     }
-    let tmp = (mktemp --tmpdir-path ($state.manifest | path dirname) '.ws.toml.XXXXXXXX')
+    let tmp = mktemp --tmpdir-path ($state.manifest | path dirname) '.ws.toml.XXXXXXXX'
     try {
         if $state.content != null {
             cp --no-dereference --preserve [mode] $state.manifest $tmp
@@ -238,7 +275,7 @@ def replace-manifest [state: record, doc: record] {
     }
 }
 
-def store-entries [state: record, entries: list] {
+def store-entries [state: record, entries: list<any>] {
     let doc = if ($entries | is-empty) {
         $state.editable | reject -o children
     } else {
@@ -258,38 +295,42 @@ def store-entries [state: record, entries: list] {
     rm $lock
 }
 
-export def add-child [
-    parent: path
-    child: path
-    --owned
-]: nothing -> record {
-    let parent_dir = ($parent | path expand --no-symlink)
+export def add-child [parent: path, child: path, --owned]: nothing -> record {
+    let parent_dir = $parent | path expand --no-symlink
     let spelling = (absolute-spelling $env.PWD $child)
-    let selected = ($spelling | path expand --no-symlink)
-    let child_dir = ($child | path expand)
+    let selected = $spelling | path expand --no-symlink
+    let child_dir = $child | path expand
 
     if (($parent_dir | path expand) | path type) != 'dir' {
-        error make { msg: $"parent workspace directory does not exist: ($parent_dir)" }
+        error make {msg: $"parent workspace directory does not exist: ($parent_dir)"}
     }
     if ($child_dir | path type) != 'dir' {
-        error make { msg: $"child workspace directory does not exist: ($child_dir)" }
+        error make {msg: $"child workspace directory does not exist: ($child_dir)"}
     }
     if ($parent_dir | path expand) == $child_dir {
-        error make { msg: $"workspace cannot be a child of itself: ($parent_dir)" }
+        error make {msg: $"workspace cannot be a child of itself: ($parent_dir)"}
     }
 
     let state = (snapshot $parent_dir)
-    if $owned { assert-owned $parent_dir {owned: true, path: $child_dir, raw_path: $spelling} }
+    if $owned {
+        assert-owned $parent_dir {owned: true, path: $child_dir, raw_path: $spelling}
+    }
     let raw = if (strictly-under $selected $parent_dir) {
         $selected | path relative-to $parent_dir
     } else { $selected }
-    let entries = ($state.editable.children? | default [])
-    let matches = ($entries | where {|e| (child-entry-path $parent_dir $e.path) == $selected })
+    let entries = $state.editable.children? | default []
+    let matches = $entries | where {|e| (child-entry-path $parent_dir $e.path) == $selected }
     if ($matches | length) > 1 { error make {msg: $"ambiguous existing child entry: ($selected)"} }
-    let updated = if ($matches | is-empty) { {path: $raw, owned: $owned} } else { $matches.0 | upsert owned $owned }
+    let updated = if ($matches | is-empty) {
+        {path: $raw, owned: $owned}
+    } else {
+        $matches.0 | upsert owned $owned
+    }
     let result = (child-record $parent_dir $updated)
     if ($result.path != $child_dir) or $result.missing {
-        error make {msg: $"selected entry does not resolve to the requested child: ($spelling)"}
+        error make {
+            msg: $"selected entry does not resolve to the requested child: ($spelling)"
+        }
     }
     # A legacy spelling for the same selected entry may itself traverse a link.
     if $owned { assert-owned $parent_dir $result }
@@ -302,23 +343,19 @@ export def add-child [
     $result
 }
 
-export def find-child [
-    parent: path
-    child_ref: string
-    --resolved-path: any
-]: nothing -> record {
-    let parent_dir = ($parent | path expand --no-symlink)
+export def find-child [parent: path, child_ref: string, --resolved-path: any]: nothing -> record {
+    let parent_dir = $parent | path expand --no-symlink
     let state = (snapshot $parent_dir)
     let existing = ($state.editable.children? | default [] | each {|e|
         child-record $parent_dir $e | insert manifest_entry (render $e $state.marker)
     })
     if ($existing | is-empty) {
-        error make { msg: $"workspace has no children: ($parent_dir)" }
+        error make {msg: $"workspace has no children: ($parent_dir)"}
     }
 
     if ($child_ref | str trim | is-empty) { error make {msg: 'child reference must not be empty'} }
     let selected = (child-entry-path $parent_dir $child_ref)
-    mut matches = ($existing | where raw_path == $child_ref)
+    mut matches = $existing | where raw_path == $child_ref
     if ($matches | is-empty) {
         $matches = ($existing | where {|e|
             let entry = (child-entry-path $parent_dir $e.raw_path)
@@ -326,20 +363,24 @@ export def find-child [
         })
     }
     if ($matches | is-empty) {
-        let expanded_ref = ($selected | path expand)
-        let hint = if $resolved_path == null { null } else { $resolved_path | path expand }
+        let expanded_ref = $selected | path expand
+        let hint = if $resolved_path == null {
+            null
+        } else {
+            $resolved_path | path expand
+        }
         $matches = ($existing | where {|e|
-            let basename = (child-entry-path $parent_dir $e.raw_path | path basename)
+            let basename = child-entry-path $parent_dir $e.raw_path | path basename
             ($e.path == $expanded_ref) or ($e.path == $hint) or ($e.name == $child_ref) or ($basename == $child_ref)
         })
     }
 
     if ($matches | is-empty) {
-        error make { msg: $"child not found in ($parent_dir): ($child_ref)" }
+        error make {msg: $"child not found in ($parent_dir): ($child_ref)"}
     }
     if ($matches | length) > 1 {
-        let names = ($matches | get path | str join ', ')
-        error make { msg: $"ambiguous child reference '($child_ref)': ($names)" }
+        let names = $matches | get path | str join ', '
+        error make {msg: $"ambiguous child reference '($child_ref)': ($names)"}
     }
 
     $matches | first
@@ -347,20 +388,18 @@ export def find-child [
 
 export def detach-selected [parent: path, selected: record]: nothing -> record {
     let state = (snapshot $parent)
-    let entries = ($state.editable.children? | default [])
-    let matching = ($entries | where path == $selected.raw_path)
+    let entries = $state.editable.children? | default []
+    let matching = $entries | where path == $selected.raw_path
     if (($matching | length) != 1) or ((render $matching.0 $state.marker) != $selected.manifest_entry) {
-        error make {msg: $"selected child registration changed: ($selected.raw_path); no entry detached"}
+        error make {
+            msg: $"selected child registration changed: ($selected.raw_path); no entry detached"
+        }
     }
     store-entries $state ($entries | where path != $selected.raw_path)
     $selected | reject manifest_entry
 }
 
-export def detach-child [
-    parent: path
-    child_ref: string
-    --resolved-path: any
-]: nothing -> record {
+export def detach-child [parent: path, child_ref: string, --resolved-path: any]: nothing -> record {
     let selected = (find-child $parent $child_ref --resolved-path=$resolved_path)
     detach-selected $parent $selected
 }
