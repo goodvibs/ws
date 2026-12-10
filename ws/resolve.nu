@@ -33,9 +33,10 @@ export def complete-groups []: nothing -> list<string> {
 }
 
 # Resolve a target string into a canonical path using strict precedence:
-#   1. Explicit path (starts with /, ~, ./, ../, or exists on disk)
+#   1. Explicit path (starts with /, ~, ./, ../, ., or ..)
 #   2. group/name (e.g. work/backend)
-#   3. Unique basename across discovered workspaces
+#   3. Unique basename across discovered workspaces (groups + pins)
+#   4. Existing directory relative to PWD
 export def resolve-target [
     target?: string
     cfg?: record
@@ -66,12 +67,6 @@ export def resolve-target [
         return $expanded
     }
 
-    # Check if raw exists directly relative to PWD (e.g. local subdirectory)
-    let rel_candidate = ($env.PWD | path join $raw | path expand)
-    if ($rel_candidate | path type) == 'dir' {
-        return $rel_candidate
-    }
-
     # 2. group/name
     if ($raw | str contains '/') {
         let parts = ($raw | split row --number 2 '/')
@@ -85,11 +80,18 @@ export def resolve-target [
             return $candidate
         }
 
-        let fallback = ($raw | path expand)
-        if $must_exist and not ($fallback | path exists) {
-            error make { msg: $"workspace not found: ($raw)" }
+        let rel_candidate = ($env.PWD | path join $raw | path expand)
+        if ($rel_candidate | path type) == 'dir' {
+            return $rel_candidate
         }
-        return $fallback
+        if not $must_exist {
+            return $rel_candidate
+        }
+        let available = ($resolved_cfg.groups | columns | sort | str join ', ')
+        if ($available | is-not-empty) {
+            error make { msg: $"workspace not found: ($raw) \(unknown group '($group_name)'; available groups: ($available)\)" }
+        }
+        error make { msg: $"workspace not found: ($raw)" }
     }
 
     # 3. Basename lookup across discovered workspaces
@@ -107,6 +109,12 @@ export def resolve-target [
             } | str join ', '
         )
         error make { msg: $"ambiguous workspace '($raw)'; specify one of: ($options)" }
+    }
+
+    # 4. Fallback to an existing directory relative to PWD
+    let rel_candidate = ($env.PWD | path join $raw | path expand)
+    if ($rel_candidate | path type) == 'dir' {
+        return $rel_candidate
     }
 
     error make { msg: $"workspace not found: ($raw)" }

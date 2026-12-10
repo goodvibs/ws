@@ -1,7 +1,7 @@
 #!/usr/bin/env nu
 
-# Install the `ws` and `workspace` CLI entrypoints and Nushell module.
-# Never touches Rex or seeds personal workspace directories.
+# Install the `ws` CLI entrypoint and Nushell module.
+use ws/config.nu [config-path]
 
 def link-force [source: path, dest: path] {
     let parent = ($dest | path dirname)
@@ -30,8 +30,7 @@ def write-bin-wrapper [target_bin: path, dest: path] {
     if ($dest | path exists) or (($dest | path type) == 'symlink') {
         rm --force $dest
     }
-    let nu_bin = $nu.current-exe
-    $"#!/bin/sh\nexec (shell-quote $nu_bin) --no-config-file (shell-quote $target_bin) \"$@\"\n" | save --force $dest
+    $"#!/bin/sh\nexec nu --no-config-file (shell-quote $target_bin) \"$@\"\n" | save --force $dest
     ^chmod +x $dest
     print $"Installed wrapper ($dest) -> ($target_bin)"
 }
@@ -43,10 +42,9 @@ def main [
     let home = ($env.HOME | path expand)
     let local_bin = ($home | path join '.local' 'bin')
 
-    # 1. Install the two names for the same CLI.
+    # 1. Install the CLI wrapper.
     let bin_ws = ($repo_root | path join 'bin' 'ws')
     write-bin-wrapper $bin_ws ($local_bin | path join 'ws')
-    write-bin-wrapper $bin_ws ($local_bin | path join 'workspace')
 
     # 2. Link Nushell module into `$nu.default-config-dir/scripts/ws`
     let nu_scripts = ($nu.default-config-dir | path join 'scripts')
@@ -63,15 +61,7 @@ def main [
         print $"Wrote ($autoload_file)"
     }
 
-    let cfg_path = (
-        if ($env.WS_CONFIG? | default '' | str trim | is-not-empty) {
-            $env.WS_CONFIG | path expand
-        } else if ($env.XDG_CONFIG_HOME? | default '' | str trim | is-not-empty) {
-            $env.XDG_CONFIG_HOME | path expand | path join 'ws' 'config.toml'
-        } else {
-            $home | path join '.config' 'ws' 'config.toml'
-        }
-    )
+    let cfg_path = (config-path)
     if not ($cfg_path | path exists) {
         print $"No config at ($cfg_path) yet. Create it with [groups] or pins when ready."
     } else {

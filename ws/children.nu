@@ -18,6 +18,44 @@ export def manifest-path [parent: path]: nothing -> path {
     $parent | path expand | path join $MANIFEST_NAME
 }
 
+export def validate-manifest [parent: path]: nothing -> record {
+    let manifest = (manifest-path $parent)
+    if ($manifest | path type) != 'file' {
+        return { exists: false, ok: true, error: null }
+    }
+
+    let parsed = (
+        try {
+            { ok: true, data: (open $manifest), error: null }
+        } catch {|err|
+            { ok: false, data: null, error: $err.msg }
+        }
+    )
+    if not $parsed.ok {
+        return { exists: true, ok: false, error: $parsed.error }
+    }
+
+    let raw = $parsed.data
+    if not (($raw | describe) | str starts-with 'record') {
+        return { exists: true, ok: false, error: 'manifest root must be a TOML table' }
+    }
+
+    if ('children' in $raw) {
+        let entries = $raw.children
+        let t = ($entries | describe)
+        if not (($t | str starts-with 'list') or ($t | str starts-with 'table')) {
+            return { exists: true, ok: false, error: "'children' must be an array of tables" }
+        }
+        for entry in $entries {
+            if not ((($entry | describe) | str starts-with 'record') and ('path' in $entry)) {
+                return { exists: true, ok: false, error: "each child entry must be a table with a 'path' field" }
+            }
+        }
+    }
+
+    { exists: true, ok: true, error: null }
+}
+
 export def read-children [parent: path]: nothing -> list<record> {
     let parent_dir = ($parent | path expand)
     let manifest = (manifest-path $parent_dir)
@@ -25,10 +63,20 @@ export def read-children [parent: path]: nothing -> list<record> {
         return []
     }
 
-    let raw = (open $manifest)
-    let entries = ($raw.children? | default [])
+    let raw = (try { open $manifest } catch { return [] })
+    if not (($raw | describe) | str starts-with 'record') {
+        return []
+    }
 
-    $entries | each {|entry|
+    let entries = ($raw.children? | default [])
+    let t = ($entries | describe)
+    if not (($t | str starts-with 'list') or ($t | str starts-with 'table')) {
+        return []
+    }
+
+    $entries
+    | where {|entry| (($entry | describe) | str starts-with 'record') and ('path' in $entry) }
+    | each {|entry|
         let raw_path = ($entry.path | into string)
         let resolved = if ($raw_path | str starts-with '/') or ($raw_path | str starts-with '~') {
             $raw_path | path expand
@@ -50,9 +98,25 @@ export def read-children [parent: path]: nothing -> list<record> {
 
 export def write-children [parent: path, entries: list<record>] {
     let manifest = (manifest-path $parent)
+    let existing_doc = if ($manifest | path type) == 'file' {
+        try {
+            let doc = (open $manifest)
+            if (($doc | describe) | str starts-with 'record') { $doc } else { {} }
+        } catch {
+            {}
+        }
+    } else {
+        {}
+    }
+
     if ($entries | is-empty) {
-        if ($manifest | path exists) {
-            rm $manifest
+        let remaining = ($existing_doc | reject -o children)
+        if ($remaining | is-empty) {
+            if ($manifest | path exists) {
+                rm $manifest
+            }
+        } else {
+            $remaining | to toml | save --force $manifest
         }
         return
     }
@@ -66,13 +130,13 @@ export def write-children [parent: path, entries: list<record>] {
         }
     )
 
-    { children: $serialized } | to toml | save --force $manifest
+    $existing_doc | upsert children $serialized | to toml | save --force $manifest
 }
 
 def format-stored-path [parent: path, child: path]: nothing -> string {
     let parent_dir = ($parent | path expand)
     let child_dir = ($child | path expand)
-    let prefix = $"($parent_dir)/"
+    let prefix = if $parent_dir == '/' { '/' } else { $"($parent_dir)/" }
     if ($child_dir | str starts-with $prefix) {
         $child_dir | path relative-to $parent_dir
     } else {
@@ -114,9 +178,10 @@ export def add-child [
     $new_entry
 }
 
-export def detach-child [
+export def find-child [
     parent: path
     child_ref: string
+    --resolved-path: any
 ]: nothing -> record {
     let parent_dir = ($parent | path expand)
     let existing = (read-children $parent_dir)
@@ -130,9 +195,20 @@ export def detach-child [
         $parent_dir | path join $child_ref | path expand
     }
 
+    let resolved_expanded = if ($resolved_path != null) and (($resolved_path | into string | str trim) | is-not-empty) {
+        $resolved_path | path expand
+    } else {
+        null
+    }
+
     let matches = (
         $existing | where {|e|
-            ($e.path == $expanded_ref) or ($e.raw_path == $child_ref) or ($e.name == $child_ref)
+            (
+                ($e.path == $expanded_ref)
+                or (($resolved_expanded != null) and ($e.path == $resolved_expanded))
+                or ($e.raw_path == $child_ref)
+                or ($e.name == $child_ref)
+            )
         }
     )
 
@@ -144,7 +220,17 @@ export def detach-child [
         error make { msg: $"ambiguous child reference '($child_ref)': ($names)" }
     }
 
-    let removed = ($matches | first)
+    $matches | first
+}
+
+export def detach-child [
+    parent: path
+    child_ref: string
+    --resolved-path: any
+]: nothing -> record {
+    let parent_dir = ($parent | path expand)
+    let existing = (read-children $parent_dir)
+    let removed = (find-child $parent_dir $child_ref --resolved-path=$resolved_path)
     let remaining = ($existing | where {|e| $e.path != $removed.path })
     write-children $parent_dir $remaining
     $removed

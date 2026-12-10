@@ -135,6 +135,16 @@ export def run-doctor [cfg: record]: nothing -> list<record> {
 
     let workspaces = (discover list-workspaces $cfg)
     for w in $workspaces {
+        let manifest_check = (children validate-manifest $w.path)
+        if not $manifest_check.ok {
+            $checks = ($checks | append {
+                check: 'manifest'
+                target: (children manifest-path $w.path)
+                ok: false
+                message: $"invalid .ws.toml: ($manifest_check.error)"
+            })
+        }
+
         for c in $w.children {
             if $c.missing {
                 $checks = ($checks | append {

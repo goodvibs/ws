@@ -1,6 +1,5 @@
 # Live filesystem discovery and workspace record construction.
 
-use config.nu
 use children.nu
 
 export def infer-group [dir: path, cfg: record]: nothing -> any {
@@ -63,6 +62,17 @@ export def create-workspace [
             let available = ($cfg.groups | columns | str join ', ')
             error make { msg: $"unknown group '($group)' (available: ($available))" }
         }
+        let invalid_name = (
+            ($clean | str starts-with '/')
+            or ($clean | str starts-with '~')
+            or ($clean | str contains '/')
+            or ($clean | str contains '\')
+            or $clean == '.'
+            or $clean == '..'
+        )
+        if $invalid_name {
+            error make { msg: $"workspace name with --group must be a simple directory name: ($clean)" }
+        }
         ($cfg.groups | get $group) | path join $clean | path expand
     } else {
         $clean | path expand
@@ -77,6 +87,7 @@ export def create-workspace [
     if $git {
         let init_res = (^git -C $target init -b main | complete)
         if $init_res.exit_code != 0 {
+            rm --recursive --force $target
             error make { msg: $"git init failed: ($init_res.stderr | str trim)" }
         }
     }
@@ -114,7 +125,7 @@ export def list-workspaces [
 
         let entries = (
             try {
-                ls --full-paths $g.root | where type == 'dir'
+                ls --full-paths $g.root | where {|e| $e.type in ['dir' 'symlink'] }
             } catch {
                 []
             }
@@ -122,12 +133,12 @@ export def list-workspaces [
 
         for entry in $entries {
             let p = ($entry.name | path expand)
-            if ($p in $seen) {
+            if ($p | path type) != 'dir' or ($p in $seen) {
                 continue
             }
             $seen = ($seen | insert $p true)
             let rec = {
-                name: ($p | path basename)
+                name: ($entry.name | path basename)
                 path: $p
                 group: $g.name
                 kind: (children detect-kind $p)

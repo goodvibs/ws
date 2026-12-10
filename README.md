@@ -10,7 +10,7 @@
 brew install goodvibs/tap/ws
 ```
 
-Homebrew installs `ws`, the `workspace` CLI alias, and the Nushell module at `$(brew --prefix ws)/share/ws/ws` (with `nushell` as a dependency).
+Homebrew installs `ws` and the Nushell module at `$(brew --prefix ws)/share/ws/ws` (with `nushell` as a dependency).
 
 To try the packaged module in a fresh Nushell session:
 
@@ -28,7 +28,7 @@ Requires Nushell 0.117.0+:
 nu install.nu
 ```
 
-This installs wrappers into `~/.local/bin/{ws,workspace}`, symlinks the `ws` module into your Nushell scripts directory, and writes an autoload shim (`--no-autoload` skips the autoload shim). It does not seed personal directories or touch any multiplexer config.
+This installs a `ws` wrapper into `~/.local/bin/ws`, symlinks the `ws` module into your Nushell scripts directory, and writes an autoload shim (`--no-autoload` skips the autoload shim). It does not seed personal directories or create a default config file.
 
 ### Configure workspaces
 
@@ -57,6 +57,7 @@ ws list
 ws list --group personal --json
 ws create notes --group personal
 ws path personal/notes
+ws path --pick
 ws worktree add feat/search --repo work/backend
 ws child add work/shared --parent work/backend
 ws rm personal/notes
@@ -67,13 +68,10 @@ Inside Nushell (`use ws`):
 ```nu
 ws list --group personal
 ws cd personal/notes
+ws status work/backend | ws exec --children {|w| $w.name }
 ```
 
-`ws rm` only affects the filesystem; it leaves running terminals alone. For a Rex workspace picker, keybindings, and terminal layouts, install [`ws-rex`](https://github.com/goodvibs/ws-rex).
-
 ## Verification
-
-All core tests run without Rex installed or configured:
 
 ```sh
 nu --no-config-file tests/test_ws.nu

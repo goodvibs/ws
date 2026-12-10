@@ -11,7 +11,7 @@ def emit [data: any, --json] {
     }
 }
 
-# Workspace manager (`ws` / `workspace`).
+# Workspace manager (`ws`).
 def main [] {
     help main
 }
@@ -33,11 +33,12 @@ def "main info" [
     emit (ws info $target) --json=$json
 }
 
-# Resolve a workspace target to its canonical path.
+# Resolve a workspace target to its canonical path (defaults to PWD, or --pick to fuzzy-select).
 def "main path" [
-    target?: string  # Path, group/name, or unique workspace name
+    target?: string  # Path, group/name, or unique workspace name (defaults to PWD)
+    --pick (-p)      # Interactively fuzzy-pick a workspace
 ] {
-    ws path $target
+    ws path $target --pick=$pick
 }
 
 # Create a new default (or git repo) workspace directory.
