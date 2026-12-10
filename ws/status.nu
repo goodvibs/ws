@@ -4,8 +4,16 @@ use config.nu
 use children.nu
 use discover.nu
 
+def git-query [dir: path, args: list<string>]: nothing -> record {
+    try {
+        ^git --no-optional-locks -C $dir ...$args | complete
+    } catch {|err|
+        {exit_code: -1, stdout: '', stderr: $err.msg}
+    }
+}
+
 export def git-status [dir: path, kind: string]: nothing -> record {
-    if ($kind not-in ['repo' 'worktree']) or (($dir | path type) != 'dir') {
+    if $kind not-in ['repo' 'worktree'] {
         return {
             branch: null
             dirty: false
@@ -15,14 +23,16 @@ export def git-status [dir: path, kind: string]: nothing -> record {
         }
     }
 
-    let res = (^git -C $dir status --porcelain=v2 --branch | complete)
+    let res = (git-query $dir [status --porcelain=v2 --branch --ahead-behind])
     if $res.exit_code != 0 {
+        let detail = ($res.stderr | str trim)
         return {
             branch: null
-            dirty: false
-            changes: 0
-            ahead: 0
-            behind: 0
+            dirty: null
+            changes: null
+            ahead: null
+            behind: null
+            error: $"git status failed at ($dir) \(exit ($res.exit_code)\): ($detail)"
         }
     }
 
@@ -54,120 +64,145 @@ export def git-status [dir: path, kind: string]: nothing -> record {
     }
 }
 
-export def workspace-status [dir: path, cfg: record]: nothing -> list<record> {
-    let rec = (discover make-record $dir $cfg)
-    let self_git = (git-status $rec.path $rec.kind)
-
-    let self_row = {
-        role: 'self'
+def status-row [role: string, rec: record]: nothing -> record {
+    {
+        role: $role
         name: $rec.name
         path: $rec.path
         kind: $rec.kind
-        owned: false
-        missing: false
-        branch: $self_git.branch
-        dirty: $self_git.dirty
-        changes: $self_git.changes
-        ahead: $self_git.ahead
-        behind: $self_git.behind
-    }
-
-    let child_rows = (
-        $rec.children | each {|c|
-            let cg = (git-status $c.path $c.kind)
-            {
-                role: 'child'
-                name: $c.name
-                path: $c.path
-                kind: $c.kind
-                owned: $c.owned
-                missing: $c.missing
-                branch: $cg.branch
-                dirty: $cg.dirty
-                changes: $cg.changes
-                ahead: $cg.ahead
-                behind: $cg.behind
-            }
-        }
-    )
-
-    [$self_row] | append $child_rows
+        owned: ($rec.owned? | default false)
+        missing: ($rec.missing? | default false)
+    } | merge (git-status $rec.path $rec.kind)
 }
 
-export def run-doctor [cfg: record]: nothing -> list<record> {
+export def workspace-status [workspace: any, cfg: record]: nothing -> list<record> {
+    let rec = if (($workspace | describe) | str starts-with 'record') {
+        $workspace
+    } else {
+        discover make-record $workspace $cfg
+    }
+    [(status-row self $rec)] | append ($rec.children | each {|c| status-row child $c })
+}
+
+def check [name: string, target: string, ok: bool, message: string]: nothing -> record {
+    {check: $name, target: $target, ok: $ok, message: $message}
+}
+
+def git-health-error [dir: path, kind: string] {
+    let inside = (git-query $dir [rev-parse --is-inside-work-tree])
+    if $inside.exit_code != 0 { return ($inside.stderr | str trim) }
+    if ($inside.stdout | str trim) != 'true' { return 'not inside a work tree' }
+    if $kind != 'worktree' { return null }
+
+    # A copied or manually moved .git pointer can resolve successfully while
+    # the linked checkout's administrative directory still names another path.
+    let result = (git-query $dir [rev-parse --absolute-git-dir])
+    if $result.exit_code != 0 { return ($result.stderr | str trim) }
+    let admin = ($result.stdout | str replace --regex '\n\z' '')
+    try {
+        # A regular checkout with --separate-git-dir (and a submodule) need
+        # not have a backlink; only linked worktrees use commondir.
+        if not ($admin | path join commondir | path exists --no-symlink) { return null }
+        let backlink = ($admin | path join gitdir)
+        if ($backlink | path type) != 'file' { return 'missing or invalid worktree backlink' }
+        let path = (open --raw $backlink | str replace --regex '\n\z' '')
+        if ($admin | path join $path | path expand) != ($dir | path join .git) {
+            return $"worktree backlink points elsewhere: ($path)"
+        }
+        null
+    } catch {|err| $err.msg }
+}
+
+def workspace-checks [roots: list<string>, has_git: bool]: nothing -> list<record> {
     mut checks = []
+    mut pending = $roots
+    mut seen = {}
+    while ($pending | is-not-empty) {
+        let dir = ($pending | last | path expand)
+        $pending = ($pending | drop)
+        if $dir in $seen { continue }
+        $seen = ($seen | insert $dir true)
 
-    let cfg_path = (config config-path)
-    $checks = ($checks | append {
-        check: 'config'
-        target: $cfg_path
-        ok: ($cfg_path | path exists)
-        message: (if ($cfg_path | path exists) { 'config file found' } else { 'config file not found (using empty defaults)' })
-    })
-
-    let git_path = (which git)
-    $checks = ($checks | append {
-        check: 'binary'
-        target: 'git'
-        ok: ($git_path | is-not-empty)
-        message: (if ($git_path | is-not-empty) { $git_path | first | get path } else { 'git not found on PATH' })
-    })
-
-    for row in ($cfg.groups | transpose name root) {
-        let ok = (($row.root | path type) == 'dir')
-        $checks = ($checks | append {
-            check: 'group'
-            target: $"($row.name) -> ($row.root)"
-            ok: $ok
-            message: (if $ok { 'directory exists' } else { 'group directory missing' })
-        })
-    }
-
-    for pin in $cfg.pins {
-        let ok = (($pin | path type) == 'dir')
-        $checks = ($checks | append {
-            check: 'pin'
-            target: $pin
-            ok: $ok
-            message: (if $ok { 'directory exists' } else { 'pinned directory missing' })
-        })
-    }
-
-    let workspaces = (discover list-workspaces $cfg)
-    for w in $workspaces {
-        let manifest_check = (children validate-manifest $w.path)
-        if not $manifest_check.ok {
-            $checks = ($checks | append {
-                check: 'manifest'
-                target: (children manifest-path $w.path)
-                ok: false
-                message: $"invalid .ws.toml: ($manifest_check.error)"
-            })
+        let probe = (try { {kind: (children detect-kind $dir)} } catch {|err| {error: $err.msg} })
+        if 'error' in $probe {
+            $checks = ($checks | append (check workspace $dir false $probe.error))
+            continue
+        }
+        # A symlink entry listed under a group need not point to a directory.
+        if $probe.kind == 'missing' { continue }
+        if $has_git and $probe.kind in ['worktree' 'repo'] {
+            let issue = (git-health-error $dir $probe.kind)
+            if $issue != null {
+                $checks = ($checks | append (check $probe.kind $dir false $"broken ($probe.kind) .git metadata: ($issue)"))
+            }
         }
 
-        for c in $w.children {
+        let manifest = (children validate-manifest $dir)
+        if not $manifest.ok {
+            $checks = ($checks | append (check manifest (children manifest-path $dir) false $"invalid .ws.toml: ($manifest.error)"))
+            continue
+        }
+        for c in (children read-children $dir) {
+            let edge = $"($dir) -> ($c.raw_path)"
+            if $c.owned {
+                let issue = (try { children assert-owned $dir $c; null } catch {|err| $err.msg })
+                if $issue != null {
+                    $checks = ($checks | append (check ownership $edge false $issue))
+                }
+            }
             if $c.missing {
-                $checks = ($checks | append {
-                    check: 'child'
-                    target: $"($w.path) -> ($c.raw_path)"
-                    ok: false
-                    message: $"missing child directory: ($c.path)"
-                })
-            }
-        }
-
-        if $w.kind == 'worktree' {
-            let valid = ((^git -C $w.path rev-parse --is-inside-work-tree | complete).exit_code == 0)
-            if not $valid {
-                $checks = ($checks | append {
-                    check: 'worktree'
-                    target: $w.path
-                    ok: false
-                    message: 'broken worktree .git pointer'
-                })
+                $checks = ($checks | append (check child $edge false $"missing child directory: ($c.path)"))
+            } else {
+                $pending = ($pending | append $c.path)
             }
         }
     }
-
     $checks
+}
+
+# Unlike tolerant `list` discovery, doctor must tell a failed directory read
+# from an empty group, without abandoning other configured roots.
+def probe-source [kind: string, dir: path, target: string]: nothing -> record {
+    try {
+        let root = ($dir | path expand)
+        if ($root | path type) != 'dir' {
+            return {check: (check $kind $target false $"($kind) directory missing"), roots: []}
+        }
+        let roots = if $kind == 'group' {
+            ls --full-paths $root | where type in [dir symlink] | get name
+        } else { [$root] }
+        {check: (check $kind $target true 'directory exists'), roots: $roots}
+    } catch {|err|
+        {check: (check $kind $target false $"cannot inspect directory: ($err.msg)"), roots: []}
+    }
+}
+
+export def run-doctor []: nothing -> list<record> {
+    let result = (try { config inspect-config } catch {|err|
+        {config: (config default-config), path: 'ws config', exists: false, errors: [$err.msg]}
+    })
+    let valid = ($result.errors | is-empty)
+    let message = if not $valid { $result.errors | str join '; ' } else if $result.exists {
+        'config file valid'
+    } else { 'config file not found (using empty defaults)' }
+    let binary = (which --all git | where type == external)
+    let has_git = ($binary | is-not-empty)
+    mut checks = [
+        (check config $result.path $valid $message)
+        (check binary git $has_git (if $has_git { $binary | first | get path } else { 'git not found on PATH' }))
+    ]
+
+    let cfg = $result.config
+    mut roots = []
+    for row in ($cfg.groups | transpose name root) {
+        let probe = (probe-source group $row.root $"($row.name) -> ($row.root)")
+        $checks = ($checks | append $probe.check)
+        $roots = ($roots | append $probe.roots)
+    }
+    for pin in $cfg.pins {
+        let probe = (probe-source pin $pin $pin)
+        $checks = ($checks | append $probe.check)
+        $roots = ($roots | append $probe.roots)
+    }
+    $checks | append (workspace-checks $roots $has_git)
 }

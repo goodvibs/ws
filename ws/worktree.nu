@@ -1,105 +1,134 @@
-# Git worktree lifecycle and safe workspace removal.
-
+# Create Git worktrees. Removal (including recursive workspace policy) lives
+# in remove.nu; rollback here is limited to resources created by this add.
 use children.nu
 use discover.nu
+use includes.nu
 
-def copy-include-item [src: path, main_repo: path, target: path] {
-    let prefix = if $main_repo == '/' { '/' } else { $"($main_repo)/" }
-    let src_no_follow = ($src | path expand --no-symlink)
-    if not ($src_no_follow | str starts-with $prefix) {
-        return
-    }
-
-    let rel = ($src_no_follow | path relative-to $main_repo)
-    let dest = ($target | path join $rel)
-    let kind = ($src_no_follow | path type)
-
-    if $kind == 'dir' {
-        if not ($dest | path exists) {
-            mkdir $dest
-        }
-        let sub_entries = (try { ls --all --full-paths $src_no_follow } catch { [] })
-        for entry in $sub_entries {
-            copy-include-item $entry.name $main_repo $target
-        }
-    } else {
-        let dest_parent = ($dest | path dirname)
-        if not ($dest_parent | path exists) {
-            mkdir $dest_parent
-        }
-        if ($dest | path type) == 'symlink' {
-            rm --force $dest
-        }
-        cp --no-dereference --force --preserve [mode timestamps] $src_no_follow $dest
-    }
+def checked [r: record] {
+    if $r.exit_code != 0 { error make {msg: ($r.stderr | str trim | default --empty $"command failed with status ($r.exit_code)")} }
+    $r.stdout
 }
 
-def copy-worktree-includes [main_repo: path, target: path, include_file: path] {
-    let entries = (
-        open --raw $include_file
-        | lines
-        | each {|line| $line | str trim }
-        | where {|line| ($line | is-not-empty) and not ($line | str starts-with '#') }
-    )
-
-    let repo_root = ($main_repo | path expand)
-    cd $repo_root
-    for line in $entries {
-        let pattern = ($line | str replace --regex '^\./' '')
-        let is_unsafe = (
-            ($pattern | str starts-with '/')
-            or $pattern == '..'
-            or ($pattern | str starts-with '../')
-            or ($pattern | str ends-with '/..')
-            or ($pattern | str contains '/../')
-        )
-        if $is_unsafe {
-            print -e $"ws: skipping unsafe ($include_file | path basename) entry: ($line)"
-            continue
-        }
-
-        let matches = (do --ignore-errors { glob $pattern } | default [])
-        for match_path in $matches {
-            copy-include-item $match_path $repo_root $target
-        }
-    }
+def --wrapped git-line [repo: path, ...args: string] {
+    checked (^git -C $repo ...$args | complete) | str replace --regex '\n\z' ''
 }
 
-def resolve-default-remote [main_repo: path]: nothing -> any {
-    let res = (^git -C $main_repo remote | complete)
-    if $res.exit_code != 0 {
-        return null
-    }
-    let remotes = ($res.stdout | lines | each { str trim } | where { is-not-empty })
-    if ('origin' in $remotes) {
-        'origin'
-    } else if ($remotes | length) == 1 {
-        $remotes | first
-    } else {
-        null
+def remote-name [repo: path] {
+    let remotes = (git-line $repo remote | lines)
+    if 'origin' in $remotes { 'origin' } else if ($remotes | length) == 1 { $remotes.0 }
+}
+
+def has-ref [repo: path, ref: string] {
+    let r = (^git -C $repo show-ref --verify --quiet -- $ref | complete)
+    match $r.exit_code { 0 => true, 1 => false, _ => { checked $r } }
+}
+
+def worktrees [repo: path] {
+    let raw = (checked (^git -C $repo worktree list --porcelain -z | complete))
+    $raw | split row "\u{0}\u{0}" | where { is-not-empty } | each {|row|
+        let fields = ($row | split row "\u{0}")
+        if not ($fields.0 | str starts-with 'worktree ') { error make {msg: 'invalid git worktree list'} }
+        {path: ($fields.0 | str substring 9..), fields: $fields}
     }
 }
 
 export def resolve-main-repo [repo_dir: path]: nothing -> path {
-    let expanded = ($repo_dir | path expand)
-    let inside = (^git -C $expanded rev-parse --is-inside-work-tree | complete)
-    if $inside.exit_code != 0 {
-        error make { msg: $"not a git repository: ($expanded)" }
+    let dir = ($repo_dir | path expand)
+    let inside = (^git -C $dir rev-parse --is-inside-work-tree | complete)
+    if $inside.exit_code != 0 or ($inside.stdout | str trim) != 'true' {
+        error make {msg: $"not a git repository worktree: ($dir)"}
     }
-
-    let common_res = (^git -C $expanded rev-parse --path-format=absolute --git-common-dir | complete)
-    if $common_res.exit_code != 0 {
-        error make { msg: $"could not resolve git common dir for: ($expanded)" }
-    }
-    let common_dir = ($common_res.stdout | str trim)
-    if ($common_dir | path basename) == '.git' {
-        $common_dir | path dirname
+    let common = (git-line $dir rev-parse --path-format=absolute --git-common-dir)
+    if ($common | path basename) == '.git' {
+        $common | path dirname | path expand --strict
     } else {
-        let top = (^git -C $expanded rev-parse --show-toplevel | complete)
-        if $top.exit_code != 0 {
-            error make { msg: $"could not resolve repository root for: ($expanded)" }
+        git-line $dir rev-parse --show-toplevel | path expand --strict
+    }
+}
+
+# Reserve every missing directory with exclusive mkdir. Even an empty directory
+# that already belonged to the user must never be handed to Git for cleanup.
+def missing-directories [dest: path] {
+    mut cursor = ($dest | path expand --no-symlink)
+    if ($cursor | path type) != null { error make {msg: $"target path already exists: ($cursor)"} }
+    mut suffix = []
+    while ($cursor | path type) == null {
+        $suffix = ($suffix | prepend ($cursor | path basename))
+        $cursor = ($cursor | path dirname)
+    }
+    mut dir = ($cursor | path expand --strict)
+    if ($dir | path type) != 'dir' { error make {msg: $"not a destination directory: ($cursor)"} }
+    mut paths = []
+    for component in $suffix {
+        $dir = ($dir | path join $component)
+        $paths = ($paths | append $dir)
+    }
+    if ($dir | path split | any {|s| ($s | str lowercase) == '.git' }) {
+        error make {msg: $"refusing destination inside Git metadata: ($dir)"}
+    }
+    $paths
+}
+
+def dir-id [dir: path] {
+    if ($dir | path type) != 'dir' or ($dir | path expand --strict) != $dir { return null }
+    let r = if $nu.os-info.name == 'macos' {
+        ^stat -f '%d:%i' $dir | complete
+    } else {
+        ^stat -c '%d:%i' $dir | complete
+    }
+    checked $r
+}
+
+def registration [parent: path, target: path] {
+    let doc = (children load-manifest $parent)
+    $doc.children? | default [] | where {|e| (children child-entry-path $parent $e.path) == $target }
+}
+
+# Git may write these local tracking keys when it creates a branch from a
+# remote ref. Snapshot just those keys, not the whole config or branch section.
+def tracking [repo: path, branch: string] {
+    [remote merge rebase] | each {|suffix|
+        let key = $"branch.($branch).($suffix)"
+        let r = (^git -C $repo config --local -z --get-all $key | complete)
+        let values = if $r.exit_code == 1 { [] } else { checked $r | split row "\u{0}" | drop 1 }
+        {key: $key, values: $values}
+    }
+}
+
+def cleanup [repo: path, reserved: list, target: path, branch: string, new_oid: any, before: list, after: list] {
+    let registered = (worktrees $repo | where path == $target)
+    if ($registered | is-not-empty) {
+        let own = ($reserved | where path == $target)
+        if ($own | is-empty) or (dir-id $target) != $own.0.id or $"branch refs/heads/($branch)" not-in $registered.0.fields {
+            error make {msg: $"worktree identity changed; kept ($target) and branch ($branch)"}
         }
-        $top.stdout | str trim
+        checked (^git -C $repo worktree remove --force -- $target | complete) | ignore
+    }
+    if $new_oid != null {
+        let ref = $"refs/heads/($branch)"
+        if (worktrees $repo | any {|w| $"branch ($ref)" in $w.fields }) {
+            error make {msg: $"branch ($branch) is in use; kept it"}
+        }
+        checked (^git -C $repo update-ref --no-deref -d $ref $new_oid | complete) | ignore
+        let current = (tracking $repo $branch)
+        for pair in ($before | enumerate) {
+            let i = $pair.index
+            let old = $pair.item
+            if ($after | is-empty) or $old == ($after | get $i) { continue }
+            if ($current | get $i) != ($after | get $i) {
+                error make {msg: $"tracking configuration changed; kept ($old.key)"}
+            }
+            checked (^git -C $repo config --local --unset-all $old.key | complete) | ignore
+            for value in $old.values {
+                checked (^git -C $repo config --local --add $old.key $value | complete) | ignore
+            }
+        }
+    }
+    for d in ($reserved | reverse) {
+        if ($d.path | path type) == null { continue }
+        if (dir-id $d.path) != $d.id { error make {msg: $"directory identity changed; kept ($d.path)"} }
+        # Empty directories only: never recursively clean up an unknown file.
+        checked (^rmdir $d.path | complete) | ignore
     }
 }
 
@@ -111,305 +140,105 @@ export def add-worktree [
     --dest: path
     --parent: path
 ]: nothing -> record {
-    let clean_branch = ($branch | str trim)
-    if ($clean_branch | is-empty) {
-        error make { msg: 'branch name cannot be empty' }
+    if ($branch | str trim | is-empty) { error make {msg: 'branch name cannot be empty'} }
+    if ($branch | str starts-with '-') { error make {msg: $"invalid git branch name: ($branch)"} }
+    if $dest != null and $parent != null { error make {msg: 'cannot specify both --dest and --parent'} }
+    let main = (resolve-main-repo ($repo | default $env.PWD))
+    let valid = (^git -C $main check-ref-format --branch $branch | complete)
+    if $valid.exit_code != 0 or ($valid.stdout | str replace --regex '\n\z' '') != $branch {
+        error make {msg: $"invalid git branch name: ($branch)"}
     }
-    if ($dest != null) and ($parent != null) {
-        error make { msg: 'cannot specify both --dest and --parent' }
+    if $base != null and (($base | str starts-with '-') or ($base | str trim | is-empty)) {
+        error make {msg: $"invalid git base: ($base)"}
     }
+    let remote = (remote-name $main)
+    let local = (has-ref $main $"refs/heads/($branch)")
+    if not $local and (^git -C $main symbolic-ref --quiet $"refs/heads/($branch)" | complete).exit_code == 0 {
+        error make {msg: $"refusing to overwrite an existing symbolic branch ref: ($branch)"}
+    }
+    let remote_ref = if $remote != null { $"refs/remotes/($remote)/($branch)" }
+    let on_remote = ($remote_ref != null and (has-ref $main $remote_ref))
+    if $base != null and ($local or $on_remote) {
+        error make {msg: $"cannot use --base when branch '($branch)' already exists"}
+    }
+    let start = if $base != null { $base } else if $on_remote { $remote_ref } else if $remote != null {
+        let head = (^git -C $main symbolic-ref --quiet $"refs/remotes/($remote)/HEAD" | complete)
+        if $head.exit_code == 0 { $head.stdout | str replace --regex '\n\z' '' } else { 'HEAD' }
+    } else { 'HEAD' }
+    let oid = if not $local { git-line $main rev-parse --verify --end-of-options $"($start)^{commit}" }
 
-    let repo_dir = (($repo | default $env.PWD) | path expand)
-    let main_repo = (resolve-main-repo $repo_dir)
-    let repo_name = ($main_repo | path basename)
-
-    let target = if ($dest != null) {
-        $dest | path expand
-    } else if ($parent != null) {
-        let parent_dir = ($parent | path expand)
-        if ($parent_dir | path type) != 'dir' {
-            error make { msg: $"parent workspace directory does not exist: ($parent_dir)" }
+    let name = ($main | path basename)
+    let parent_dir = if $parent != null {
+        if ($parent | str trim | is-empty) or ($parent | path expand | path type) != 'dir' {
+            error make {msg: $"parent workspace directory does not exist: ($parent)"}
         }
-        $parent_dir | path join $repo_name
-    } else {
-        let slug = (
-            $clean_branch
-            | str replace --all --regex '[/\s]+' '-'
-            | str replace --all --regex '[^A-Za-z0-9._-]+' '-'
-            | str replace --all --regex '-{2,}' '-'
-            | str trim --char '-'
-        )
-        if ($slug | is-empty) {
-            error make { msg: $"could not derive a valid directory slug from branch: ($clean_branch)" }
+        $parent | path expand --strict
+    }
+    let candidate = if $dest != null { $dest } else if $parent_dir != null { $parent_dir | path join $name } else {
+        let slug = ($branch | str replace --all --regex '[^A-Za-z0-9._-]+' '-' | str replace --all --regex '-+' '-' | str trim --char '-')
+        if ($slug | is-empty) or ($cfg.worktree.separator | str contains '/') {
+            error make {msg: $"could not derive a directory name for branch: ($branch)"}
         }
-        ($main_repo | path dirname) | path join $"($repo_name)($cfg.worktree.separator)($slug)"
+        ($main | path dirname) | path join $"($name)($cfg.worktree.separator)($slug)"
+    }
+    let dirs = (missing-directories $candidate)
+    let target = ($dirs | last)
+    let common = (git-line $main rev-parse --path-format=absolute --git-common-dir | path expand --strict)
+    if (try { $target | path relative-to $common | ignore; true } catch { false }) {
+        error make {msg: $"refusing destination inside Git metadata: ($target)"}
+    }
+    if (worktrees $main | any {|w| $w.path == $target }) { error make {msg: $"worktree already registered: ($target)"} }
+    let prior_entry = if $parent_dir == null { [] } else { registration $parent_dir $target }
+    if ($prior_entry | length) > 1 { error make {msg: $"ambiguous existing child entry: ($target)"} }
+    if ($prior_entry | is-not-empty) {
+        children assert-owned $parent_dir {owned: true, path: $target, raw_path: $prior_entry.0.path}
     }
 
-    if ($target | path exists) {
-        error make { msg: $"target path already exists: ($target)" }
-    }
-
-    let remote = (resolve-default-remote $main_repo)
-    let has_local = ((^git -C $main_repo show-ref --verify --quiet $"refs/heads/($clean_branch)" | complete).exit_code == 0)
-    let has_remote = if ($remote != null) {
-        ((^git -C $main_repo show-ref --verify --quiet $"refs/remotes/($remote)/($clean_branch)" | complete).exit_code == 0)
-    } else {
-        false
-    }
-
-    if ($base | is-not-empty) and ($has_local or $has_remote) {
-        error make { msg: $"cannot use --base when branch '($clean_branch)' already exists" }
-    }
-
-    let target_parent = ($target | path dirname)
-    if not ($target_parent | path exists) {
-        mkdir $target_parent
-    }
-
-    let add_args = if $has_local {
-        ['worktree' 'add' $target $clean_branch]
-    } else if $has_remote {
-        ['worktree' 'add' '-b' $clean_branch $target $"($remote)/($clean_branch)"]
-    } else {
-        let resolved_base = if ($base | is-not-empty) {
-            $base
-        } else if ($remote != null) {
-            let sym = (^git -C $main_repo symbolic-ref --quiet $"refs/remotes/($remote)/HEAD" | complete)
-            let sym_out = ($sym.stdout | str trim)
-            if $sym.exit_code == 0 and ($sym_out | is-not-empty) {
-                $sym_out
-            } else {
-                'HEAD'
+    let before = if $local { [] } else { tracking $main $branch }
+    mut reserved = []
+    mut created_oid: any = null
+    mut after = []
+    mut registering = false
+    let result = try {
+        for d in $dirs {
+            checked (^mkdir $d | complete) | ignore
+            $reserved = ($reserved | append {path: $d, id: (dir-id $d)})
+        }
+        if not $local {
+            # Separate exclusive branch creation from checkout. An add failure
+            # (including a failing checkout hook) now has unambiguous ownership.
+            checked (^git -C $main branch -- $branch $start | complete) | ignore
+            $created_oid = $oid
+            $after = (tracking $main $branch)
+        }
+        checked (^git -C $main worktree add -- $target $branch | complete) | ignore
+        if (dir-id $target) != ($reserved | last | get id) { error make {msg: $"worktree identity changed: ($target)"} }
+        includes copy $main $target $cfg.worktree.include_file
+        let rec = (discover make-record $target $cfg)
+        # Last fallible operation: no Git or copy errors can invalidate a
+        # successful parent registration.
+        if $parent_dir != null {
+            let current_entry = (registration $parent_dir $target)
+            $registering = true
+            if $current_entry != $prior_entry {
+                error make {msg: $"child registration changed during add: ($target); retry"}
             }
-        } else {
-            'HEAD'
+            children add-child $parent_dir $target --owned | ignore
         }
-        ['worktree' 'add' '-b' $clean_branch $target $resolved_base]
-    }
-
-    let add_res = (^git -C $main_repo ...$add_args | complete)
-    if $add_res.exit_code != 0 {
-        let err_msg = ($add_res.stderr | str trim)
-        error make { msg: (if ($err_msg | is-not-empty) { $err_msg } else { $"git worktree add failed with code ($add_res.exit_code)" }) }
-    }
-
-    let include_file = ($main_repo | path join $cfg.worktree.include_file)
-    if ($include_file | path type) == 'file' {
-        copy-worktree-includes $main_repo $target $include_file
-    }
-
-    if ($parent != null) {
-        children add-child ($parent | path expand) $target --owned | ignore
-    }
-
-    discover make-record $target $cfg
-}
-
-export def remove-worktree [
-    worktree_dir: path
-    --force
-]: nothing -> record {
-    let target = ($worktree_dir | path expand)
-
-    if ($target | path type) != 'dir' {
-        error make { msg: $"directory does not exist: ($target)" }
-    }
-
-    if (($target | path join '.git') | path type) != 'file' {
-        error make { msg: $"refusing to remove \(not a linked git worktree\): ($target)" }
-    }
-
-    let common_res = (^git -C $target rev-parse --path-format=absolute --git-common-dir | complete)
-    if $common_res.exit_code != 0 {
-        error make { msg: $"could not resolve git common dir for: ($target)" }
-    }
-    let common_dir = ($common_res.stdout | str trim)
-    if ($common_dir | is-empty) or (($common_dir | path type) != 'dir') {
-        error make { msg: $"could not resolve git common dir for: ($target)" }
-    }
-
-    let rm_args = if $force {
-        ['worktree' 'remove' '--force' $target]
-    } else {
-        ['worktree' 'remove' $target]
-    }
-
-    let rm_res = (^git -C $common_dir ...$rm_args | complete)
-    if $rm_res.exit_code != 0 {
-        let err_msg = ($rm_res.stderr | str trim)
-        error make { msg: (if ($err_msg | is-not-empty) { $err_msg } else { $"git worktree remove failed with code ($rm_res.exit_code)" }) }
-    }
-
-    {
-        path: $target
-        kind: 'worktree'
-        removed: true
-    }
-}
-
-def linked-worktrees [repo_dir: path]: nothing -> list<path> {
-    let root = ($repo_dir | path expand)
-    let res = (^git -C $root worktree list --porcelain | complete)
-    if $res.exit_code != 0 {
-        return []
-    }
-    $res.stdout
-    | lines
-    | where {|line| $line | str starts-with 'worktree ' }
-    | each {|line| $line | str replace 'worktree ' '' | str trim | path expand }
-    | where {|p| ($p != $root) and ($p | path exists) }
-}
-
-def collect-removal-paths [
-    target_dir: path
-    --recursive
-    --visited: list<path> = []
-]: nothing -> list<path> {
-    let target = ($target_dir | path expand)
-    if ($target in $visited) {
-        return []
-    }
-    mut seen = ($visited | append $target)
-    mut planned = [$target]
-    if $recursive and (($target | path type) == 'dir') {
-        let child_list = (children read-children $target)
-        for c in $child_list {
-            if $c.owned and not $c.missing {
-                let sub = (collect-removal-paths $c.path --recursive --visited=$seen)
-                $seen = ($seen | append $sub | uniq)
-                $planned = ($planned | append $sub | uniq)
+        {value: $rec}
+    } catch {|err| {failure: $err.msg, details: $err.details} }
+    if 'failure' in $result {
+        let incomplete = try {
+            if $registering and (registration $parent_dir $target) != $prior_entry {
+                error make {msg: $"parent registration changed; kept registered worktree ($target) and branch ($branch)"}
             }
+            cleanup $main $reserved $target $branch $created_oid $before $after
+            null
+        } catch {|err| $err.msg }
+        if $incomplete != null {
+            error make {msg: $"($result.failure); cleanup incomplete for ($target), branch ($branch): ($incomplete)", inner: [$result.details]}
         }
+        error make {msg: $result.failure, inner: [$result.details]}
     }
-    $planned
-}
-
-def worktree-dirty [dir: path, --ignore-manifest]: nothing -> bool {
-    let res = (^git -C $dir status --porcelain=v2 | complete)
-    if $res.exit_code != 0 {
-        return false
-    }
-    let manifest_entry = $"? ($children.MANIFEST_NAME)"
-    let dirty_lines = (
-        $res.stdout
-        | lines
-        | where {|line| ($line | str trim) != '' }
-        | where {|line| not ($ignore_manifest and ($line == $manifest_entry)) }
-    )
-    $dirty_lines | is-not-empty
-}
-
-def preflight-remove [
-    target_dir: path
-    --recursive
-    --force
-    --planned: list<path> = []
-    --visited: list<path> = []
-] {
-    let target = ($target_dir | path expand)
-    if ($target in $visited) {
-        return
-    }
-    if ($target | path type) != 'dir' {
-        error make { msg: $"workspace directory does not exist: ($target)" }
-    }
-
-    let kind = (children detect-kind $target)
-    let child_list = (children read-children $target)
-
-    if ($child_list | is-not-empty) and not $recursive {
-        let names = ($child_list | get name | str join ', ')
-        error make { msg: $"workspace has ($child_list | length) child\(ren\) \(($names)\); deal with children first or pass --recursive" }
-    }
-
-    if $kind == 'repo' {
-        if not $force {
-            error make { msg: $"refusing to remove git repository without --force: ($target)" }
-        }
-        let active_wt = (linked-worktrees $target | where {|p| not ($p in $planned) })
-        if ($active_wt | is-not-empty) {
-            let list_str = ($active_wt | str join ', ')
-            error make { msg: $"refusing to remove git repository with active linked worktree\(s\) \(($list_str)\): ($target)" }
-        }
-    }
-
-    if $kind == 'worktree' and not $force {
-        let will_remove_manifest = if $recursive and ($child_list | is-not-empty) {
-            let manifest = (children manifest-path $target)
-            if ($manifest | path type) == 'file' {
-                let remaining = (try { open $manifest | reject -o children } catch { {} })
-                $remaining | is-empty
-            } else {
-                false
-            }
-        } else {
-            false
-        }
-        if (worktree-dirty $target --ignore-manifest=$will_remove_manifest) {
-            error make { msg: $"refusing to remove dirty worktree without --force: ($target)" }
-        }
-    }
-
-    if ($child_list | is-not-empty) and $recursive {
-        let next_visited = ($visited | append $target)
-        for c in $child_list {
-            if not $c.owned or $c.missing {
-                continue
-            }
-            preflight-remove $c.path --recursive --force=$force --planned=$planned --visited=$next_visited
-        }
-    }
-}
-
-def execute-remove [
-    target_dir: path
-    --recursive
-    --force
-]: nothing -> record {
-    let target = ($target_dir | path expand)
-    let kind = (children detect-kind $target)
-    let child_list = (children read-children $target)
-
-    mut removed_children = []
-    mut detached_children = []
-
-    if ($child_list | is-not-empty) and $recursive {
-        for c in $child_list {
-            if $c.owned and not $c.missing {
-                if ($c.path | path type) == 'dir' {
-                    execute-remove $c.path --recursive --force=$force | ignore
-                }
-                $removed_children = ($removed_children | append $c.path)
-            } else {
-                $detached_children = ($detached_children | append $c.path)
-            }
-        }
-        children write-children $target []
-    }
-
-    if $kind == 'worktree' {
-        remove-worktree $target --force=$force | ignore
-    } else {
-        rm --recursive --force $target
-    }
-
-    {
-        path: $target
-        kind: $kind
-        removed: true
-        removed_children: $removed_children
-        detached_children: $detached_children
-    }
-}
-
-export def remove-workspace [
-    target_dir: path
-    cfg: record
-    --recursive
-    --force
-]: nothing -> record {
-    let target = ($target_dir | path expand)
-    let planned = (collect-removal-paths $target --recursive=$recursive)
-    preflight-remove $target --recursive=$recursive --force=$force --planned=$planned
-    execute-remove $target --recursive=$recursive --force=$force
+    $result.value
 }

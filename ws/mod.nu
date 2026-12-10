@@ -1,14 +1,20 @@
 # Nushell-native workspace manager (`use ws`).
 
 use config.nu [load]
-use children.nu [add-child find-child detach-child]
+use children.nu [add-child]
 use discover.nu [list-workspaces make-record create-workspace]
-use resolve.nu [resolve-target complete-targets complete-groups]
+use resolve.nu [select-target complete-targets complete-groups]
 use status.nu [workspace-status run-doctor]
-use worktree.nu [add-worktree remove-worktree remove-workspace]
+use worktree.nu [add-worktree]
+use remove.nu [remove-worktree remove-workspace remove-child]
 
 def complete-kinds []: nothing -> list<string> {
     ['default' 'repo' 'worktree']
+}
+
+def selected-record [target: any, cfg: record] {
+    let s = (select-target $target $cfg)
+    make-record $s.entry $cfg --group=$s.group
 }
 
 def normalize-workspace [item: any, cfg: record]: nothing -> record {
@@ -17,11 +23,11 @@ def normalize-workspace [item: any, cfg: record]: nothing -> record {
         if ('kind' in $item) and ('name' in $item) and ('children' in $item) {
             $item
         } else {
-            make-record $item.path $cfg
+            let rec = (make-record $item.path $cfg)
+            $rec | update name ($item.name? | default $rec.name)
         }
     } else if $t == 'string' {
-        let p = (resolve-target $item $cfg --must-exist)
-        make-record $p $cfg
+        selected-record $item $cfg
     } else {
         error make { msg: $"unsupported workspace input type: ($t)" }
     }
@@ -44,14 +50,9 @@ def pick-workspace [cfg: record]: nothing -> record {
     $chosen
 }
 
-def run-on-children [rec: record, action: closure, cfg: record] {
-    $rec.children
-    | where {|c| not $c.missing }
-    | each {|c|
-        let child_rec = (make-record $c.path $cfg)
-        cd $child_rec.path
-        $child_rec | do $action $child_rec
-    }
+def run-in-workspace [rec: record, action: closure] {
+    cd $rec.path
+    $rec | do $action $rec
 }
 
 # List discovered workspaces across configured groups and pins.
@@ -68,8 +69,7 @@ export def info [
     target?: string@complete-targets  # Path, group/name, or unique workspace name (defaults to PWD)
 ]: nothing -> record {
     let cfg = (load)
-    let resolved = (resolve-target $target $cfg --must-exist)
-    make-record $resolved $cfg
+    selected-record $target $cfg
 }
 
 # Resolve a workspace target to its canonical path (defaults to PWD, or --pick to fuzzy-select).
@@ -79,12 +79,12 @@ def ws-path [
 ]: nothing -> path {
     let cfg = (load)
     if $pick {
-        if ($target != null) and (($target | str trim) | is-not-empty) {
+        if $target != null {
             error make { msg: 'cannot pass both a target and --pick' }
         }
         return (pick-workspace $cfg | get path)
     }
-    resolve-target $target $cfg --must-exist
+    select-target $target $cfg | get path
 }
 
 # Resolve a workspace target to its canonical path (defaults to PWD, or --pick to fuzzy-select).
@@ -95,10 +95,10 @@ def --env ws-cd [
     target?: string@complete-targets  # Path, group/name, or unique workspace name
 ] {
     let cfg = (load)
-    let dest = if ($target == null) or (($target | str trim) == '') {
+    let dest = if $target == null {
         pick-workspace $cfg | get path
     } else {
-        resolve-target $target $cfg --must-exist
+        select-target $target $cfg | get path
     }
     cd $dest
 }
@@ -115,40 +115,21 @@ export def exec [
     let piped = $in
     let cfg = (load)
 
-    if ($piped != null) {
-        let items = if (($piped | describe) | str starts-with 'record') {
-            [$piped]
-        } else {
-            $piped
-        }
-
-        if $children {
-            mut results = []
-            for item in $items {
-                let rec = (normalize-workspace $item $cfg)
-                $results = ($results | append (run-on-children $rec $action $cfg))
-            }
-            return $results
-        }
-
-        return (
-            $items | each {|item|
-                let rec = (normalize-workspace $item $cfg)
-                cd $rec.path
-                $rec | do $action $rec
-            }
-        )
+    let parents = if $piped == null {
+        [(selected-record $target $cfg)]
+    } else {
+        let items = if (($piped | describe) =~ '^(list|table)') { $piped } else { [$piped] }
+        $items | where {|item| not (($item | describe) =~ '^record' and ($item.missing? | default false)) }
+        | each {|item| normalize-workspace $item $cfg }
     }
-
-    let resolved = (resolve-target $target $cfg --must-exist)
-    let rec = (make-record $resolved $cfg)
-
-    if $children {
-        return (run-on-children $rec $action $cfg)
+    if not $children and $piped == null {
+        return (run-in-workspace $parents.0 $action)
     }
-
-    cd $rec.path
-    $rec | do $action $rec
+    let selected = if $children {
+        $parents | each {|p| $p.children } | flatten
+        | where {|child| not $child.missing } | each {|child| normalize-workspace $child $cfg }
+    } else { $parents }
+    $selected | each {|rec| run-in-workspace $rec $action }
 }
 
 # Create a new default (or git repo) workspace directory.
@@ -170,9 +151,9 @@ export def "worktree add" [
     --parent (-p): string@complete-targets # Parent workspace to place worktree inside and register as owned child
 ]: nothing -> record {
     let cfg = (load)
-    let repo_path = (resolve-target $repo $cfg --must-exist)
-    let parent_path = if ($parent | is-not-empty) {
-        resolve-target $parent $cfg --must-exist
+    let repo_path = (select-target $repo $cfg | get path)
+    let parent_path = if $parent != null {
+        select-target $parent $cfg | get path
     } else {
         null
     }
@@ -186,8 +167,8 @@ export def "worktree rm" [
     --force (-f)                      # Remove even with uncommitted changes
 ]: nothing -> record {
     let cfg = (load)
-    let resolved = (resolve-target $target $cfg --must-exist)
-    remove-worktree $resolved --force=$force
+    let selected = (select-target $target $cfg --allow-dangling)
+    remove-worktree $selected.entry $cfg --force=$force
 }
 
 # Attach an existing directory as a child of a parent workspace (.ws.toml).
@@ -197,9 +178,9 @@ export def "child add" [
     --owned                                # Mark child as owned by parent workspace
 ]: nothing -> record {
     let cfg = (load)
-    let parent_path = (resolve-target $parent $cfg --must-exist)
-    let child_path = (resolve-target $target $cfg --must-exist)
-    add-child $parent_path $child_path --owned=$owned
+    let parent_path = (select-target $parent $cfg | get path)
+    let child_entry = (select-target $target $cfg | get entry)
+    add-child $parent_path $child_entry --owned=$owned
 }
 
 # Detach a child from a parent workspace (and optionally delete if owned).
@@ -210,21 +191,13 @@ export def "child rm" [
     --force (-f)                           # Force removal if child is dirty or a git repo
 ]: nothing -> record {
     let cfg = (load)
-    let parent_path = (resolve-target $parent $cfg --must-exist)
-    let resolved_hint = (try { resolve-target $target $cfg --must-exist } catch { null })
-    let child = (find-child $parent_path $target --resolved-path=$resolved_hint)
-
-    if $delete {
-        if not $child.owned {
-            error make { msg: $"refusing to delete non-owned child: ($child.path)" }
-        }
-        if not $child.missing {
-            remove-workspace $child.path $cfg --force=$force | ignore
-        }
-    }
-
-    let detached = (detach-child $parent_path $child.path)
-    $detached | insert deleted ($delete and (not $child.missing))
+    let parent_sel = (select-target $parent $cfg)
+    if ($target | str trim | is-empty) { error make {msg: 'child target cannot be empty'} }
+    let hint = (try { select-target $target $cfg --allow-dangling | get entry } catch { null })
+    # Detach edits the selected parent's manifest; only deletion requires a
+    # real path all the way to the directory being removed.
+    let dir = if $delete { $parent_sel.entry } else { $parent_sel.path }
+    remove-child $dir $target $cfg --resolved-path=$hint --delete=$delete --force=$force
 }
 
 # Safely remove a workspace with child and repository guardrails.
@@ -234,8 +207,8 @@ def ws-rm [
     --force (-f)                      # Force removal of dirty worktrees or git repositories
 ]: nothing -> record {
     let cfg = (load)
-    let resolved = (resolve-target $target $cfg --must-exist)
-    remove-workspace $resolved $cfg --recursive=$recursive --force=$force
+    let selected = (select-target $target $cfg --allow-dangling)
+    remove-workspace $selected.entry $cfg --recursive=$recursive --force=$force
 }
 
 # Safely remove a workspace with child and repository guardrails.
@@ -246,12 +219,11 @@ export def status [
     target?: string@complete-targets  # Workspace target (defaults to PWD)
 ]: nothing -> list<record> {
     let cfg = (load)
-    let resolved = (resolve-target $target $cfg --must-exist)
-    workspace-status $resolved $cfg
+    let selected = (select-target $target $cfg)
+    workspace-status $selected.entry $cfg
 }
 
 # Run health checks on ws configuration, groups, git, children, and worktrees.
 export def doctor []: nothing -> list<record> {
-    let cfg = (load)
-    run-doctor $cfg
+    run-doctor
 }

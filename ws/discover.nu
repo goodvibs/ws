@@ -2,12 +2,17 @@
 
 use children.nu
 
+# Nu expands `...` and longer all-dot components as multiple parent steps.
+export def direct-name [name: string]: nothing -> bool {
+    ($name | str trim | is-not-empty) and not ($name =~ '^\.+$|^~|[/\\]')
+}
+
 export def infer-group [dir: path, cfg: record]: nothing -> any {
-    let parent = ($dir | path expand | path dirname)
+    let parent = ($dir | path expand --no-symlink | path dirname)
     let matches = (
         $cfg.groups
         | transpose name root
-        | where {|row| $row.root == $parent }
+        | where {|row| ($row.root | path split | path join) == $parent }
     )
     if ($matches | is-empty) {
         null
@@ -33,11 +38,11 @@ export def make-record [
     let resolved_group = if ($group != null) {
         $group
     } else {
-        infer-group $expanded $cfg
+        infer-group $dir $cfg
     }
 
     {
-        name: ($expanded | path basename)
+        name: ($dir | path expand --no-symlink | path basename)
         path: $expanded
         group: $resolved_group
         kind: (children detect-kind $expanded)
@@ -57,28 +62,20 @@ export def create-workspace [
         error make { msg: 'workspace name or path cannot be empty' }
     }
 
-    let target = if ($group | is-not-empty) {
+    let target = if ($group != null) {
         if not ($group in ($cfg.groups | columns)) {
             let available = ($cfg.groups | columns | str join ', ')
             error make { msg: $"unknown group '($group)' (available: ($available))" }
         }
-        let invalid_name = (
-            ($clean | str starts-with '/')
-            or ($clean | str starts-with '~')
-            or ($clean | str contains '/')
-            or ($clean | str contains '\')
-            or $clean == '.'
-            or $clean == '..'
-        )
-        if $invalid_name {
+        if not (direct-name $clean) {
             error make { msg: $"workspace name with --group must be a simple directory name: ($clean)" }
         }
-        ($cfg.groups | get $group) | path join $clean | path expand
+        ($cfg.groups | get $group) | path join $clean
     } else {
-        $clean | path expand
+        $clean | path expand --no-symlink
     }
 
-    if ($target | path exists) {
+    if ($target | path type) != null {
         error make { msg: $"workspace path already exists: ($target)" }
     }
 
@@ -95,76 +92,52 @@ export def create-workspace [
     make-record $target $cfg
 }
 
-export def list-workspaces [
+# Keep entry identity until the caller chooses whether to deduplicate by
+# destination (list) or by selected directory entry (basename resolution).
+export def entries [
     cfg: record
     --group: string
-    --kind: string
 ]: nothing -> list<record> {
-    if ($group | is-not-empty) and not ($group in ($cfg.groups | columns)) {
+    if ($group != null) and not ($group in ($cfg.groups | columns)) {
         let available = ($cfg.groups | columns | str join ', ')
         error make { msg: $"unknown group '($group)' (available: ($available))" }
     }
 
-    if ($kind | is-not-empty) and not ($kind in ['default' 'repo' 'worktree']) {
-        error make { msg: $"invalid kind '($kind)' (expected: default, repo, worktree)" }
-    }
-
-    let group_rows = if ($group | is-not-empty) {
+    let group_rows = if ($group != null) {
         [{ name: $group, root: ($cfg.groups | get $group) }]
     } else {
         $cfg.groups | transpose name root
     }
 
-    mut records = []
-    mut seen = {}
-
-    for g in $group_rows {
-        if ($g.root | path type) != 'dir' {
-            continue
-        }
-
-        let entries = (
-            try {
-                ls --full-paths $g.root | where {|e| $e.type in ['dir' 'symlink'] }
-            } catch {
-                []
-            }
-        )
-
-        for entry in $entries {
-            let p = ($entry.name | path expand)
-            if ($p | path type) != 'dir' or ($p in $seen) {
-                continue
-            }
-            $seen = ($seen | insert $p true)
-            let rec = {
-                name: ($entry.name | path basename)
-                path: $p
-                group: $g.name
-                kind: (children detect-kind $p)
-                modified: $entry.modified
-                children: (children read-children $p)
-            }
-            $records = ($records | append $rec)
-        }
-    }
-
-    if ($group | is-empty) {
-        for pin in $cfg.pins {
-            let p = ($pin | path expand)
-            if ($p | path type) != 'dir' or ($p in $seen) {
-                continue
-            }
-            $seen = ($seen | insert $p true)
-            $records = ($records | append (make-record $p $cfg))
-        }
-    }
-
-    let filtered = if ($kind | is-not-empty) {
-        $records | where {|r| $r.kind == $kind }
+    let grouped = ($group_rows | each {|g|
+        if ($g.root | path expand | path type) != 'dir' { return [] }
+        try {
+            ls --short-names $g.root
+            | where type in ['dir' 'symlink']
+            | each {|e| {entry: ($g.root | path join $e.name), name: $e.name, group: $g.name} }
+        } catch { [] }
+    } | flatten)
+    let pins = if $group == null {
+        $cfg.pins | each {|p| {entry: $p, name: ($p | path basename), group: (infer-group $p $cfg)} }
     } else {
-        $records
+        []
     }
+    $grouped | append $pins | uniq-by entry
+}
 
-    $filtered | sort-by {|r| [($r.name | str lowercase) $r.path] }
+export def list-workspaces [
+    cfg: record
+    --group: string
+    --kind: string
+]: nothing -> list<record> {
+    if ($kind != null) and not ($kind in ['default' 'repo' 'worktree']) {
+        error make { msg: $"invalid kind '($kind)' (expected: default, repo, worktree)" }
+    }
+    entries $cfg --group=$group
+    | insert path {|e| $e.entry | path expand }
+    | where {|e| ($e.path | path type) == 'dir' }
+    | uniq-by path
+    | each {|e| make-record $e.entry $cfg --group=$e.group }
+    | where {|r| $kind == null or $r.kind == $kind }
+    | sort-by {|r| [($r.name | str lowercase) $r.path] }
 }
