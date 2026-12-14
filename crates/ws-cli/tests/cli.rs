@@ -3,11 +3,8 @@
 
 use std::path::PathBuf;
 use std::process::{Command, Output};
-use std::sync::atomic::{AtomicU64, Ordering};
-
-static COUNTER: AtomicU64 = AtomicU64::new(0);
-
 struct Fixture {
+    _tmp: tempfile::TempDir,
     root: PathBuf,
     home: PathBuf,
     work: PathBuf,
@@ -16,11 +13,8 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Fixture {
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let raw = std::env::temp_dir().join(format!("ws-cli-test-{}-{n}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&raw);
-        std::fs::create_dir_all(&raw).unwrap();
-        let root = std::fs::canonicalize(&raw).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
         let home = root.join("home");
         let work = root.join("work");
         let case = root.join("case");
@@ -33,6 +27,7 @@ impl Fixture {
         )
         .unwrap();
         Fixture {
+            _tmp: tmp,
             root,
             home,
             work,
@@ -50,12 +45,6 @@ impl Fixture {
             .env_remove("XDG_CONFIG_HOME")
             .output()
             .unwrap()
-    }
-}
-
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.root);
     }
 }
 
@@ -85,7 +74,7 @@ fn cli_json_flow_and_path_contract() {
     assert_eq!(rec["name"], "proj");
     assert_eq!(rec["group"], "work");
     assert_eq!(rec["kind"], "default");
-    assert!(rec["modified"].as_str().unwrap().ends_with("+00:00"));
+    assert!(rec["modified"].as_str().unwrap().ends_with('Z'));
 
     // path always emits one plain path + newline, never JSON.
     let out = fx.run(&["path", "work/proj"]);
@@ -137,4 +126,54 @@ fn cli_error_channel_and_exit_codes() {
 
     let out = fx.run(&["frobnicate"]);
     assert_eq!(out.status.code(), Some(2));
+}
+
+#[test]
+fn cli_parser_edge_cases() {
+    let fx = Fixture::new();
+    let usage = |args: &[&str]| {
+        let out = fx.run(args);
+        assert_eq!(out.status.code(), Some(2), "args: {args:?}");
+        assert!(out.stdout.is_empty(), "args: {args:?}");
+        let diag: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert_eq!(diag["code"], "usage", "args: {args:?}");
+        diag["message"].as_str().unwrap().to_string()
+    };
+    // Value attached to a boolean flag. (--json anywhere makes the
+    // diagnostic JSON; the pre-scan is argv-wide.)
+    assert!(usage(&["create", "x", "--git=true", "--json"]).contains("does not take a value"));
+    assert!(usage(&["rm", "x", "-f=true", "--json"]).contains("does not take a value"));
+    // Missing option values (end of argv; --json first so it is not eaten
+    // as the missing value).
+    assert!(usage(&["create", "--json", "x", "--group"]).contains("requires a value"));
+    assert!(usage(&["list", "--json", "-g"]).contains("requires a value"));
+    // Duplicate value options are refused; duplicate switches are not.
+    assert!(usage(&["list", "-g", "work", "--group", "work", "--json"]).contains("given twice"));
+    // Unknown short in a bundle.
+    assert!(usage(&["rm", "x", "-rz", "--json"]).contains("unknown option: -z"));
+
+    // Attached short value and `=` long value both work.
+    let out = fx.run(&["create", "proj", "-gwork", "--json"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(stdout_json(&out)["name"], "proj");
+
+    // Combined boolean shorts: -r (recursive) is accepted alongside --dry-run.
+    let out = fx.run(&["rm", "work/proj", "-r", "--dry-run", "--json"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // `--` makes dash-leading tokens positional: `-weird` reaches the
+    // resolver as a target (not_found, exit 1) instead of failing flag
+    // parsing as an unknown short (usage, exit 2).
+    let out = fx.run(&["path", "-weird"]);
+    assert_eq!(out.status.code(), Some(2));
+    let out = fx.run(&["path", "--", "-weird"]);
+    assert_eq!(out.status.code(), Some(1));
 }

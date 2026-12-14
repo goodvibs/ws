@@ -72,135 +72,102 @@ fn read_dir_sorted(dir: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// Wildcard match for one path component (`*`, `?`, `[...]` with ranges and
-/// `[!...]` negation). No separator handling: a component never contains `/`.
-fn component_match(pattern: &[u8], text: &[u8]) -> bool {
-    if pattern.is_empty() {
-        return text.is_empty();
+/// One compiled path component of a `.worktreeinclude` pattern. Per-component
+/// matching is delegated to `globset`; traversal (and the `**` recursion)
+/// stays here so symlink-eligibility pruning is preserved.
+enum Part {
+    Recursive,
+    Literal(String),
+    Glob(globset::GlobMatcher),
+}
+
+fn compile_part(s: &str) -> Part {
+    if s == "**" {
+        return Part::Recursive;
     }
-    match pattern[0] {
-        b'*' => {
-            // Collapse consecutive stars.
-            let mut rest = &pattern[1..];
-            while rest.first() == Some(&b'*') {
-                rest = &rest[1..];
+    if !s.chars().any(|c| matches!(c, '*' | '?' | '[' | '{')) {
+        return Part::Literal(s.to_string());
+    }
+    // Collapse runs of `*` inside a component (globset treats a bare `**`
+    // component specially; we handle that above as recursion).
+    let mut collapsed = String::with_capacity(s.len());
+    let mut prev_star = false;
+    for c in s.chars() {
+        if c == '*' {
+            if prev_star {
+                continue;
             }
-            if rest.is_empty() {
-                return true;
-            }
-            (0..=text.len()).any(|n| component_match(rest, &text[n..]))
+            prev_star = true;
+        } else {
+            prev_star = false;
         }
-        b'?' => {
-            if text.is_empty() {
-                false
-            } else {
-                component_match(&pattern[1..], &text[1..])
-            }
-        }
-        b'[' => {
-            if text.is_empty() {
-                return false;
-            }
-            let mut i = 1;
-            let negate = matches!(pattern.get(1), Some(b'!') | Some(b'^'));
-            if negate {
-                i = 2;
-            }
-            let mut matched = false;
-            let mut first = true;
-            while i < pattern.len() && (first || pattern[i] != b']') {
-                first = false;
-                if i + 2 < pattern.len() && pattern[i + 1] == b'-' && pattern[i + 2] != b']' {
-                    if pattern[i] <= text[0] && text[0] <= pattern[i + 2] {
-                        matched = true;
-                    }
-                    i += 3;
-                } else {
-                    if pattern[i] == text[0] {
-                        matched = true;
-                    }
-                    i += 1;
-                }
-            }
-            if i >= pattern.len() {
-                // Unterminated class: '[' is a literal.
-                if text[0] == b'[' {
-                    return component_match(&pattern[1..], &text[1..]);
-                }
-                return false;
-            }
-            if matched == negate {
-                return false;
-            }
-            component_match(&pattern[i + 1..], &text[1..])
-        }
-        c => {
-            if text.is_empty() || text[0] != c {
-                false
-            } else {
-                component_match(&pattern[1..], &text[1..])
-            }
-        }
+        collapsed.push(c);
+    }
+    match globset::GlobBuilder::new(&collapsed)
+        .literal_separator(true)
+        .build()
+    {
+        Ok(g) => Part::Glob(g.compile_matcher()),
+        // Invalid glob (e.g. unterminated `[`): match the literal name.
+        Err(_) => Part::Literal(s.to_string()),
     }
 }
 
-fn has_glob(part: &str) -> bool {
-    part.chars().any(|c| matches!(c, '*' | '?' | '['))
-}
-
-fn matches(dir: &Path, parts: &[String], target: &Path) -> Vec<PathBuf> {
+fn matches(dir: &Path, parts: &[Part], target: &Path) -> Vec<PathBuf> {
     if parts.is_empty() {
         return vec![dir.to_path_buf()];
     }
     let part = &parts[0];
     let rest = &parts[1..];
     let mut found = Vec::new();
-    if part == "**" {
-        if !rest.is_empty() {
-            found.extend(matches(dir, rest, target));
-        }
-        for child in read_dir_sorted(dir) {
-            if !eligible(&child, target) {
-                continue;
+    match part {
+        Part::Recursive => {
+            if !rest.is_empty() {
+                found.extend(matches(dir, rest, target));
             }
-            if rest.is_empty() {
-                found.push(child.clone());
-                if is_real_dir(&child) {
+            for child in read_dir_sorted(dir) {
+                if !eligible(&child, target) {
+                    continue;
+                }
+                if rest.is_empty() {
+                    found.push(child.clone());
+                    if is_real_dir(&child) {
+                        found.extend(matches(&child, parts, target));
+                    }
+                } else if is_real_dir(&child) {
                     found.extend(matches(&child, parts, target));
                 }
-            } else if is_real_dir(&child) {
-                found.extend(matches(&child, parts, target));
             }
         }
-        return found;
-    }
-    if !has_glob(part) {
-        let literal = dir.join(part);
-        if std::fs::symlink_metadata(&literal).is_ok() && eligible(&literal, target) {
-            if rest.is_empty() {
-                found.push(literal);
-            } else if is_real_dir(&literal) {
-                found.extend(matches(&literal, rest, target));
+        Part::Literal(name) => {
+            let literal = dir.join(name);
+            if std::fs::symlink_metadata(&literal).is_ok() && eligible(&literal, target) {
+                if rest.is_empty() {
+                    found.push(literal);
+                } else if is_real_dir(&literal) {
+                    found.extend(matches(&literal, rest, target));
+                }
+                // A symlink intermediate is never descended through.
             }
-            // A symlink intermediate is never descended through.
         }
-        return found;
-    }
-    for child in read_dir_sorted(dir) {
-        let name = child
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        if !component_match(part.as_bytes(), name.as_bytes()) {
-            continue;
-        }
-        if !eligible(&child, target) {
-            continue;
-        }
-        if rest.is_empty() {
-            found.push(child);
-        } else if is_real_dir(&child) {
-            found.extend(matches(&child, rest, target));
+        Part::Glob(matcher) => {
+            for child in read_dir_sorted(dir) {
+                if !eligible(&child, target) {
+                    continue;
+                }
+                let name = child
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                if !matcher.is_match(Path::new(&name)) {
+                    continue;
+                }
+                if rest.is_empty() {
+                    found.push(child);
+                } else if is_real_dir(&child) {
+                    found.extend(matches(&child, rest, target));
+                }
+            }
         }
     }
     found
@@ -484,13 +451,13 @@ pub fn copy_includes(repo: &Path, target: &Path, include_name: &str) -> WsResult
         {
             continue;
         }
-        let mut pattern: Vec<String> = comps
+        let mut pattern: Vec<Part> = comps
             .iter()
             .filter(|p| !p.is_empty() && **p != ".")
-            .map(|s| s.to_string())
+            .map(|s| compile_part(s))
             .collect();
         if pattern.is_empty() {
-            pattern.push("*".to_string());
+            pattern.push(compile_part("*"));
         }
         selected.extend(matches(repo, &pattern, target));
     }

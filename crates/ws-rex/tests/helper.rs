@@ -8,22 +8,15 @@ use std::process::{Command, Stdio};
 use serde_json::{json, Value};
 
 struct Fx {
+    _tmp: tempfile::TempDir,
     root: PathBuf,
 }
 
 impl Fx {
     fn new() -> Fx {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let root =
-            std::env::temp_dir().join(format!("ws-rex-helper-test-{}-{nanos}", std::process::id()));
-        let root = std::fs::canonicalize(&root).unwrap_or_else(|_| {
-            std::fs::create_dir_all(&root).unwrap();
-            std::fs::canonicalize(&root).unwrap()
-        });
-        Fx { root }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        Fx { _tmp: tmp, root }
     }
     fn state(&self) -> PathBuf {
         self.root.join("state")

@@ -8,7 +8,7 @@
 
 use std::io::Read;
 use std::path::PathBuf;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use rusqlite::{named_params, Connection};
 use serde_json::{json, Map, Value};
@@ -58,40 +58,9 @@ fn run() -> Res<i32> {
     Ok(0)
 }
 
-/// Generate a random UUID (v4) without an external crate.
+/// Generate a random UUID (v4) claim token.
 fn new_token() -> String {
-    let mut b = [0u8; 16];
-    let filled = std::fs::File::open("/dev/urandom")
-        .and_then(|mut f| {
-            use std::io::Read as _;
-            f.read_exact(&mut b)
-        })
-        .is_ok();
-    if !filled {
-        // Fallback entropy: time, pid, and an address-derived mix.
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos() as u64)
-            .unwrap_or(0);
-        let mut x = nanos ^ ((std::process::id() as u64) << 32) ^ 0x9e37_79b9_7f4a_7c15;
-        for a in b.iter_mut() {
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            *a = (x & 0xff) as u8;
-        }
-    }
-    b[6] = (b[6] & 0x0f) | 0x40;
-    b[8] = (b[8] & 0x3f) | 0x80;
-    let h: Vec<String> = b.iter().map(|v| format!("{v:02x}")).collect();
-    format!(
-        "{}-{}-{}-{}-{}",
-        h[..4].join(""),
-        h[4..6].join(""),
-        h[6..8].join(""),
-        h[8..10].join(""),
-        h[10..].join("")
-    )
+    uuid::Uuid::new_v4().to_string()
 }
 
 fn state_home() -> Res<PathBuf> {

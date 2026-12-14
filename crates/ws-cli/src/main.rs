@@ -72,106 +72,83 @@ impl Parsed {
 }
 
 /// Parse flags per `spec`: (long name, short char, takes_value).
+/// Tokenization is delegated to `lexopt`; spec lookup, duplicate detection,
+/// and every diagnostic message/exit-code mapping stay here.
 fn parse_args(args: &[String], spec: &[(&str, Option<char>, bool)]) -> WsResult<Parsed> {
-    let mut out = Parsed {
-        positionals: Vec::new(),
-        values: HashMap::new(),
-        switches: HashSet::new(),
-    };
     let by_long: HashMap<&str, (Option<char>, bool)> =
         spec.iter().map(|(l, s, v)| (*l, (*s, *v))).collect();
     let by_short: HashMap<char, (&str, bool)> = spec
         .iter()
         .filter_map(|(l, s, v)| s.map(|c| (c, (*l, *v))))
         .collect();
-    let mut i = 0;
-    let mut only_positional = false;
-    while i < args.len() {
-        let arg = &args[i];
-        if only_positional {
-            out.positionals.push(arg.clone());
-            i += 1;
-            continue;
+    let mut out = Parsed {
+        positionals: Vec::new(),
+        values: HashMap::new(),
+        switches: HashSet::new(),
+    };
+    // Values arrive as OsString; argv came from env::args (valid UTF-8), but
+    // stay lossy-safe rather than panicking.
+    let to_string = |v: std::ffi::OsString| -> String {
+        v.into_string()
+            .unwrap_or_else(|os| os.to_string_lossy().into_owned())
+    };
+    // from_args (not from_iter): our slice excludes the binary name already.
+    let mut parser = lexopt::Parser::from_args(args.iter().map(std::ffi::OsString::from));
+    // An attached value on a flag (`--git=x`, `-f=x`) surfaces from lexopt as
+    // UnexpectedValue on the following next(); translate it to our diagnostic.
+    let translate = |e: lexopt::Error| match e {
+        lexopt::Error::UnexpectedValue { option, .. } => {
+            WsError::usage(format!("option {option} does not take a value"))
         }
-        if arg == "--" {
-            only_positional = true;
-            i += 1;
-            continue;
-        }
-        if let Some(long) = arg.strip_prefix("--") {
-            let (name, inline_val) = match long.split_once('=') {
-                Some((n, v)) => (n, Some(v.to_string())),
-                None => (long, None),
-            };
-            let Some(&(_, takes_value)) = by_long.get(name) else {
-                return Err(WsError::usage(format!("unknown option: --{name}")));
-            };
-            if takes_value {
-                let value = match inline_val {
-                    Some(v) => v,
-                    None => {
-                        i += 1;
-                        let Some(v) = args.get(i) else {
-                            return Err(WsError::usage(format!(
-                                "option --{name} requires a value"
-                            )));
-                        };
-                        v.clone()
-                    }
+        other => WsError::usage(other.to_string()),
+    };
+    while let Some(arg) = parser.next().map_err(translate)? {
+        match arg {
+            lexopt::Arg::Value(v) => out.positionals.push(to_string(v)),
+            lexopt::Arg::Long(name) => {
+                // Copy out before parser.value() (the &str borrows the parser).
+                let name = name.to_owned();
+                let Some(&(_, takes_value)) = by_long.get(name.as_str()) else {
+                    return Err(WsError::usage(format!("unknown option: --{name}")));
                 };
-                if out.values.insert(name.to_string(), value).is_some() {
-                    return Err(WsError::usage(format!("option --{name} given twice")));
+                if takes_value {
+                    let value = parser
+                        .value()
+                        .map_err(|_| WsError::usage(format!("option --{name} requires a value")))?;
+                    if out
+                        .values
+                        .insert(name.to_string(), to_string(value))
+                        .is_some()
+                    {
+                        return Err(WsError::usage(format!("option --{name} given twice")));
+                    }
+                } else {
+                    out.switches.insert(name.to_string());
                 }
-            } else {
-                if inline_val.is_some() {
-                    return Err(WsError::usage(format!(
-                        "option --{name} does not take a value"
-                    )));
-                }
-                out.switches.insert(name.to_string());
             }
-            i += 1;
-            continue;
-        }
-        if arg.starts_with('-') && arg.len() > 1 && arg != "-" {
-            let chars: Vec<char> = arg[1..].chars().collect();
-            let mut j = 0;
-            let mut consumed_next = false;
-            while j < chars.len() {
-                let c = chars[j];
+            lexopt::Arg::Short(c) => {
                 let Some(&(name, takes_value)) = by_short.get(&c) else {
                     return Err(WsError::usage(format!("unknown option: -{c}")));
                 };
                 if takes_value {
-                    let rest: String = chars[j + 1..].iter().collect();
-                    let value = if !rest.is_empty() {
-                        rest
-                    } else {
-                        i += 1;
-                        consumed_next = true;
-                        let Some(v) = args.get(i) else {
-                            return Err(WsError::usage(format!("option -{c} requires a value")));
-                        };
-                        v.clone()
-                    };
-                    if out.values.insert(name.to_string(), value).is_some() {
+                    let value = parser
+                        .value()
+                        .map_err(|_| WsError::usage(format!("option -{c} requires a value")))?;
+                    if out
+                        .values
+                        .insert(name.to_string(), to_string(value))
+                        .is_some()
+                    {
                         return Err(WsError::usage(format!("option --{name} given twice")));
                     }
-                    break;
+                } else {
+                    out.switches.insert(name.to_string());
                 }
-                out.switches.insert(name.to_string());
-                j += 1;
             }
-            let _ = consumed_next;
-            i += 1;
-            continue;
         }
-        out.positionals.push(arg.clone());
-        i += 1;
     }
     Ok(out)
 }
-
 fn print_json<T: serde::Serialize>(value: &T) {
     let mut s = serde_json::to_string(value).unwrap_or_else(|_| "null".to_string());
     s.push('\n');

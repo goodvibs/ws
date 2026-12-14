@@ -7,8 +7,6 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
-
 use ws_core::context::Context;
 use ws_core::discovery::make_record;
 use ws_core::error::WsError;
@@ -17,9 +15,8 @@ use ws_core::removal::{child_remove, remove_workspace, worktree_remove};
 use ws_core::types::{ChildRmOutcome, RemovalOutcome};
 use ws_core::worktree::{worktree_add, WorktreeAddRequest};
 
-static COUNTER: AtomicU64 = AtomicU64::new(0);
-
 struct Fixture {
+    _tmp: tempfile::TempDir,
     root: PathBuf,
     home: PathBuf,
     work: PathBuf,
@@ -28,11 +25,9 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Fixture {
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let raw = std::env::temp_dir().join(format!("ws-test-{}-{n}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&raw);
-        std::fs::create_dir_all(&raw).unwrap();
-        let root = std::fs::canonicalize(&raw).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        // Canonicalize so /var -> /private/var on macOS matches comparisons.
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
         let home = root.join("home");
         let work = root.join("work");
         let case = root.join("case");
@@ -72,6 +67,7 @@ impl Fixture {
         }
         let ctx = Context::from_env_map(case.clone(), env);
         Fixture {
+            _tmp: tmp,
             root,
             home,
             work,
