@@ -1,0 +1,130 @@
+use serde::Serialize;
+
+/// A discovered or explicitly selected workspace directory.
+///
+/// `entry` is the absolute selected spelling (a group alias keeps its name);
+/// `path` is the canonical directory it resolves to.
+#[derive(Debug, Clone, Serialize)]
+pub struct Workspace {
+    pub name: String,
+    pub entry: String,
+    pub path: String,
+    pub group: Option<String>,
+    pub kind: String,
+    pub modified: Option<String>,
+    /// Registered children; `None` when the manifest is malformed
+    /// (`manifest_error` then carries the diagnostic).
+    pub children: Option<Vec<Child>>,
+    pub manifest_error: Option<String>,
+}
+
+/// A child registration from a parent workspace's `.ws.toml`, resolved.
+#[derive(Debug, Clone, Serialize)]
+pub struct Child {
+    pub name: String,
+    pub path: String,
+    pub raw_path: String,
+    pub owned: bool,
+    pub kind: String,
+    pub missing: bool,
+}
+
+/// One row of `status`: the workspace itself, then its direct children.
+#[derive(Debug, Clone, Serialize)]
+pub struct StatusRow {
+    pub role: String,
+    pub name: String,
+    pub path: String,
+    pub kind: String,
+    pub owned: bool,
+    pub missing: bool,
+    pub branch: Option<String>,
+    pub dirty: Option<bool>,
+    pub changes: Option<i64>,
+    pub ahead: Option<i64>,
+    pub behind: Option<i64>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Check {
+    pub check: String,
+    pub target: String,
+    pub ok: bool,
+    pub message: String,
+}
+
+/// A confirmed (or previewed) filesystem/Git outcome of a removal.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct Effect {
+    pub kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    pub path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub raw_path: Option<String>,
+}
+
+impl Effect {
+    pub fn new(kind: &str, path: String) -> Self {
+        Effect {
+            kind: kind.to_string(),
+            parent: None,
+            path,
+            raw_path: None,
+        }
+    }
+    pub fn detach(entry: String, parent: String, raw_path: String) -> Self {
+        Effect {
+            kind: "detach_child".to_string(),
+            parent: Some(parent),
+            path: entry,
+            raw_path: Some(raw_path),
+        }
+    }
+    pub fn is_physical(&self) -> bool {
+        self.kind == "remove_dir" || self.kind == "remove_worktree"
+    }
+}
+
+/// The result of `--dry-run`: the ordered intended effects of this call only.
+/// It is not a persisted token and authorizes nothing by itself.
+#[derive(Debug, Clone, Serialize)]
+pub struct Preview {
+    pub target: String,
+    pub actions: Vec<Effect>,
+    pub consumes_contents: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RemovalResult {
+    pub path: String,
+    pub kind: String,
+    pub removed: bool,
+    pub removed_children: Vec<String>,
+    pub detached_children: Vec<String>,
+    pub effects: Vec<Effect>,
+}
+
+/// Result of `child rm`: the selected child as it was before detach,
+/// plus whether its directory was deleted by this call and the effects.
+#[derive(Debug, Clone, Serialize)]
+pub struct ChildRmResult {
+    #[serde(flatten)]
+    pub child: Child,
+    pub deleted: bool,
+    pub effects: Vec<Effect>,
+}
+
+/// Outcome of a removal operation in either preview or executed form.
+#[derive(Debug)]
+pub enum RemovalOutcome {
+    Preview(Preview),
+    Done(RemovalResult),
+}
+
+#[derive(Debug)]
+pub enum ChildRmOutcome {
+    Preview(Preview),
+    Done(ChildRmResult),
+}

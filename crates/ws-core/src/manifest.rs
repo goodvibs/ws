@@ -1,0 +1,649 @@
+//! `.ws.toml` child-manifest handling: strict reading, child records,
+//! ownership validation, and snapshot-checked atomic edits.
+
+use crate::context::Context;
+use crate::error::{WsError, WsResult};
+use crate::paths;
+use crate::types::Child;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use toml_edit::{Array, ArrayOfTables, DocumentMut, InlineTable, Item, Table, Value};
+
+pub const MANIFEST_NAME: &str = ".ws.toml";
+
+#[derive(Debug, Clone)]
+pub struct RawEntry {
+    pub raw_path: String,
+    pub owned: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ManifestData {
+    /// Exact original bytes, for optimistic-concurrency checks.
+    pub content: String,
+    pub entries: Vec<RawEntry>,
+}
+
+/// A resolved child plus its selected entry spelling.
+#[derive(Debug, Clone)]
+pub struct ChildEntry {
+    pub child: Child,
+    pub entry: PathBuf,
+}
+
+pub fn manifest_path(parent: &Path) -> PathBuf {
+    parent.join(MANIFEST_NAME)
+}
+
+pub fn detect_kind(dir: &Path) -> String {
+    let md = match std::fs::metadata(dir) {
+        Ok(m) if m.is_dir() => m,
+        _ => return "missing".to_string(),
+    };
+    let _ = md;
+    let dotgit = dir.join(".git");
+    match std::fs::metadata(&dotgit) {
+        Ok(m) if m.is_dir() => "repo".to_string(),
+        Ok(m) if m.is_file() => "worktree".to_string(),
+        _ => "default".to_string(),
+    }
+}
+
+fn entry_type(p: &Path) -> Option<&'static str> {
+    let ft = std::fs::symlink_metadata(p).ok()?.file_type();
+    Some(if ft.is_symlink() {
+        "symlink"
+    } else if ft.is_dir() {
+        "dir"
+    } else if ft.is_file() {
+        "file"
+    } else {
+        "other"
+    })
+}
+
+/// Read the exact manifest bytes: `Ok(None)` when absent.
+pub fn read_manifest_content(parent: &Path) -> WsResult<Option<String>> {
+    let path = manifest_path(parent);
+    match entry_type(&path) {
+        None => Ok(None),
+        Some("file") => {
+            let bytes = std::fs::read(&path).map_err(|e| {
+                WsError::invalid_manifest(format!("invalid manifest ({}): {e}", path.display()))
+            })?;
+            String::from_utf8(bytes).map(Some).map_err(|_| {
+                WsError::invalid_manifest(format!(
+                    "manifest is not valid UTF-8: {}",
+                    path.display()
+                ))
+            })
+        }
+        Some(kind) => Err(WsError::invalid_manifest(format!(
+            "invalid manifest ({}): must be a regular file, not {kind}",
+            path.display()
+        ))),
+    }
+}
+
+enum FieldRef<'a> {
+    Item(&'a Item),
+    Value(&'a Value),
+}
+
+impl FieldRef<'_> {
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            FieldRef::Item(i) => i.as_str(),
+            FieldRef::Value(v) => v.as_str(),
+        }
+    }
+    fn as_bool(&self) -> Option<bool> {
+        match self {
+            FieldRef::Item(i) => i.as_bool(),
+            FieldRef::Value(v) => v.as_bool(),
+        }
+    }
+}
+
+fn entry_field<'a>(item: &'a Item, key: &str) -> Option<FieldRef<'a>> {
+    match item {
+        Item::Table(t) => t.get(key).map(FieldRef::Item),
+        Item::Value(Value::InlineTable(t)) => t.get(key).map(FieldRef::Value),
+        _ => None,
+    }
+}
+
+fn validate_entry_path(id: &str, item: &Item) -> WsResult<String> {
+    match entry_field(item, "path").and_then(|v| v.as_str().map(|s| s.to_string())) {
+        Some(s) if !s.trim().is_empty() && !s.contains('\0') => Ok(s.to_string()),
+        _ => Err(WsError::invalid_manifest(format!(
+            "{id}.path must be a nonempty path string"
+        ))),
+    }
+}
+
+/// Parse and validate a manifest document body.
+pub fn parse_manifest(content: &str, path: &Path) -> WsResult<Vec<RawEntry>> {
+    let doc: DocumentMut = content.parse().map_err(|e| {
+        WsError::invalid_manifest(format!("invalid manifest ({}): {e}", path.display()))
+    })?;
+    parse_doc_entries(&doc).map_err(|e| {
+        let msg = e.message.clone();
+        WsError::invalid_manifest(format!("invalid manifest ({}): {msg}", path.display()))
+    })
+}
+
+fn parse_doc_entries(doc: &DocumentMut) -> WsResult<Vec<RawEntry>> {
+    let mut out = Vec::new();
+    match doc.get("children") {
+        None => Ok(out),
+        Some(Item::ArrayOfTables(aot)) => {
+            for (i, t) in aot.iter().enumerate() {
+                let item = Item::Table(t.clone());
+                out.push(parse_one(&item, i)?);
+            }
+            Ok(out)
+        }
+        Some(Item::Value(Value::Array(arr))) => {
+            for (i, v) in arr.iter().enumerate() {
+                let item = Item::Value(v.clone());
+                out.push(parse_one(&item, i)?);
+            }
+            Ok(out)
+        }
+        Some(_) => Err(WsError::invalid_manifest(
+            "'children' must be an array of tables",
+        )),
+    }
+}
+
+fn parse_one(item: &Item, i: usize) -> WsResult<RawEntry> {
+    let id = format!("children[{i}]");
+    match item {
+        Item::Table(_) | Item::Value(Value::InlineTable(_)) => {}
+        _ => return Err(WsError::invalid_manifest(format!("{id} must be a table"))),
+    }
+    let raw_path = validate_entry_path(&id, item)?;
+    let owned = match entry_field(item, "owned") {
+        None => false,
+        Some(v) => match v.as_bool() {
+            Some(b) => b,
+            None => {
+                return Err(WsError::invalid_manifest(format!(
+                    "{id}.owned must be a boolean"
+                )))
+            }
+        },
+    };
+    Ok(RawEntry { raw_path, owned })
+}
+
+/// Read + validate the manifest in `parent` (canonical). Absent is valid-empty.
+pub fn read_manifest(parent: &Path) -> WsResult<Option<ManifestData>> {
+    match read_manifest_content(parent)? {
+        None => Ok(None),
+        Some(content) => {
+            let entries = parse_manifest(&content, &manifest_path(parent))?;
+            Ok(Some(ManifestData { content, entries }))
+        }
+    }
+}
+
+/// Problem description for `doctor`, or `None` when the manifest is fine.
+pub fn manifest_problem(parent: &Path) -> Option<String> {
+    match read_manifest(parent) {
+        Ok(_) => None,
+        Err(e) => Some(e.message),
+    }
+}
+
+/// Selected entry spelling for a stored raw path, relative to `parent`.
+pub fn child_entry_path(parent: &Path, home: &Path, raw: &str) -> PathBuf {
+    let spelling = paths::absolute_spelling(parent, raw, home);
+    paths::normalize_lexical(&spelling)
+}
+
+pub fn child_record(
+    parent_canonical: &Path,
+    home: &Path,
+    raw_path: &str,
+    owned: bool,
+) -> WsResult<ChildEntry> {
+    let entry = child_entry_path(parent_canonical, home, raw_path);
+    let resolved = std::fs::canonicalize(&entry).unwrap_or_else(|_| entry.clone());
+    let kind = detect_kind(&resolved);
+    let missing = kind == "missing";
+    let name = if missing {
+        entry
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    } else {
+        paths::base_name(&resolved).unwrap_or_default()
+    };
+    Ok(ChildEntry {
+        child: Child {
+            name,
+            path: paths::path_to_string(&resolved)?,
+            raw_path: raw_path.to_string(),
+            owned,
+            kind,
+            missing,
+        },
+        entry,
+    })
+}
+
+/// Records for every manifest entry. A malformed manifest is an error here;
+/// tolerant callers (`list`) catch it per-workspace.
+pub fn manifest_children(ctx: &Context, parent_canonical: &Path) -> WsResult<Vec<ChildEntry>> {
+    let mut out = Vec::new();
+    if let Some(data) = read_manifest(parent_canonical)? {
+        for e in &data.entries {
+            out.push(child_record(
+                parent_canonical,
+                &ctx.home,
+                &e.raw_path,
+                e.owned,
+            )?);
+        }
+    }
+    Ok(out)
+}
+
+/// Validate an owned child exactly as the legacy implementation did:
+/// contained as selected, no symlink intermediates granting authority,
+/// and contained after resolution.
+pub fn assert_owned(
+    home: &Path,
+    parent_entry: &Path,
+    parent_canonical: &Path,
+    child: &Child,
+) -> WsResult<()> {
+    if !child.owned {
+        return Err(WsError::ownership(format!(
+            "refusing to delete non-owned child: {}",
+            child.raw_path
+        )));
+    }
+    let spelling = paths::absolute_spelling(parent_entry, &child.raw_path, home);
+    let selected = paths::normalize_lexical(&spelling);
+    let reason = format!(
+        "owned child must be strictly inside parent ({}): {}",
+        parent_entry.display(),
+        child.raw_path
+    );
+    if !paths::strictly_contains(parent_entry, &selected) {
+        return Err(WsError::ownership(reason.clone()));
+    }
+
+    let comps: Vec<std::path::Component<'_>> = spelling.components().collect();
+    let nonroot = comps.len().saturating_sub(1);
+    let mut prefix = PathBuf::from("/");
+    for (idx, comp) in comps.iter().skip(1).enumerate() {
+        match comp {
+            std::path::Component::ParentDir => {
+                if entry_type(&prefix) != Some("dir") {
+                    return Err(WsError::ownership(format!(
+                        "unsafe traversal in owned child path: {}",
+                        spelling.display()
+                    )));
+                }
+                prefix.pop();
+            }
+            std::path::Component::CurDir => {}
+            std::path::Component::Normal(s) => {
+                let s_str = s.to_string_lossy();
+                if s_str.len() >= 3 && s_str.chars().all(|c| c == '.') {
+                    return Err(WsError::ownership(format!(
+                        "ambiguous traversal in owned child path: {}",
+                        spelling.display()
+                    )));
+                }
+                prefix.push(s);
+                if idx == nonroot - 1
+                    || prefix == parent_entry
+                    || paths::strictly_contains(&prefix, parent_entry)
+                {
+                    continue;
+                }
+                if let Some(t) = entry_type(&prefix) {
+                    if t != "dir" {
+                        return Err(WsError::ownership(format!(
+                            "unsafe intermediate ({t}) in owned child path: {}",
+                            prefix.display()
+                        )));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let absent = entry_type(&selected).is_none();
+    let physical = if absent {
+        match selected.strip_prefix(parent_entry) {
+            Ok(rel) => parent_canonical.join(rel),
+            Err(_) => return Err(WsError::ownership(reason.clone())),
+        }
+    } else {
+        let real = std::fs::canonicalize(&selected).map_err(|_| {
+            WsError::ownership(format!("unresolvable owned child: {}", selected.display()))
+        })?;
+        if !real.is_dir() {
+            return Err(WsError::ownership(format!(
+                "owned child is not a directory: {}",
+                selected.display()
+            )));
+        }
+        real
+    };
+    if !paths::strictly_contains(parent_canonical, &physical) {
+        return Err(WsError::ownership(reason));
+    }
+    let matches = if absent {
+        child.path == paths::path_to_string(&physical)?
+            || child.path == paths::path_to_string(&selected)?
+    } else {
+        child.path == paths::path_to_string(&physical)?
+    };
+    if !matches || child.missing != absent {
+        return Err(WsError::ownership(format!(
+            "owned child target changed: {}",
+            selected.display()
+        )));
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Snapshot-checked atomic edits.
+
+enum ChildrenMut<'a> {
+    Aot(&'a mut ArrayOfTables),
+    Arr(&'a mut Array),
+}
+
+impl ChildrenMut<'_> {
+    fn push_entry(&mut self, raw_path: &str, owned: bool) {
+        match self {
+            ChildrenMut::Aot(aot) => {
+                let mut t = Table::new();
+                t["path"] = toml_edit::value(raw_path);
+                t["owned"] = toml_edit::value(owned);
+                aot.push(t);
+            }
+            ChildrenMut::Arr(arr) => {
+                let mut t = InlineTable::new();
+                t.insert("path", Value::from(raw_path));
+                t.insert("owned", Value::from(owned));
+                arr.push_formatted(Value::InlineTable(t));
+            }
+        }
+    }
+    fn set_owned(&mut self, idx: usize, owned: bool) {
+        match self {
+            ChildrenMut::Aot(aot) => {
+                if let Some(t) = aot.get_mut(idx) {
+                    t["owned"] = toml_edit::value(owned);
+                }
+            }
+            ChildrenMut::Arr(arr) => {
+                if let Some(Value::InlineTable(t)) = arr.get_mut(idx) {
+                    t.insert("owned", Value::from(owned));
+                }
+            }
+        }
+    }
+    fn remove(&mut self, idx: usize) {
+        match self {
+            ChildrenMut::Aot(aot) => {
+                aot.remove(idx);
+            }
+            ChildrenMut::Arr(arr) => {
+                arr.remove(idx);
+            }
+        }
+    }
+    fn is_empty(&self) -> bool {
+        match self {
+            ChildrenMut::Aot(a) => a.is_empty(),
+            ChildrenMut::Arr(a) => a.is_empty(),
+        }
+    }
+}
+
+fn with_children<R>(
+    doc: &mut DocumentMut,
+    create: bool,
+    f: impl FnOnce(&mut ChildrenMut<'_>) -> R,
+) -> Option<R> {
+    // Decide the shape first to satisfy the borrow checker.
+    enum Shape {
+        Aot,
+        Arr,
+        Absent,
+    }
+    let shape = if create && !doc.contains_key("children") {
+        let aot = ArrayOfTables::new();
+        doc["children"] = Item::ArrayOfTables(aot);
+        Shape::Aot
+    } else {
+        match doc.get_mut("children") {
+            Some(Item::ArrayOfTables(_)) => Shape::Aot,
+            Some(Item::Value(Value::Array(_))) => Shape::Arr,
+            _ => Shape::Absent,
+        }
+    };
+    match shape {
+        Shape::Absent => None,
+        Shape::Aot => match doc.get_mut("children") {
+            Some(Item::ArrayOfTables(aot)) => Some(f(&mut ChildrenMut::Aot(aot))),
+            _ => None,
+        },
+        Shape::Arr => match doc.get_mut("children") {
+            Some(Item::Value(Value::Array(arr))) => Some(f(&mut ChildrenMut::Arr(arr))),
+            _ => None,
+        },
+    }
+}
+
+/// Append a new child registration `{path, owned}`.
+pub fn doc_add_entry(doc: &mut DocumentMut, raw_path: &str, owned: bool) {
+    let _ = with_children(doc, true, |c| c.push_entry(raw_path, owned));
+}
+
+/// Update only the `owned` flag of registration `idx`, preserving its
+/// original spelling and any other fields.
+pub fn doc_set_owned(doc: &mut DocumentMut, idx: usize, owned: bool) {
+    let _ = with_children(doc, false, |c| c.set_owned(idx, owned));
+}
+
+/// Indices of registrations whose stored `path` equals `raw_path`.
+pub fn doc_entry_indices(doc: &DocumentMut, raw_path: &str) -> Vec<usize> {
+    match parse_doc_entries(doc) {
+        Ok(entries) => entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.raw_path == raw_path)
+            .map(|(i, _)| i)
+            .collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Remove registration `idx`; drop the `children` key entirely when the
+/// last registration goes away.
+pub fn doc_remove_entry(doc: &mut DocumentMut, idx: usize) {
+    let empty = with_children(doc, false, |c| {
+        c.remove(idx);
+        c.is_empty()
+    });
+    if empty == Some(true) {
+        doc.remove("children");
+    }
+}
+
+struct FileLock {
+    file: std::fs::File,
+}
+
+impl FileLock {
+    fn acquire(path: &Path) -> WsResult<FileLock> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            let r = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+            if r != 0 {
+                return Err(WsError::busy(format!(
+                    "cannot lock {}: {}",
+                    path.display(),
+                    std::io::Error::last_os_error()
+                )));
+            }
+        }
+        Ok(FileLock { file })
+    }
+}
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            unsafe {
+                libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
+            }
+        }
+    }
+}
+
+/// Exclusive advisory lock for one manifest (released by the OS on process
+/// death). The lock file lives in the state directory, never in the repo.
+fn manifest_lock(ctx: &Context, parent_canonical: &Path) -> WsResult<FileLock> {
+    let target = manifest_path(parent_canonical);
+    let name = format!(
+        "manifest-{}.lock",
+        paths::fnv1a_hex(&target.to_string_lossy())
+    );
+    FileLock::acquire(&ctx.state_dir.join("locks").join(name))
+}
+
+static TEMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Apply `mutate` to the manifest under lock, verifying the snapshot first,
+/// then publishing via same-directory temp file + atomic rename. An empty
+/// resulting document removes the file instead.
+pub fn update_manifest(
+    ctx: &Context,
+    parent_canonical: &Path,
+    expected: &Option<String>,
+    mutate: impl FnOnce(&mut DocumentMut) -> WsResult<()>,
+) -> WsResult<()> {
+    let _lock = manifest_lock(ctx, parent_canonical)?;
+    let path = manifest_path(parent_canonical);
+    let current = read_manifest_content(parent_canonical)?;
+    if current != *expected {
+        return Err(WsError::stale(format!(
+            "manifest changed during update: {}; retry",
+            path.display()
+        )));
+    }
+    let mut doc: DocumentMut = match &current {
+        Some(text) => text.parse().map_err(|e| {
+            WsError::invalid_manifest(format!("invalid manifest ({}): {e}", path.display()))
+        })?,
+        None => DocumentMut::new(),
+    };
+    mutate(&mut doc)?;
+    let rendered = doc.to_string();
+    if rendered.trim().is_empty() {
+        if current.is_some() {
+            // Re-check right before unlinking.
+            if read_manifest_content(parent_canonical)? != current {
+                return Err(WsError::stale(format!(
+                    "manifest changed during update: {}; retry",
+                    path.display()
+                )));
+            }
+            std::fs::remove_file(&path)?;
+        }
+        return Ok(());
+    }
+    let n = TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = parent_canonical.join(format!(".ws.toml.tmp{}.{}", std::process::id(), n));
+    let write_result = (|| -> WsResult<()> {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        f.write_all(rendered.as_bytes())?;
+        drop(f);
+        if current.is_some() {
+            if let Ok(md) = std::fs::metadata(&path) {
+                let _ = std::fs::set_permissions(&tmp, md.permissions());
+            }
+        }
+        if read_manifest_content(parent_canonical)? != current {
+            return Err(WsError::stale(format!(
+                "manifest changed during update: {}; retry",
+                path.display()
+            )));
+        }
+        std::fs::rename(&tmp, &path)?;
+        Ok(())
+    })();
+    if write_result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    write_result
+}
+
+/// Whether a manifest holds nothing but owned `path`/`owned` registrations —
+/// the only shape allowed to ride along invisibly in a worktree removal.
+pub fn is_disposable(content: &str) -> bool {
+    let doc: DocumentMut = match content.parse() {
+        Ok(d) => d,
+        Err(_) => return false,
+    };
+    let keys: Vec<&str> = doc.iter().map(|(k, _)| k).collect();
+    if keys != ["children"] {
+        return false;
+    }
+    match parse_doc_entries(&doc) {
+        Ok(entries) => {
+            !entries.is_empty() && entries.iter().all(|e| e.owned) && entries_only_path_owned(&doc)
+        }
+        Err(_) => false,
+    }
+}
+
+fn entries_only_path_owned(doc: &DocumentMut) -> bool {
+    let item_keys = |item: &Item| -> Vec<String> {
+        match item {
+            Item::Table(t) => t.iter().map(|(k, _)| k.to_string()).collect(),
+            Item::Value(Value::InlineTable(t)) => t.iter().map(|(k, _)| k.to_string()).collect(),
+            _ => vec!["?".to_string()],
+        }
+    };
+    match doc.get("children") {
+        Some(Item::ArrayOfTables(aot)) => aot.iter().all(|t| {
+            item_keys(&Item::Table(t.clone()))
+                .iter()
+                .all(|k| k == "path" || k == "owned")
+        }),
+        Some(Item::Value(Value::Array(arr))) => arr.iter().all(|v| {
+            item_keys(&Item::Value(v.clone()))
+                .iter()
+                .all(|k| k == "path" || k == "owned")
+        }),
+        _ => false,
+    }
+}

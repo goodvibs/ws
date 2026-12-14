@@ -1,0 +1,111 @@
+# Interface tests for the Rust implementation (CLI core via the Nu plugin).
+#
+# Run from the repo root after `cargo build -p ws-nu -p ws-cli`:
+#   nu --no-config-file --plugins target/debug/nu_plugin_ws tests/rust_interfaces.nu
+# (The explicit ../nu/ws path avoids resolving `ws` to the legacy ./ws module.)
+
+use std/assert
+use fixture.nu isolated
+use ../nu/ws
+
+def rejects [message: string, action: closure] {
+    let err = (
+        try {
+            do $action | ignore
+            null
+        } catch {|e|
+            $e.msg
+        }
+    )
+    assert ($err != null and ($err | str contains $message)) $"expected '($message)', got '($err)'"
+}
+
+def error-code [action: closure] {
+    try {
+        do $action | ignore
+        null
+    } catch {|e|
+        $e.details.code? | default $e.code? | default $e.msg
+    }
+}
+
+def main [] {
+    isolated 'rust interfaces' {
+        let root = ($env.HOME | path dirname)
+        let group = ($root | path join group)
+        mkdir $group
+        mkdir ($env.WS_CONFIG | path dirname)
+        ((['[groups]' $"g = \"($group)\"" $"h = \"($root | path join other)\""] | str join (char nl)) + (char nl)) | save --raw $env.WS_CONFIG
+
+        # doctor sees a valid config
+        let checks = (ws doctor)
+        assert (($checks | where check == config | first | get ok) == true)
+
+        # create + discovery + typed records (native datetime)
+        let task = (ws create task --group g)
+        assert equal $task.name task
+        assert equal $task.group g
+        assert equal ($task.modified | describe) datetime
+        assert equal (ws info 'g/task' | get path) $task.path
+        assert equal (ws path 'g/task') $task.path
+        assert (($task.path | str ends-with 'group/task'))
+
+        # git repo + contained worktree registered as owned child
+        let repo = ($root | path join src)
+        mkdir $repo
+        ^git -C $repo init -q -b main | complete | ignore
+        'content' | save ($repo | path join file.txt)
+        '.env' | save ($repo | path join .worktreeinclude)
+        'secret' | save ($repo | path join .env)
+        ^git -C $repo add . | complete | ignore
+        ^git -C $repo commit -qm init | complete | ignore
+
+        let wt = (ws worktree add feat/x --repo $repo --parent 'g/task')
+        assert equal $wt.kind worktree
+        assert equal (open --raw ($wt.path | path join .env) | str trim) secret
+        let children = (ws info 'g/task' | get children)
+        assert equal ($children | length) 1
+        assert equal ($children | first | get owned) true
+        assert equal ($children | first | get kind) worktree
+
+        # cd / exec see the per-call cwd; children expansion works
+        ws cd 'g/task'
+        assert equal (ws exec {|w| $w.name }) task
+        assert equal (ws exec --children {|w| $w.name } | first) src
+        assert equal ($env.PWD) $task.path
+
+        # status rows are structured, with git data for the worktree child
+        let rows = (ws status 'g/task')
+        assert equal ($rows | length) 2
+        assert equal ($rows | first | get role) self
+        assert equal ($rows | skip 1 | first | get branch) feat/x
+
+        # step out of the workspace before removing it
+        cd ($root | path join case)
+
+        # removal preview is a record of ordered effects, mutating nothing
+        let preview = (ws rm 'g/task' --recursive --dry-run)
+        assert equal ($preview.actions | get kind) ['remove_worktree' 'remove_dir']
+        assert equal $preview.consumes_contents true
+        assert ($task.path | path exists)
+
+        # ambiguous bare names and stable error codes
+        let other = ($root | path join other)
+        mkdir ($other | path join task)
+        assert equal (error-code { ws info task }) ambiguous
+        rejects 'ambiguous workspace' { ws info task }
+        assert equal (error-code { ws info 'g/ghost' }) not_found
+
+        # recursive removal: worktree then task; repo and branch survive
+        let removed = (ws rm 'g/task' --recursive)
+        assert equal $removed.removed true
+        assert equal ($removed.removed_children | length) 1
+        assert (($task.path | path exists) == false)
+        assert ($repo | path join file.txt | path exists)
+        let branches = (^git -C $repo branch --list feat/x | complete | get stdout)
+        assert (($branches | str contains 'feat/x'))
+    }
+    print 'rust interfaces: ok'
+}
+
+main

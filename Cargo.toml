@@ -1,0 +1,19 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/ws-core",
+    "crates/ws-cli",
+    "crates/ws-nu",
+    "crates/ws-rex",
+]
+
+[workspace.package]
+version = "0.2.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.lints.clippy]
+all = "warn"
+
+[profile.release]
+opt-level = 2

@@ -1,0 +1,17 @@
+[package]
+name = "ws-rex"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Private Rex session-store helper for ws (used by the Lua adapter)"
+
+[[bin]]
+name = "ws-rex-helper"
+path = "src/main.rs"
+
+[dependencies]
+rusqlite = { version = "0.40", features = ["bundled"] }
+serde_json = "1.0"
+
+[lints]
+workspace = true

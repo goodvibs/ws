@@ -1,0 +1,18 @@
+[package]
+name = "ws-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Standalone ws command line interface"
+
+[[bin]]
+name = "ws"
+path = "src/main.rs"
+
+[dependencies]
+ws-core = { path = "../ws-core" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[lints]
+workspace = true
