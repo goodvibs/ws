@@ -941,15 +941,19 @@ fn child_delete_partial_when_detach_fails_then_retry_detaches() {
     .unwrap_err();
     assert_eq!(e.code, "partial", "error: {e}");
     assert!(!wt.exists(), "physical delete already happened");
-    let completed = e.details["completed"].as_array().unwrap();
+    let details = e.partial_details().expect("partial details");
     assert!(
-        completed.iter().any(|c| c["kind"] == "remove_worktree"),
-        "{completed:?}"
+        details
+            .completed
+            .iter()
+            .any(|c| c.kind == "remove_worktree"),
+        "{:?}",
+        details.completed
     );
-    let pending = e.details["pending"].as_array().unwrap();
     assert!(
-        pending.iter().any(|c| c["kind"] == "detach_child"),
-        "{pending:?}"
+        details.pending.iter().any(|c| c.kind == "detach_child"),
+        "{:?}",
+        details.pending
     );
     // Registration still present; retry after fixing the lock detaches only.
     assert!(fx.manifest_text(&parent).contains("api"));
@@ -989,6 +993,34 @@ fn status_missing_child_is_marked() {
     let child = rows.iter().find(|r| r.role == "child").unwrap();
     assert!(child.missing);
     assert_eq!(child.kind, "missing");
+}
+
+#[test]
+fn writer_lock_fails_closed_when_state_dir_unusable() {
+    let fx = Fixture::new();
+    let bad_state = fx.root.join("state-file");
+    std::fs::write(&bad_state, "not a dir").unwrap();
+    let mut ctx = fx.ctx.clone();
+    ctx.state_dir = bad_state;
+    assert!(ws_core::locking::writer_lock(&ctx).is_err());
+}
+
+#[test]
+fn writer_lock_blocks_until_released() {
+    let fx = Fixture::new();
+    let held = ws_core::locking::FileLock::acquire(&fx.ctx.state_dir.join("writer.lock")).unwrap();
+    let ctx = fx.ctx.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        tx.send(ws_core::locking::writer_lock(&ctx).is_ok())
+            .unwrap();
+    });
+    // Still blocked while the first lock is held.
+    assert!(rx
+        .recv_timeout(std::time::Duration::from_millis(200))
+        .is_err());
+    drop(held);
+    assert!(rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap());
 }
 
 #[test]

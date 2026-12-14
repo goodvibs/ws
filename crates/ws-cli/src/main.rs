@@ -14,25 +14,9 @@ use ws_core::removal;
 use ws_core::types::{ChildRmOutcome, RemovalOutcome};
 use ws_core::worktree::{worktree_add, WorktreeAddRequest};
 
-const USAGE: &str = "\
-ws — workspace manager
-
-USAGE:
-  ws list [--group/-g GROUP] [--kind/-k KIND] [--json]
-  ws info [TARGET] [--json]
-  ws path [TARGET] [--pick/-p]
-  ws create NAME_OR_PATH [--group/-g GROUP] [--git] [--json]
-  ws child add TARGET [--parent/-p PARENT] [--owned] [--json]
-  ws child rm CHILD [--parent/-p PARENT] [--delete] [--force/-f] [--dry-run] [--json]
-  ws worktree add BRANCH [--repo/-r REPO] [--base/-b REF] [--dest/-d PATH | --parent/-p PARENT] [--json]
-  ws worktree rm [TARGET] [--force/-f] [--dry-run] [--json]
-  ws rm TARGET [--recursive/-r] [--force/-f] [--dry-run] [--json]
-      Removing a workspace consumes its ordinary contents, including
-      unregistered directories inside it; registered children are checked.
-  ws status [TARGET] [--json]
-  ws doctor [--json]
-  ws rex setup|status|unlink [--config PATH] [--force] [--json]
-  ws help";
+fn usage() -> String {
+    ws_core::command_spec::usage_text()
+}
 
 struct Parsed {
     positionals: Vec<String>,
@@ -74,6 +58,13 @@ impl Parsed {
 /// Parse flags per `spec`: (long name, short char, takes_value).
 /// Tokenization is delegated to `lexopt`; spec lookup, duplicate detection,
 /// and every diagnostic message/exit-code mapping stay here.
+/// Flag spec for a command, from the core command inventory.
+fn spec_for(name: &str) -> Vec<(&'static str, Option<char>, bool)> {
+    ws_core::command_spec::find(name)
+        .expect("command in inventory")
+        .parse_spec()
+}
+
 fn parse_args(args: &[String], spec: &[(&str, Option<char>, bool)]) -> WsResult<Parsed> {
     let by_long: HashMap<&str, (Option<char>, bool)> =
         spec.iter().map(|(l, s, v)| (*l, (*s, *v))).collect();
@@ -249,7 +240,7 @@ fn run() -> Result<i32, (WsError, bool)> {
     let ctx = Context::from_process_env();
     let err = |e: WsError| (e, json_requested);
     if argv.is_empty() || matches!(argv[0].as_str(), "help" | "-h" | "--help") {
-        println!("{USAGE}");
+        println!("{}", usage());
         return Ok(0);
     }
     let cmd = argv[0].clone();
@@ -261,14 +252,7 @@ fn run() -> Result<i32, (WsError, bool)> {
     }
     match cmd.as_str() {
         "list" => {
-            let p = map_err!(parse_args(
-                rest,
-                &[
-                    ("group", Some('g'), true),
-                    ("kind", Some('k'), true),
-                    ("json", None, false),
-                ]
-            ));
+            let p = map_err!(parse_args(rest, &spec_for("list")));
             p.exactly(0, "arguments").map_err(err)?;
             let rows = map_err!(ops::list_workspaces(&ctx, p.get("group"), p.get("kind")));
             if p.has("json") {
@@ -287,7 +271,7 @@ fn run() -> Result<i32, (WsError, bool)> {
             }
         }
         "info" => {
-            let p = map_err!(parse_args(rest, &[("json", None, false)]));
+            let p = map_err!(parse_args(rest, &spec_for("info")));
             p.at_most_one("target").map_err(err)?;
             let rec = map_err!(ops::info(&ctx, p.optional()));
             if p.has("json") {
@@ -299,7 +283,7 @@ fn run() -> Result<i32, (WsError, bool)> {
                 println!("group: {}", rec.group.as_deref().unwrap_or("-"));
                 println!("kind: {}", rec.kind);
                 if let Some(m) = &rec.modified {
-                    println!("modified: {m}");
+                    println!("modified: {}", ws_core::paths::format_rfc3339(*m));
                 }
                 match (&rec.children, &rec.manifest_error) {
                     (Some(children), _) => {
@@ -324,7 +308,7 @@ fn run() -> Result<i32, (WsError, bool)> {
             }
         }
         "path" => {
-            let p = map_err!(parse_args(rest, &[("pick", Some('p'), false)]));
+            let p = map_err!(parse_args(rest, &spec_for("path")));
             p.at_most_one("target").map_err(err)?;
             if p.has("pick") && p.optional().is_some() {
                 return Err(err(WsError::usage(
@@ -341,14 +325,7 @@ fn run() -> Result<i32, (WsError, bool)> {
             println!("{path}");
         }
         "create" => {
-            let p = map_err!(parse_args(
-                rest,
-                &[
-                    ("group", Some('g'), true),
-                    ("git", None, false),
-                    ("json", None, false),
-                ]
-            ));
+            let p = map_err!(parse_args(rest, &spec_for("create")));
             let name = p.one("NAME_OR_PATH").map_err(err)?.to_string();
             let rec = map_err!(ops::create_workspace(
                 &ctx,
@@ -365,15 +342,7 @@ fn run() -> Result<i32, (WsError, bool)> {
             return run_worktree(&ctx, rest, json_requested);
         }
         "rm" => {
-            let p = map_err!(parse_args(
-                rest,
-                &[
-                    ("recursive", Some('r'), false),
-                    ("force", Some('f'), false),
-                    ("dry-run", None, false),
-                    ("json", None, false),
-                ]
-            ));
+            let p = map_err!(parse_args(rest, &spec_for("rm")));
             let target = if p.positionals.is_empty() {
                 return Err(err(WsError::usage(
                     "rm requires a target; name it explicitly",
@@ -398,7 +367,7 @@ fn run() -> Result<i32, (WsError, bool)> {
             }
         }
         "status" => {
-            let p = map_err!(parse_args(rest, &[("json", None, false)]));
+            let p = map_err!(parse_args(rest, &spec_for("status")));
             p.at_most_one("target").map_err(err)?;
             let rows = map_err!(ops::workspace_status(&ctx, p.optional()));
             if p.has("json") {
@@ -425,7 +394,7 @@ fn run() -> Result<i32, (WsError, bool)> {
             }
         }
         "doctor" => {
-            let p = map_err!(parse_args(rest, &[("json", None, false)]));
+            let p = map_err!(parse_args(rest, &spec_for("doctor")));
             p.exactly(0, "arguments").map_err(err)?;
             let checks = ops::doctor(&ctx);
             if p.has("json") {
@@ -447,7 +416,8 @@ fn run() -> Result<i32, (WsError, bool)> {
         }
         other => {
             return Err(err(WsError::usage(format!(
-                "unknown command: {other}\n\n{USAGE}"
+                "unknown command: {other}\n\n{}",
+                usage()
             ))));
         }
     }
@@ -461,32 +431,14 @@ fn run_child(ctx: &Context, rest: &[String], json_requested: bool) -> Result<i32
     }
     match rest[0].as_str() {
         "add" => {
-            let p = parse_args(
-                &rest[1..],
-                &[
-                    ("parent", Some('p'), true),
-                    ("owned", None, false),
-                    ("json", None, false),
-                ],
-            )
-            .map_err(err)?;
+            let p = parse_args(&rest[1..], &spec_for("child add")).map_err(err)?;
             let target = p.one("TARGET").map_err(err)?.to_string();
             let child =
                 ops::child_add(ctx, &target, p.get("parent"), p.has("owned")).map_err(err)?;
             emit_json_or(child, p.has("json"), |c| println!("{}", c.path));
         }
         "rm" => {
-            let p = parse_args(
-                &rest[1..],
-                &[
-                    ("parent", Some('p'), true),
-                    ("delete", None, false),
-                    ("force", Some('f'), false),
-                    ("dry-run", None, false),
-                    ("json", None, false),
-                ],
-            )
-            .map_err(err)?;
+            let p = parse_args(&rest[1..], &spec_for("child rm")).map_err(err)?;
             let target = p.one("CHILD").map_err(err)?.to_string();
             let outcome = removal::child_remove(
                 ctx,
@@ -532,17 +484,7 @@ fn run_worktree(
     }
     match rest[0].as_str() {
         "add" => {
-            let p = parse_args(
-                &rest[1..],
-                &[
-                    ("repo", Some('r'), true),
-                    ("base", Some('b'), true),
-                    ("dest", Some('d'), true),
-                    ("parent", Some('p'), true),
-                    ("json", None, false),
-                ],
-            )
-            .map_err(err)?;
+            let p = parse_args(&rest[1..], &spec_for("worktree add")).map_err(err)?;
             let branch = p.one("BRANCH").map_err(err)?.to_string();
             let rec = worktree_add(
                 ctx,
@@ -558,15 +500,7 @@ fn run_worktree(
             emit_json_or(rec, p.has("json"), |r| println!("{}", r.path));
         }
         "rm" => {
-            let p = parse_args(
-                &rest[1..],
-                &[
-                    ("force", Some('f'), false),
-                    ("dry-run", None, false),
-                    ("json", None, false),
-                ],
-            )
-            .map_err(err)?;
+            let p = parse_args(&rest[1..], &spec_for("worktree rm")).map_err(err)?;
             p.at_most_one("target").map_err(err)?;
             let outcome =
                 removal::worktree_remove(ctx, p.optional(), p.has("force"), p.has("dry-run"))
@@ -620,17 +554,7 @@ mod rex {
     }
 
     fn data_home(ctx: &Context) -> PathBuf {
-        if let Some(x) = ctx
-            .env
-            .get("XDG_DATA_HOME")
-            .filter(|v| !v.trim().is_empty())
-        {
-            return ws_core::paths::absolutize_lexical(
-                &ws_core::paths::expand_tilde(x, &ctx.home),
-                &ctx.cwd,
-            );
-        }
-        ctx.home.join(".local").join("share")
+        ws_core::context::select_data_dir(&ctx.env, &ctx.home, &ctx.cwd)
     }
 
     fn module_path(ctx: &Context) -> PathBuf {
@@ -752,15 +676,7 @@ mod rex {
                 "unknown rex command: {sub} (expected setup, status, or unlink)"
             ))));
         }
-        let p = parse_args(
-            &rest[1..],
-            &[
-                ("config", None, true),
-                ("force", None, false),
-                ("json", None, false),
-            ],
-        )
-        .map_err(err)?;
+        let p = parse_args(&rest[1..], &spec_for("rex")).map_err(err)?;
         p.exactly(0, "arguments").map_err(err)?;
         if p.has("force") && sub != "setup" {
             return Err(err(WsError::usage("unexpected --force")));

@@ -2739,6 +2739,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "uuid",
+ "ws-core",
 ]
 
 [[package]]

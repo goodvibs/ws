@@ -64,13 +64,14 @@ fn new_token() -> String {
 }
 
 fn state_home() -> Res<PathBuf> {
-    if let Ok(xdg) = std::env::var("XDG_STATE_HOME") {
-        if xdg.starts_with('/') {
-            return Ok(PathBuf::from(xdg));
-        }
-    }
+    // Unlike core Context (which falls back to "/"), the helper requires
+    // HOME: its registry must never silently land in a shared location.
     let home = std::env::var("HOME").map_err(|_| "HOME is not set".to_string())?;
-    Ok(PathBuf::from(home).join(".local").join("state"))
+    let mut env = std::collections::HashMap::new();
+    if let Ok(xdg) = std::env::var("XDG_STATE_HOME") {
+        env.insert("XDG_STATE_HOME".to_string(), xdg);
+    }
+    Ok(ws_core::context::state_home_for(&env, &PathBuf::from(home)))
 }
 
 fn absolute(path: &str) -> Res<String> {

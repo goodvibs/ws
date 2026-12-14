@@ -1,4 +1,4 @@
-use serde::Serialize;
+use serde::{Serialize, Serializer};
 
 /// A discovered or explicitly selected workspace directory.
 ///
@@ -11,11 +11,24 @@ pub struct Workspace {
     pub path: String,
     pub group: Option<String>,
     pub kind: String,
-    pub modified: Option<String>,
+    #[serde(serialize_with = "serialize_modified")]
+    pub modified: Option<time::OffsetDateTime>,
     /// Registered children; `None` when the manifest is malformed
     /// (`manifest_error` then carries the diagnostic).
     pub children: Option<Vec<Child>>,
     pub manifest_error: Option<String>,
+}
+
+/// Serializes `modified` as an RFC3339 string (or null), keeping the JSON
+/// wire form identical to the former string field.
+fn serialize_modified<S>(modified: &Option<time::OffsetDateTime>, ser: S) -> Result<S::Ok, S::Error>
+where
+    S: Serializer,
+{
+    match modified {
+        Some(dt) => ser.serialize_some(&crate::paths::format_rfc3339(*dt)),
+        None => ser.serialize_none(),
+    }
 }
 
 /// A child registration from a parent workspace's `.ws.toml`, resolved.

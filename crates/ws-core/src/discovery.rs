@@ -4,7 +4,7 @@
 
 use crate::config::Config;
 use crate::context::Context;
-use crate::error::{WsError, WsResult};
+use crate::error::{Candidate, WsError, WsResult};
 use crate::manifest;
 use crate::paths;
 use crate::types::Workspace;
@@ -48,7 +48,7 @@ pub fn entries(ctx: &Context, cfg: &Config, group: Option<&str>) -> WsResult<Vec
             return Err(WsError::with_details(
                 "not_found",
                 format!("unknown group '{g}' (available: {available})"),
-                serde_json::json!({ "available": cfg.group_names() }),
+                crate::error::Details::Json(serde_json::json!({ "available": cfg.group_names() })),
             ));
         }
     }
@@ -270,14 +270,14 @@ pub fn select_target(
                     None => m.entry.to_string_lossy().into_owned(),
                 })
                 .collect();
-            let candidates: Vec<serde_json::Value> = matches
+            let candidates: Vec<Candidate> = matches
                 .iter()
                 .map(|m| {
-                    serde_json::json!({
-                        "entry": m.entry.to_string_lossy(),
-                        "group": m.group,
-                        "name": m.name,
-                    })
+                    Candidate::workspace(
+                        m.entry.to_string_lossy().into_owned(),
+                        m.group.clone(),
+                        m.name.clone(),
+                    )
                 })
                 .collect();
             return Err(WsError::ambiguous(
@@ -303,11 +303,14 @@ pub fn select_target(
     )
 }
 
-pub fn modified_of(dir: &Path) -> Option<String> {
-    std::fs::metadata(dir)
-        .ok()
-        .and_then(|m| m.modified().ok())
-        .map(paths::format_rfc3339)
+pub fn modified_of(dir: &Path) -> Option<time::OffsetDateTime> {
+    use std::time::UNIX_EPOCH;
+    let st = std::fs::metadata(dir).ok()?.modified().ok()?;
+    let secs = match st.duration_since(UNIX_EPOCH) {
+        Ok(d) => d.as_secs() as i64,
+        Err(e) => -(e.duration().as_secs() as i64),
+    };
+    time::OffsetDateTime::from_unix_timestamp(secs).ok()
 }
 
 /// Build a workspace record for a selected entry.

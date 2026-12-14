@@ -98,7 +98,7 @@ pub fn create_workspace(
             return Err(WsError::with_details(
                 "not_found",
                 format!("unknown group '{g}' (available: {available})"),
-                serde_json::json!({ "available": cfg.group_names() }),
+                crate::error::Details::Json(serde_json::json!({ "available": cfg.group_names() })),
             ));
         };
         if !paths::is_direct_name(clean) {
@@ -116,7 +116,7 @@ pub fn create_workspace(
             target.display()
         )));
     }
-    let _lock = crate::removal::writer_lock(ctx);
+    let _lock = crate::locking::writer_lock(ctx)?;
     std::fs::create_dir_all(&target)
         .map_err(|e| WsError::io(format!("could not create {}: {e}", target.display())))?;
     if git_init {
@@ -181,18 +181,8 @@ pub fn child_add(
         child_entry.clone()
     };
     let raw_string = paths::path_to_string(&raw_store)?;
-    let mut match_idx: Option<usize> = None;
-    for (i, e) in entries.iter().enumerate() {
-        if manifest::child_entry_path(&parent_entry, &ctx.home, &e.raw_path) == child_entry {
-            if match_idx.is_some() {
-                return Err(WsError::ambiguous(
-                    format!("ambiguous existing child entry: {}", child_entry.display()),
-                    vec![serde_json::json!({ "entry": child_entry.to_string_lossy() })],
-                ));
-            }
-            match_idx = Some(i);
-        }
-    }
+    let prior = manifest::registration_for(&parent_entry, &ctx.home, &entries, &child_entry)?;
+    let match_idx = prior.map(|r| r.index);
     // The record exactly as it will be stored.
     let result = manifest::child_record(&parent_entry, &ctx.home, &raw_string, owned)?;
     if result.child.path != paths::path_to_string(&child_canonical)? || result.child.missing {
@@ -228,22 +218,9 @@ pub fn register_owned_child(
         Some(text) => manifest::parse_manifest(text, &manifest::manifest_path(parent_canonical))?,
         None => Vec::new(),
     };
-    let mut match_idx: Option<usize> = None;
-    for (i, e) in entries.iter().enumerate() {
-        if manifest::child_entry_path(parent_canonical, &ctx.home, &e.raw_path) == target_canonical
-        {
-            if match_idx.is_some() {
-                return Err(WsError::ambiguous(
-                    format!(
-                        "ambiguous existing child entry: {}",
-                        target_canonical.display()
-                    ),
-                    vec![serde_json::json!({ "entry": target_canonical.to_string_lossy() })],
-                ));
-            }
-            match_idx = Some(i);
-        }
-    }
+    let prior =
+        manifest::registration_for(parent_canonical, &ctx.home, &entries, target_canonical)?;
+    let match_idx = prior.map(|r| r.index);
     let raw_string = match match_idx {
         Some(idx) => entries[idx].raw_path.clone(),
         None => match target_canonical.strip_prefix(parent_canonical) {

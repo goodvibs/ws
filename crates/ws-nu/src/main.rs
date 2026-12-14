@@ -13,12 +13,12 @@ use nu_protocol::{
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
-use ws_core::context::Context;
+use ws_core::context::{Context, ENV_KEYS};
 use ws_core::discovery;
 use ws_core::error::WsError;
 use ws_core::ops;
 use ws_core::removal::{child_remove, remove_workspace, worktree_remove};
-use ws_core::types::{ChildRmOutcome, RemovalOutcome};
+use ws_core::types::{ChildRmOutcome, RemovalOutcome, Workspace};
 use ws_core::worktree::{worktree_add, WorktreeAddRequest};
 
 struct WsPlugin;
@@ -49,15 +49,10 @@ impl Plugin for WsPlugin {
 // Helpers
 
 fn context(engine: &EngineInterface) -> Context {
+    // Collect exactly the keys core selection reads; engine env wins over
+    // process env (per-call `with-env` must be visible).
     let mut env: HashMap<String, String> = HashMap::new();
-    for key in [
-        "HOME",
-        "WS_CONFIG",
-        "XDG_CONFIG_HOME",
-        "XDG_STATE_HOME",
-        "XDG_DATA_HOME",
-        "PATH",
-    ] {
+    for &key in ENV_KEYS {
         let from_engine = engine
             .get_env_var(key)
             .ok()
@@ -76,13 +71,8 @@ fn context(engine: &EngineInterface) -> Context {
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
-        .or_else(|| {
-            env.get("PWD")
-                .map(PathBuf::from)
-                .filter(|p| p.is_absolute())
-        })
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")));
-    Context::from_env_map(cwd, env)
+    Context::from_env_pairs(cwd, env)
 }
 
 fn value_to_string(v: &Value) -> Option<String> {
@@ -115,10 +105,10 @@ fn named_switch(call: &EvaluatedCall, name: &str) -> bool {
 }
 
 fn labeled(e: WsError) -> LabeledError {
-    let help = if e.details == serde_json::json!({}) {
+    let help = if matches!(e.details, ws_core::error::Details::Empty) {
         None
     } else {
-        Some(serde_json::to_string(&e.details).unwrap_or_default())
+        Some(serde_json::to_string(&e.details_value()).unwrap_or_default())
     };
     LabeledError {
         msg: e.message.clone(),
@@ -128,7 +118,7 @@ fn labeled(e: WsError) -> LabeledError {
     }
 }
 
-fn json_to_value(v: &serde_json::Value, span: Span, key: Option<&str>) -> Value {
+fn json_to_value(v: &serde_json::Value, span: Span) -> Value {
     match v {
         serde_json::Value::Null => Value::nothing(span),
         serde_json::Value::Bool(b) => Value::bool(*b, span),
@@ -143,32 +133,68 @@ fn json_to_value(v: &serde_json::Value, span: Span, key: Option<&str>) -> Value 
                 Value::nothing(span)
             }
         }
-        serde_json::Value::String(s) => {
-            if key == Some("modified") {
-                if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
-                    return Value::date(dt, span);
-                }
-            }
-            Value::string(s.clone(), span)
+        serde_json::Value::String(s) => Value::string(s.clone(), span),
+        serde_json::Value::Array(items) => {
+            Value::list(items.iter().map(|i| json_to_value(i, span)).collect(), span)
         }
-        serde_json::Value::Array(items) => Value::list(
-            items.iter().map(|i| json_to_value(i, span, None)).collect(),
-            span,
-        ),
         serde_json::Value::Object(map) => {
             let mut rec = Record::new();
             for (k, val) in map {
-                rec.push(k.clone(), json_to_value(val, span, Some(k)));
+                rec.push(k.clone(), json_to_value(val, span));
             }
             Value::record(rec, span)
         }
     }
 }
 
+/// Typed conversion for `Workspace`: `modified` becomes a native Nu
+/// datetime from the core datetime type, never by field-name inspection.
+fn workspace_value(w: &Workspace, span: Span) -> Value {
+    let string_or_nothing = |o: &Option<String>| -> Value {
+        match o {
+            Some(s) => Value::string(s.clone(), span),
+            None => Value::nothing(span),
+        }
+    };
+    let modified = match w.modified {
+        Some(dt) => match chrono::DateTime::from_timestamp(dt.unix_timestamp(), dt.nanosecond()) {
+            Some(d) => Value::date(d.fixed_offset(), span),
+            None => Value::nothing(span),
+        },
+        None => Value::nothing(span),
+    };
+    let children = match &w.children {
+        Some(list) => Value::list(
+            list.iter()
+                .map(|c| to_value(c, span).unwrap_or_else(|_| Value::nothing(span)))
+                .collect(),
+            span,
+        ),
+        None => Value::nothing(span),
+    };
+    let mut rec = Record::new();
+    rec.push("name", Value::string(w.name.clone(), span));
+    rec.push("entry", Value::string(w.entry.clone(), span));
+    rec.push("path", Value::string(w.path.clone(), span));
+    rec.push("group", string_or_nothing(&w.group));
+    rec.push("kind", Value::string(w.kind.clone(), span));
+    rec.push("modified", modified);
+    rec.push("children", children);
+    rec.push("manifest_error", string_or_nothing(&w.manifest_error));
+    Value::record(rec, span)
+}
+
+fn workspaces_value(rows: &[Workspace], span: Span) -> Value {
+    Value::list(
+        rows.iter().map(|w| workspace_value(w, span)).collect(),
+        span,
+    )
+}
+
 fn to_value<T: serde::Serialize>(v: &T, span: Span) -> Result<Value, LabeledError> {
     let json = serde_json::to_value(v)
         .map_err(|e| LabeledError::new(format!("could not serialize result: {e}")))?;
-    Ok(json_to_value(&json, span, None))
+    Ok(json_to_value(&json, span))
 }
 
 fn map_outcome_removal(
@@ -237,8 +263,37 @@ fn suggestions(items: Vec<String>, span: Span) -> Vec<DynamicSuggestion> {
 // ---------------------------------------------------------------------------
 // Commands
 
+/// Build a plugin `Signature` from the core command inventory entry.
+fn build_signature(spec: &ws_core::command_spec::CommandSpec) -> Signature {
+    let mut sig = Signature::build(spec.nu_name).input_output_type(
+        Type::Nothing,
+        match spec.output {
+            ws_core::command_spec::OutputKind::Text => Type::String,
+            ws_core::command_spec::OutputKind::Any => Type::Any,
+        },
+    );
+    for p in spec.positionals {
+        sig = if p.required {
+            sig.required(p.name, SyntaxShape::String, p.description)
+        } else {
+            sig.optional(p.name, SyntaxShape::String, p.description)
+        };
+    }
+    for f in spec.flags {
+        if !f.nu {
+            continue;
+        }
+        sig = if f.takes_value {
+            sig.named(f.long, SyntaxShape::String, f.description, f.short)
+        } else {
+            sig.switch(f.long, f.description, f.short)
+        };
+    }
+    sig
+}
+
 macro_rules! ws_command {
-    ($name:ident, $cmd_name:expr, $desc:expr, $sig:ident, $body:expr) => {
+    ($name:ident, $cmd_name:expr, $body:expr) => {
         struct $name;
         impl SimplePluginCommand for $name {
             type Plugin = WsPlugin;
@@ -246,10 +301,14 @@ macro_rules! ws_command {
                 $cmd_name
             }
             fn description(&self) -> &str {
-                $desc
+                ws_core::command_spec::find_nu($cmd_name)
+                    .expect("command in inventory")
+                    .description
             }
             fn signature(&self) -> Signature {
-                $sig(self.name())
+                build_signature(
+                    ws_core::command_spec::find_nu($cmd_name).expect("command in inventory"),
+                )
             }
             fn run(
                 &self,
@@ -297,27 +356,9 @@ fn completion_kind(cmd: &str) -> Option<&'static str> {
     }
 }
 
-fn sig_list(name: &str) -> Signature {
-    Signature::build(name)
-        .input_output_type(Type::Nothing, Type::Any)
-        .named(
-            "group",
-            SyntaxShape::String,
-            "Filter by configured group name",
-            Some('g'),
-        )
-        .named(
-            "kind",
-            SyntaxShape::String,
-            "Filter by kind (default, repo, worktree)",
-            Some('k'),
-        )
-}
 ws_command!(
     ListCmd,
     "ws-core-list",
-    "List discovered workspaces",
-    sig_list,
     |engine: &EngineInterface, call: &EvaluatedCall| {
         let ctx = context(engine);
         let rows = ops::list_workspaces(
@@ -326,45 +367,23 @@ ws_command!(
             named_string(call, "kind").as_deref(),
         )
         .map_err(labeled)?;
-        to_value(&rows, call.head)
+        Ok(workspaces_value(&rows, call.head))
     }
 );
 
-fn sig_info(name: &str) -> Signature {
-    Signature::build(name)
-        .input_output_type(Type::Nothing, Type::Any)
-        .optional(
-            "target",
-            SyntaxShape::String,
-            "Workspace target (defaults to PWD)",
-        )
-}
 ws_command!(
     InfoCmd,
     "ws-core-info",
-    "Inspect a workspace and its children",
-    sig_info,
     |engine: &EngineInterface, call: &EvaluatedCall| {
         let ctx = context(engine);
         let rec = ops::info(&ctx, positional_string(call, 0).as_deref()).map_err(labeled)?;
-        to_value(&rec, call.head)
+        Ok(workspace_value(&rec, call.head))
     }
 );
 
-fn sig_path(name: &str) -> Signature {
-    Signature::build(name)
-        .input_output_type(Type::Nothing, Type::String)
-        .optional(
-            "target",
-            SyntaxShape::String,
-            "Workspace target (defaults to PWD)",
-        )
-}
 ws_command!(
     PathCmd,
     "ws-core-path",
-    "Resolve a workspace target to its canonical path",
-    sig_path,
     |engine: &EngineInterface, call: &EvaluatedCall| {
         let ctx = context(engine);
         let p = ops::resolve_path(&ctx, positional_string(call, 0).as_deref()).map_err(labeled)?;
@@ -373,27 +392,9 @@ ws_command!(
     }
 );
 
-fn sig_create(name: &str) -> Signature {
-    Signature::build(name)
-        .input_output_type(Type::Nothing, Type::Any)
-        .required(
-            "name_or_path",
-            SyntaxShape::String,
-            "Directory name (with --group) or path",
-        )
-        .named(
-            "group",
-            SyntaxShape::String,
-            "Create inside a configured group",
-            Some('g'),
-        )
-        .switch("git", "Initialize a git repository", None)
-}
 ws_command!(
     CreateCmd,
     "ws-core-create",
-    "Create a new workspace directory",
-    sig_create,
     |engine: &EngineInterface, call: &EvaluatedCall| {
         let ctx = context(engine);
         let name = positional_string(call, 0)
@@ -405,27 +406,13 @@ ws_command!(
             named_switch(call, "git"),
         )
         .map_err(labeled)?;
-        to_value(&rec, call.head)
+        Ok(workspace_value(&rec, call.head))
     }
 );
 
-fn sig_child_add(name: &str) -> Signature {
-    Signature::build(name)
-        .input_output_type(Type::Nothing, Type::Any)
-        .required("target", SyntaxShape::String, "Child workspace target")
-        .named(
-            "parent",
-            SyntaxShape::String,
-            "Parent workspace (defaults to PWD)",
-            Some('p'),
-        )
-        .switch("owned", "Mark child as owned by parent workspace", None)
-}
 ws_command!(
     ChildAddCmd,
     "ws-core-child-add",
-    "Attach an existing directory as a child",
-    sig_child_add,
     |engine: &EngineInterface, call: &EvaluatedCall| {
         let ctx = context(engine);
         let target = positional_string(call, 0)
@@ -441,41 +428,9 @@ ws_command!(
     }
 );
 
-fn sig_child_rm(name: &str) -> Signature {
-    Signature::build(name)
-        .input_output_type(Type::Nothing, Type::Any)
-        .required(
-            "target",
-            SyntaxShape::String,
-            "Child path, relative path, or name",
-        )
-        .named(
-            "parent",
-            SyntaxShape::String,
-            "Parent workspace (defaults to PWD)",
-            Some('p'),
-        )
-        .switch(
-            "delete",
-            "Also remove the child directory on disk (owned only)",
-            None,
-        )
-        .switch(
-            "force",
-            "Force removal of a dirty worktree or git repository",
-            Some('f'),
-        )
-        .switch(
-            "dry-run",
-            "Preview the removal without mutating anything",
-            None,
-        )
-}
 ws_command!(
     ChildRmCmd,
     "ws-core-child-rm",
-    "Detach (and optionally delete) a child workspace",
-    sig_child_rm,
     |engine: &EngineInterface, call: &EvaluatedCall| {
         let ctx = context(engine);
         let target = positional_string(call, 0)
@@ -496,44 +451,9 @@ ws_command!(
     }
 );
 
-fn sig_worktree_add(name: &str) -> Signature {
-    Signature::build(name)
-        .input_output_type(Type::Nothing, Type::Any)
-        .required(
-            "branch",
-            SyntaxShape::String,
-            "Branch name to check out or create",
-        )
-        .named(
-            "repo",
-            SyntaxShape::String,
-            "Source repository (defaults to PWD)",
-            Some('r'),
-        )
-        .named(
-            "base",
-            SyntaxShape::String,
-            "Base ref for new branches",
-            Some('b'),
-        )
-        .named(
-            "dest",
-            SyntaxShape::String,
-            "Explicit destination directory",
-            Some('d'),
-        )
-        .named(
-            "parent",
-            SyntaxShape::String,
-            "Parent workspace to place worktree inside and register owned",
-            Some('p'),
-        )
-}
 ws_command!(
     WorktreeAddCmd,
     "ws-core-worktree-add",
-    "Create a linked git worktree",
-    sig_worktree_add,
     |engine: &EngineInterface, call: &EvaluatedCall| {
         let ctx = context(engine);
         let branch = positional_string(call, 0)
@@ -549,30 +469,13 @@ ws_command!(
             },
         )
         .map_err(labeled)?;
-        to_value(&rec, call.head)
+        Ok(workspace_value(&rec, call.head))
     }
 );
 
-fn sig_worktree_rm(name: &str) -> Signature {
-    Signature::build(name)
-        .input_output_type(Type::Nothing, Type::Any)
-        .optional(
-            "target",
-            SyntaxShape::String,
-            "Worktree target (defaults to PWD)",
-        )
-        .switch("force", "Remove even with uncommitted changes", Some('f'))
-        .switch(
-            "dry-run",
-            "Preview the removal without mutating anything",
-            None,
-        )
-}
 ws_command!(
     WorktreeRmCmd,
     "ws-core-worktree-rm",
-    "Remove a linked git worktree (branch kept)",
-    sig_worktree_rm,
     |engine: &EngineInterface, call: &EvaluatedCall| {
         let ctx = context(engine);
         let outcome = worktree_remove(
@@ -586,35 +489,9 @@ ws_command!(
     }
 );
 
-fn sig_rm(name: &str) -> Signature {
-    Signature::build(name)
-        .input_output_type(Type::Nothing, Type::Any)
-        .optional(
-            "target",
-            SyntaxShape::String,
-            "Workspace target (defaults to PWD)",
-        )
-        .switch(
-            "recursive",
-            "Remove owned children before the workspace",
-            Some('r'),
-        )
-        .switch(
-            "force",
-            "Force removal of dirty worktrees or git repositories",
-            Some('f'),
-        )
-        .switch(
-            "dry-run",
-            "Preview the removal without mutating anything",
-            None,
-        )
-}
 ws_command!(
     RmCmd,
     "ws-core-rm",
-    "Remove a workspace with child and repository guardrails",
-    sig_rm,
     |engine: &EngineInterface, call: &EvaluatedCall| {
         let ctx = context(engine);
         let outcome = remove_workspace(
@@ -629,20 +506,9 @@ ws_command!(
     }
 );
 
-fn sig_status(name: &str) -> Signature {
-    Signature::build(name)
-        .input_output_type(Type::Nothing, Type::Any)
-        .optional(
-            "target",
-            SyntaxShape::String,
-            "Workspace target (defaults to PWD)",
-        )
-}
 ws_command!(
     StatusCmd,
     "ws-core-status",
-    "Show structured git status for a workspace and children",
-    sig_status,
     |engine: &EngineInterface, call: &EvaluatedCall| {
         let ctx = context(engine);
         let rows =
@@ -651,14 +517,9 @@ ws_command!(
     }
 );
 
-fn sig_doctor(name: &str) -> Signature {
-    Signature::build(name).input_output_type(Type::Nothing, Type::Any)
-}
 ws_command!(
     DoctorCmd,
     "ws-core-doctor",
-    "Run health checks on configuration and workspaces",
-    sig_doctor,
     |engine: &EngineInterface, call: &EvaluatedCall| {
         let ctx = context(engine);
         let checks = ops::doctor(&ctx);
@@ -666,20 +527,9 @@ ws_command!(
     }
 );
 
-fn sig_complete(name: &str) -> Signature {
-    Signature::build(name)
-        .input_output_type(Type::Nothing, Type::Any)
-        .required(
-            "kind",
-            SyntaxShape::String,
-            "Completion kind: targets, groups, or kinds",
-        )
-}
 ws_command!(
     CompleteCmd,
     "ws-core-complete",
-    "Completion data for ws wrappers",
-    sig_complete,
     |engine: &EngineInterface, call: &EvaluatedCall| {
         let ctx = context(engine);
         let kind = positional_string(call, 0).unwrap_or_default();

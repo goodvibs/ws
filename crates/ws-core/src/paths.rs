@@ -243,12 +243,9 @@ pub fn writable_dir(dir: &Path) -> WsResult<()> {
 }
 
 /// Format a SystemTime as RFC 3339 (UTC, seconds precision).
-pub fn format_rfc3339(t: std::time::SystemTime) -> String {
-    // Truncate to whole seconds, matching the previous hand-rolled format.
-    let secs = match t.duration_since(std::time::UNIX_EPOCH) {
-        Ok(d) => d.as_secs() as i64,
-        Err(e) => -(e.duration().as_secs() as i64),
-    };
+pub fn format_rfc3339(dt: time::OffsetDateTime) -> String {
+    // Truncate to whole seconds: rebuild at second precision, then render.
+    let secs = dt.unix_timestamp();
     let dt =
         time::OffsetDateTime::from_unix_timestamp(secs).unwrap_or(time::OffsetDateTime::UNIX_EPOCH);
     dt.format(&time::format_description::well_known::Rfc3339)

@@ -5,7 +5,7 @@
 use crate::config::{load_config, Config};
 use crate::context::Context;
 use crate::discovery::select_target;
-use crate::error::{WsError, WsResult};
+use crate::error::{Candidate, WsError, WsResult};
 use crate::git;
 use crate::manifest::{self, ChildEntry};
 use crate::paths;
@@ -13,36 +13,6 @@ use crate::types::{
     Child, ChildRmOutcome, ChildRmResult, Effect, Preview, RemovalOutcome, RemovalResult,
 };
 use std::path::{Path, PathBuf};
-
-// ---------------------------------------------------------------------------
-// Writer lock (advisory, released by the OS on process death).
-
-pub struct WriterLock {
-    _file: Option<std::fs::File>,
-}
-
-pub fn writer_lock(ctx: &Context) -> WriterLock {
-    let try_acquire = || -> Option<std::fs::File> {
-        std::fs::create_dir_all(&ctx.state_dir).ok()?;
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(ctx.state_dir.join("writer.lock"))
-            .ok()?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::io::AsRawFd;
-            let r = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
-            if r != 0 {
-                return None;
-            }
-        }
-        Some(file)
-    };
-    WriterLock {
-        _file: try_acquire(),
-    }
-}
 
 // ---------------------------------------------------------------------------
 // Identity / protection helpers.
@@ -377,6 +347,10 @@ struct Plan {
     authorizer: Option<Authorizer>,
     child_delete: bool,
     child_before: Option<Child>,
+    /// Config snapshot taken at plan build. Revalidation protects against
+    /// this snapshot, never a mid-removal reload: like node identity,
+    /// manifest content, and git members, config is fixed when the plan is.
+    cfg: Config,
 }
 
 fn dotgit_type_ok(dir: &Path) -> bool {
@@ -465,7 +439,7 @@ fn collect_node(
                 edges.len(),
                 key.display()
             ),
-            serde_json::json!({ "path": key.to_string_lossy(), "children": edges.len() }),
+            crate::error::Details::Json(serde_json::json!({ "path": key.to_string_lossy(), "children": edges.len() })),
         ));
     }
     let git = git_inspect(key, &kind)?;
@@ -640,8 +614,7 @@ fn revalidate(ctx: &Context, plan: &Plan, done: &[PathBuf]) -> WsResult<()> {
             }
             continue;
         }
-        let cfg = crate::config::load_config(ctx)?;
-        protect(ctx, &cfg, &node.path)?;
+        protect(ctx, &plan.cfg, &node.path)?;
         if paths::identity_of(&node.path).as_ref() != Some(&node.id) {
             return Err(WsError::stale(format!(
                 "removal target changed: ({})",
@@ -804,9 +777,6 @@ fn execute_plan(ctx: &Context, plan: &Plan, force: bool) -> WsResult<Vec<Effect>
     let planned = planned_effects(plan);
     let mut effects: Vec<Effect> = Vec::new();
     let mut done: Vec<PathBuf> = Vec::new();
-    let to_json = |list: &[Effect]| -> serde_json::Value {
-        serde_json::to_value(list).unwrap_or(serde_json::Value::Null)
-    };
     for node in &plan.nodes {
         let effect = node_effect(node);
         let this_pos = planned
@@ -816,19 +786,15 @@ fn execute_plan(ctx: &Context, plan: &Plan, force: bool) -> WsResult<Vec<Effect>
         let fail = |ctx_err: WsError, effects: &Vec<Effect>| -> WsError {
             let pending: Vec<Effect> = planned.iter().skip(this_pos + 1).cloned().collect();
             let uncertain = if effect.is_physical() {
-                Some(serde_json::to_value(&effect).unwrap_or(serde_json::Value::Null))
+                Some(effect.clone())
             } else {
                 None
             };
-            let mut err = WsError::partial(
-                ctx_err,
-                parse_effects(&to_json(effects)),
-                parse_effects(&to_json(&pending)),
-                uncertain,
-            );
+            let cause_message = ctx_err.message.clone();
+            let mut err = WsError::partial(ctx_err, effects.clone(), pending.clone(), uncertain);
             err.message = format!(
                 "removal stopped: {}; completed: {}; pending: {}",
-                err.details["cause"]["message"].as_str().unwrap_or(""),
+                cause_message,
                 effect_paths(effects),
                 effect_paths(&pending)
             );
@@ -889,7 +855,7 @@ fn execute_plan(ctx: &Context, plan: &Plan, force: bool) -> WsResult<Vec<Effect>
             Ok(()) => effects.push(detach_effect),
             Err(e) => {
                 if physical_done {
-                    let pending = vec![serde_json::to_value(&detach_effect).unwrap_or_default()];
+                    let pending = vec![detach_effect.clone()];
                     let mut err = WsError::partial(
                         WsError::with_details(
                             &e.code.clone(),
@@ -899,8 +865,8 @@ fn execute_plan(ctx: &Context, plan: &Plan, force: bool) -> WsResult<Vec<Effect>
                             ),
                             e.details.clone(),
                         ),
-                        parse_effects(&to_json(&effects)),
-                        parse_effects(&serde_json::Value::Array(pending)),
+                        effects.clone(),
+                        pending,
                         None,
                     );
                     err.message = format!(
@@ -915,13 +881,6 @@ fn execute_plan(ctx: &Context, plan: &Plan, force: bool) -> WsResult<Vec<Effect>
         }
     }
     Ok(effects)
-}
-
-fn parse_effects(v: &serde_json::Value) -> Vec<serde_json::Value> {
-    match v {
-        serde_json::Value::Array(items) => items.clone(),
-        _ => Vec::new(),
-    }
 }
 
 fn effect_paths(effects: &[Effect]) -> String {
@@ -970,6 +929,7 @@ fn build_rm_plan(
     let order = order_nodes(&mut nodes, force)?;
     let ordered: Vec<Node> = order.iter().map(|&i| nodes[i].clone()).collect();
     let plan = Plan {
+        cfg: cfg.clone(),
         root_key: root_key.clone(),
         root_kind,
         nodes: ordered,
@@ -1021,7 +981,7 @@ pub fn remove_workspace(
         let plan = build_rm_plan(ctx, &cfg, target, recursive, force, false)?;
         return Ok(RemovalOutcome::Preview(preview_of(&plan)));
     }
-    let _lock = writer_lock(ctx);
+    let _lock = crate::locking::writer_lock(ctx)?;
     let plan = build_rm_plan(ctx, &cfg, target, recursive, force, false)?;
     let effects = execute_plan(ctx, &plan, force)?;
     let (removed_children, detached_children) = summaries(&plan, &effects);
@@ -1046,7 +1006,7 @@ pub fn worktree_remove(
         let plan = build_rm_plan(ctx, &cfg, target, false, force, true)?;
         return Ok(RemovalOutcome::Preview(preview_of(&plan)));
     }
-    let _lock = writer_lock(ctx);
+    let _lock = crate::locking::writer_lock(ctx)?;
     let plan = build_rm_plan(ctx, &cfg, target, false, force, true)?;
     let effects = execute_plan(ctx, &plan, force)?;
     let (removed_children, detached_children) = summaries(&plan, &effects);
@@ -1148,9 +1108,9 @@ fn find_child(
             });
         }
         if tier.len() > 1 {
-            let candidates: Vec<serde_json::Value> = tier
+            let candidates: Vec<Candidate> = tier
                 .iter()
-                .map(|&i| serde_json::json!({ "path": records[i].child.path }))
+                .map(|&i| Candidate::child_path(records[i].child.path.clone()))
                 .collect();
             let names: Vec<String> = tier
                 .iter()
@@ -1220,6 +1180,7 @@ fn build_child_plan(
     };
     if !delete {
         return Ok(Plan {
+            cfg: cfg.clone(),
             root_key: selected.entry.entry.clone(),
             root_kind: child_before.kind.clone(),
             nodes: Vec::new(),
@@ -1243,6 +1204,7 @@ fn build_child_plan(
         let order = order_nodes(&mut nodes, force)?;
         let ordered: Vec<Node> = order.iter().map(|&i| nodes[i].clone()).collect();
         let plan = Plan {
+            cfg: cfg.clone(),
             root_key: entry_key,
             root_kind: child_before.kind.clone(),
             nodes: ordered,
@@ -1264,6 +1226,7 @@ fn build_child_plan(
         Ok(plan)
     } else {
         Ok(Plan {
+            cfg: cfg.clone(),
             root_key: entry_key,
             root_kind: child_before.kind.clone(),
             nodes: Vec::new(),
@@ -1292,7 +1255,7 @@ pub fn child_remove(
         let plan = build_child_plan(ctx, &cfg, parent_target, reference, delete, force)?;
         return Ok(ChildRmOutcome::Preview(preview_of(&plan)));
     }
-    let _lock = writer_lock(ctx);
+    let _lock = crate::locking::writer_lock(ctx)?;
     let plan = build_child_plan(ctx, &cfg, parent_target, reference, delete, force)?;
     let deleted = delete && !plan.nodes.is_empty();
     // Detach-only plans have no nodes; execute_plan handles the authorizer.

@@ -5,7 +5,7 @@
 use crate::config::load_config;
 use crate::context::Context;
 use crate::discovery::{make_record, select_target};
-use crate::error::{WsError, WsResult};
+use crate::error::{Candidate, WsError, WsResult};
 use crate::git;
 use crate::includes;
 use crate::manifest;
@@ -359,23 +359,21 @@ pub fn worktree_add(ctx: &Context, req: WorktreeAddRequest) -> WsResult<Workspac
             target.display()
         )));
     }
-    let prior_entries: Vec<manifest::RawEntry> = match &parent_canonical {
+    let prior_entries: Vec<manifest::Registration> = match &parent_canonical {
         Some(parent) => {
             let content = manifest::read_manifest_content(parent)?;
             let all = match &content {
                 Some(text) => manifest::parse_manifest(text, &manifest::manifest_path(parent))?,
                 None => Vec::new(),
             };
-            all.into_iter()
-                .filter(|e| manifest::child_entry_path(parent, &ctx.home, &e.raw_path) == target)
-                .collect()
+            manifest::registrations_matching(parent, &ctx.home, &all, &target)
         }
         None => Vec::new(),
     };
     if prior_entries.len() > 1 {
         return Err(WsError::ambiguous(
             format!("ambiguous existing child entry: {}", target.display()),
-            vec![serde_json::json!({ "entry": target.to_string_lossy() })],
+            vec![Candidate::entry(target.to_string_lossy().into_owned())],
         ));
     }
     if let Some(parent) = &parent_canonical {
@@ -390,7 +388,7 @@ pub fn worktree_add(ctx: &Context, req: WorktreeAddRequest) -> WsResult<Workspac
     } else {
         git::tracking_snapshot(&main, &branch)
     };
-    let _writer = crate::removal::writer_lock(ctx);
+    let _writer = crate::locking::writer_lock(ctx)?;
     let mut reserved: Vec<Reserved> = Vec::new();
     let mut created_oid: Option<String> = None;
     let mut after: Vec<(String, Vec<String>)> = Vec::new();
@@ -456,11 +454,8 @@ pub fn worktree_add(ctx: &Context, req: WorktreeAddRequest) -> WsResult<Workspac
                 Some(text) => manifest::parse_manifest(text, &manifest::manifest_path(parent))?,
                 None => Vec::new(),
             };
-            let current_prior: Vec<_> = current_entries
-                .iter()
-                .filter(|e| manifest::child_entry_path(parent, &ctx.home, &e.raw_path) == target)
-                .cloned()
-                .collect();
+            let current_prior =
+                manifest::registrations_matching(parent, &ctx.home, &current_entries, &target);
             let prior_sig: Vec<(String, bool)> = prior_entries
                 .iter()
                 .map(|e| (e.raw_path.clone(), e.owned))
@@ -493,13 +488,11 @@ pub fn worktree_add(ctx: &Context, req: WorktreeAddRequest) -> WsResult<Workspac
                             }
                             None => Vec::new(),
                         };
-                        let current: Vec<(String, bool)> = entries
-                            .iter()
-                            .filter(|e| {
-                                manifest::child_entry_path(parent, &ctx.home, &e.raw_path) == target
-                            })
-                            .map(|e| (e.raw_path.clone(), e.owned))
-                            .collect();
+                        let current: Vec<(String, bool)> =
+                            manifest::registrations_matching(parent, &ctx.home, &entries, &target)
+                                .iter()
+                                .map(|e| (e.raw_path.clone(), e.owned))
+                                .collect();
                         let prior_sig: Vec<(String, bool)> = prior_entries
                             .iter()
                             .map(|e| (e.raw_path.clone(), e.owned))

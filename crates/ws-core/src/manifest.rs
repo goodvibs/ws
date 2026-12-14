@@ -2,7 +2,7 @@
 //! ownership validation, and snapshot-checked atomic edits.
 
 use crate::context::Context;
-use crate::error::{WsError, WsResult};
+use crate::error::{Candidate, WsError, WsResult};
 use crate::paths;
 use crate::types::Child;
 use std::io::Write;
@@ -459,6 +459,52 @@ pub fn doc_set_owned(doc: &mut DocumentMut, idx: usize, owned: bool) {
     let _ = with_children(doc, false, |c| c.set_owned(idx, owned));
 }
 
+/// One existing registration that resolves to a given target directory.
+#[derive(Debug, Clone)]
+pub struct Registration {
+    pub index: usize,
+    pub raw_path: String,
+    pub owned: bool,
+}
+
+/// All registrations in `entries` resolving to `target` under `parent`.
+pub fn registrations_matching(
+    parent: &Path,
+    home: &Path,
+    entries: &[RawEntry],
+    target: &Path,
+) -> Vec<Registration> {
+    entries
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| child_entry_path(parent, home, &e.raw_path) == target)
+        .map(|(i, e)| Registration {
+            index: i,
+            raw_path: e.raw_path.clone(),
+            owned: e.owned,
+        })
+        .collect()
+}
+
+/// The registration resolving to `target`, if one exists. More than one
+/// match is an `ambiguous` domain error.
+pub fn registration_for(
+    parent: &Path,
+    home: &Path,
+    entries: &[RawEntry],
+    target: &Path,
+) -> WsResult<Option<Registration>> {
+    let matches = registrations_matching(parent, home, entries, target);
+    match matches.len() {
+        0 => Ok(None),
+        1 => Ok(Some(matches.into_iter().next().unwrap())),
+        _ => Err(WsError::ambiguous(
+            format!("ambiguous existing child entry: {}", target.display()),
+            vec![Candidate::entry(target.to_string_lossy().into_owned())],
+        )),
+    }
+}
+
 /// Indices of registrations whose stored `path` equals `raw_path`.
 pub fn doc_entry_indices(doc: &DocumentMut, raw_path: &str) -> Vec<usize> {
     match parse_doc_entries(doc) {
@@ -484,56 +530,15 @@ pub fn doc_remove_entry(doc: &mut DocumentMut, idx: usize) {
     }
 }
 
-struct FileLock {
-    file: std::fs::File,
-}
-
-impl FileLock {
-    fn acquire(path: &Path) -> WsResult<FileLock> {
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::io::AsRawFd;
-            let r = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
-            if r != 0 {
-                return Err(WsError::busy(format!(
-                    "cannot lock {}: {}",
-                    path.display(),
-                    std::io::Error::last_os_error()
-                )));
-            }
-        }
-        Ok(FileLock { file })
-    }
-}
-
-impl Drop for FileLock {
-    fn drop(&mut self) {
-        #[cfg(unix)]
-        {
-            use std::os::unix::io::AsRawFd;
-            unsafe {
-                libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
-            }
-        }
-    }
-}
-
 /// Exclusive advisory lock for one manifest (released by the OS on process
 /// death). The lock file lives in the state directory, never in the repo.
-fn manifest_lock(ctx: &Context, parent_canonical: &Path) -> WsResult<FileLock> {
+fn manifest_lock(ctx: &Context, parent_canonical: &Path) -> WsResult<crate::locking::FileLock> {
     let target = manifest_path(parent_canonical);
     let name = format!(
         "manifest-{}.lock",
         paths::fnv1a_hex(&target.to_string_lossy())
     );
-    FileLock::acquire(&ctx.state_dir.join("locks").join(name))
+    crate::locking::FileLock::acquire(&ctx.state_dir.join("locks").join(name))
 }
 
 static TEMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
