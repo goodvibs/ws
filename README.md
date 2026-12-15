@@ -94,6 +94,12 @@ With Rex installed, `ws rex setup` links the adapter module beside your Rex entr
 
 Older `.ws-removal-*.nuon` retry receipts are ignored by this implementation — they are never deletion authority and are not imported. Verify the workspace state by hand, then delete stale receipts manually. Manifests (`.ws.toml`) are read as-is; reads never rewrite them.
 
+## Architecture
+
+`ws-core` owns the domain; three front doors consume it: the standalone CLI (`ws-cli`), the native Nushell plugin (`ws-nu`), and the Rex session-store helper (`ws-rex`). Each command's arguments are declared once on a typed args struct in `ws-core/src/args.rs` (canonical slug `name`, positionals, flags); the `NuArgs` derive in `nu-bridge-derive` generates the inventory row, the Nushell signature metadata, and the single parser both front doors share (via `nu-bridge`'s `ArgSource`, implemented by the CLI tokenizer and by the plugin's reduced call values). The plugin is one generic command instantiation (`nu_bridge::cmd`) fed by `ws-nu` hooks (context, error mapping, outcome rendering, completions). Handler wiring lives in `args.rs` (`ws_handlers!`); `ws`-specific policies (plugin-name prefix, `--json` coverage, shell-owned `path`) are assembly overlays in `command_spec.rs`.
+
+The mechanical regions of `nu/ws/mod.nu` and `integrations/rex/ws.lua` are generated from the same registry — regenerate with `cargo run -p ws-gen -- mod-nu` / `-- rex-lua` (freshness is pinned by tests in `ws-core/src/codegen.rs`).
+
 ## Verification
 
 ```sh

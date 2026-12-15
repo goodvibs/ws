@@ -1,16 +1,26 @@
-//! `#[derive(WsArgs)]` for `ws` command argument structs.
+//! `#[derive(NuArgs)]` for `nu-bridge` command argument structs.
 //!
-//! One struct definition per command declares its CLI name, Nushell name,
+//! One struct definition per command declares its canonical name,
 //! positionals, and flags. The derive generates, from that single field
-//! list: the `COMMANDS` inventory row ([`CommandSpec`](`crate::command_spec`)
-//! fragment), Nushell signature metadata, `from_parsed` (CLI) and
-//! `from_values` (Nushell) parsers, and — when `handler =` is given — the
-//! `HandleArgs` impl delegating to the named core handler. Generated code
-//! uses `crate::` paths and is intended for use inside `ws-core` only.
+//! list: the generic command-spec fragment (`BRIDGE_SPEC`), Nushell
+//! signature metadata (`SIGMETA`), the command-tree `PATH` segments,
+//! and the `from_source` parser both front doors share (via
+//! `nu_bridge::ArgSource`). Handler wiring is the host's business: it
+//! implements `nu_bridge::HandleArgs` however it likes.
+//!
+//! Naming convention: `#[nu_command(name = "…")]` takes a canonical
+//! slug where `-` separates path segments (`child-add`); the spaced
+//! CLI name (`child add`) is derived from it. The full plugin command
+//! name is formed at registration time as host prefix + slug; there
+//! is no per-command name override.
+//!
+//! Presence principle: field-level `nu = false` marks a CLI-only flag;
+//! the plugin surface is a subset of the CLI surface, so there is
+//! deliberately no field-level `cli = false`.
 //!
 //! ```ignore
-//! #[derive(WsArgs)]
-//! #[ws_command(cli = "list", nu = "ws-core-list", description = "List workspaces")]
+//! #[derive(NuArgs)]
+//! #[nu_command(name = "list", description = "List workspaces")]
 //! pub struct ListArgs {
 //!     #[arg(long, short = 'g', help = "Filter by configured group name")]
 //!     pub group: Option<String>,
@@ -22,8 +32,8 @@ use proc_macro2::TokenStream as TokenStream2;
 use quote::quote;
 use syn::{parse_macro_input, DeriveInput, Ident, LitBool, LitChar, LitStr, Type};
 
-#[proc_macro_derive(WsArgs, attributes(ws_command, arg))]
-pub fn derive_ws_args(input: TokenStream) -> TokenStream {
+#[proc_macro_derive(NuArgs, attributes(nu_command, arg))]
+pub fn derive_nu_args(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
     match expand(&input) {
         Ok(ts) => ts.into(),
@@ -31,16 +41,33 @@ pub fn derive_ws_args(input: TokenStream) -> TokenStream {
     }
 }
 
+/// Path prefix for the runtime crate (`::nu_bridge`, or the local name
+/// when the consumer renamed the dependency), resolved so generated
+/// code works in any consuming crate.
+fn bridge_path() -> TokenStream2 {
+    match proc_macro_crate::crate_name("nu-bridge") {
+        Ok(proc_macro_crate::FoundCrate::Itself) => quote!(::nu_bridge),
+        Ok(proc_macro_crate::FoundCrate::Name(name)) => {
+            let id = Ident::new(&name, proc_macro2::Span::call_site());
+            quote!(#id)
+        }
+        Err(_) => quote!(::nu_bridge),
+    }
+}
+
+/// Signature output kind, parsed from `output = Text|Any`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OutKind {
+    Text,
+    Any,
+}
+
 struct CmdAttr {
-    cli: Option<String>,
-    nu: Option<String>,
+    name: String,
+    cli: bool,
+    nu: bool,
     description: String,
-    text: bool,
-    shell_owned: bool,
-    note: Option<String>,
-    arg_usage: Option<String>,
-    nu_return: Option<String>,
-    handler: Option<syn::Path>,
+    output: OutKind,
 }
 
 struct FieldAttr {
@@ -51,7 +78,6 @@ struct FieldAttr {
     help: String,
     completion: Option<String>,
     shape: Option<String>,
-    missing: Option<String>,
     group: Option<String>,
     nu: bool,
 }
@@ -66,7 +92,6 @@ impl Default for FieldAttr {
             help: String::new(),
             completion: None,
             shape: None,
-            missing: None,
             group: None,
             nu: true,
         }
@@ -79,34 +104,27 @@ fn lit_str(meta: &syn::meta::ParseNestedMeta) -> syn::Result<String> {
 
 fn parse_cmd_attr(input: &DeriveInput) -> syn::Result<CmdAttr> {
     let mut a = CmdAttr {
-        cli: None,
-        nu: None,
+        name: String::new(),
+        cli: true,
+        nu: true,
         description: String::new(),
-        text: false,
-        shell_owned: false,
-        note: None,
-        arg_usage: None,
-        nu_return: None,
-        handler: None,
+        output: OutKind::Any,
     };
     for attr in &input.attrs {
-        if !attr.path().is_ident("ws_command") {
+        if !attr.path().is_ident("nu_command") {
             continue;
         }
         attr.parse_nested_meta(|meta| {
             match meta.path.get_ident().map(|i| i.to_string()).as_deref() {
-                Some("cli") => a.cli = Some(lit_str(&meta)?),
-                Some("nu") => a.nu = Some(lit_str(&meta)?),
+                Some("name") => a.name = lit_str(&meta)?,
+                Some("cli") => a.cli = meta.value()?.parse::<LitBool>()?.value(),
+                Some("nu") => a.nu = meta.value()?.parse::<LitBool>()?.value(),
                 Some("description") => a.description = lit_str(&meta)?,
-                Some("note") => a.note = Some(lit_str(&meta)?),
-                Some("shell_owned") => a.shell_owned = true,
-                Some("arg_usage") => a.arg_usage = Some(lit_str(&meta)?),
-                Some("nu_return") => a.nu_return = Some(lit_str(&meta)?),
                 Some("output") => {
                     let v: Ident = meta.value()?.parse()?;
                     match v.to_string().as_str() {
-                        "Text" => a.text = true,
-                        "Any" => a.text = false,
+                        "Text" => a.output = OutKind::Text,
+                        "Any" => a.output = OutKind::Any,
                         other => {
                             return Err(meta.error(format!(
                                 "unknown output kind `{other}` (expected Text or Any)"
@@ -114,10 +132,7 @@ fn parse_cmd_attr(input: &DeriveInput) -> syn::Result<CmdAttr> {
                         }
                     }
                 }
-                Some("handler") => {
-                    a.handler = Some(meta.value()?.parse::<syn::Path>()?);
-                }
-                _ => return Err(meta.error("unknown ws_command key")),
+                _ => return Err(meta.error("unknown nu_command key")),
             }
             Ok(())
         })?;
@@ -142,7 +157,6 @@ fn parse_field_attr(field: &syn::Field) -> syn::Result<FieldAttr> {
                 Some("help") => a.help = lit_str(&meta)?,
                 Some("completion") => a.completion = Some(lit_str(&meta)?),
                 Some("shape") => a.shape = Some(lit_str(&meta)?),
-                Some("missing") => a.missing = Some(lit_str(&meta)?),
                 Some("group") => a.group = Some(lit_str(&meta)?),
                 Some("nu") => a.nu = meta.value()?.parse::<LitBool>()?.value(),
                 _ => return Err(meta.error("unknown arg key")),
@@ -215,18 +229,25 @@ fn shape_ident(shape: &Option<String>) -> Ident {
 fn expand(input: &DeriveInput) -> syn::Result<TokenStream2> {
     let cmd = parse_cmd_attr(input)?;
     let struct_name = &input.ident;
+    if cmd.name.is_empty() {
+        return Err(syn::Error::new_spanned(
+            struct_name,
+            "NuArgs requires #[nu_command(name = \"...\")]",
+        ));
+    }
     let syn::Data::Struct(data) = &input.data else {
         return Err(syn::Error::new_spanned(
             struct_name,
-            "WsArgs can only be derived for structs",
+            "NuArgs can only be derived for structs",
         ));
     };
     let syn::Fields::Named(named) = &data.fields else {
         return Err(syn::Error::new_spanned(
             struct_name,
-            "WsArgs requires named fields",
+            "NuArgs requires named fields",
         ));
     };
+    let bp = bridge_path();
 
     let mut fields: Vec<FInfo> = Vec::new();
     for f in &named.named {
@@ -261,56 +282,43 @@ fn expand(input: &DeriveInput) -> syn::Result<TokenStream2> {
         }
     }
 
-    let cli_str = cmd.cli.clone().unwrap_or_default();
-    let nu_str = cmd.nu.clone().unwrap_or_default();
-    // Inventory name: the CLI name, or (Nu-only commands) the Nu name
-    // minus its `ws-core-` prefix — e.g. `ws-core-complete` -> `complete`.
-    let spec_name = cmd.cli.clone().or_else(|| {
-        cmd.nu
-            .as_ref()
-            .map(|n| n.strip_prefix("ws-core-").unwrap_or(n).to_string())
-    });
-    let spec_name = spec_name.unwrap_or_default();
-    // Command-tree path segments: the CLI name split on spaces, or the
-    // derived single-segment name for Nu-only commands.
-    let path_segs: Vec<String> = if cmd.cli.is_some() {
-        cli_str.split(' ').map(str::to_string).collect()
+    let canonical = &cmd.name;
+    // Spaced CLI name, derived from the slug (empty for CLI-less commands).
+    let cli_name_lit = if cmd.cli {
+        canonical.replace('-', " ")
     } else {
-        vec![spec_name.clone()]
+        String::new()
     };
+    let path_segs: Vec<String> = canonical.split('-').map(str::to_string).collect();
     let path_const = quote!(pub const PATH: &[&str] = &[#(#path_segs),*];);
-    let is_cli = cmd.cli.is_some();
-    let is_json = is_cli && !cmd.text;
-    let out_ident = if cmd.text { "Text" } else { "Any" };
-    let out_ident = Ident::new(out_ident, proc_macro2::Span::call_site());
-    let nu_return = cmd.nu_return.clone().unwrap_or_else(|| {
-        if cmd.text {
-            "string".to_string()
-        } else {
-            "record".to_string()
-        }
-    });
+    let is_cli = cmd.cli;
+    let is_nu = cmd.nu;
+    let out_ident = Ident::new(
+        match cmd.output {
+            OutKind::Text => "Text",
+            OutKind::Any => "Any",
+        },
+        proc_macro2::Span::call_site(),
+    );
 
-    // ---- SPEC inventory row ----
-    let arg_usage = cmd.arg_usage.clone().unwrap_or_else(|| {
-        positionals
-            .iter()
-            .map(|p| {
-                if p.kind == FKind::Required {
-                    p.label.clone()
-                } else {
-                    format!("[{}]", p.label)
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(" ")
-    });
+    // ---- BRIDGE_SPEC: the generic command-spec fragment ----
+    let arg_usage = positionals
+        .iter()
+        .map(|p| {
+            if p.kind == FKind::Required {
+                p.label.clone()
+            } else {
+                format!("[{}]", p.label)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
     let spec_pos: Vec<TokenStream2> = positionals
         .iter()
         .map(|p| {
             let (n, d) = (&p.name_str, &p.attr.help);
             let req = p.kind == FKind::Required;
-            quote!(crate::command_spec::PositionalSpec { name: #n, required: #req, description: #d })
+            quote!(#bp::CmdPositional { name: #n, required: #req, description: #d })
         })
         .collect();
     let spec_flags: Vec<TokenStream2> = flags
@@ -321,26 +329,22 @@ fn expand(input: &DeriveInput) -> syn::Result<TokenStream2> {
             let takes = f.kind != FKind::Switch;
             let nu = f.attr.nu;
             let group = opt_str(&f.attr.group);
-            quote!(crate::command_spec::FlagSpec { long: #long, short: #short, takes_value: #takes, value_name: #vname, description: #help, group: #group, nu: #nu })
+            quote!(#bp::CmdFlag { long: #long, short: #short, takes_value: #takes, value_name: #vname, description: #help, group: #group, nu: #nu })
         })
         .collect();
     let desc = &cmd.description;
-    let note_ts = opt_str(&cmd.note);
-    let shell_owned = cmd.shell_owned;
     let spec_const = quote! {
-        pub const SPEC: crate::command_spec::CommandSpec = crate::command_spec::CommandSpec {
-            name: #spec_name,
-        nu_name: #nu_str,
-        description: #desc,
-        arg_usage: #arg_usage,
-        note: #note_ts,
-        shell_owned: #shell_owned,
-        output: crate::command_spec::OutputKind::#out_ident,
-        cli: #is_cli,
-        json: #is_json,
-        positionals: &[#(#spec_pos),*],
-        flags: &[#(#spec_flags),*],
-    };
+        pub const BRIDGE_SPEC: #bp::CmdSpec = #bp::CmdSpec {
+            name: #canonical,
+            cli_name: #cli_name_lit,
+            cli: #is_cli,
+            nu: #is_nu,
+            description: #desc,
+            output: #bp::OutputKind::#out_ident,
+            arg_usage: #arg_usage,
+            positionals: &[#(#spec_pos),*],
+            flags: &[#(#spec_flags),*],
+        };
     };
 
     // ---- SIGMETA ----
@@ -351,7 +355,7 @@ fn expand(input: &DeriveInput) -> syn::Result<TokenStream2> {
             let req = p.kind == FKind::Required;
             let shape = shape_ident(&p.attr.shape);
             let completion = opt_str(&p.attr.completion);
-            quote!(crate::command_spec::SigPositional { name: #n, required: #req, description: #d, shape: crate::command_spec::SigShape::#shape, completion: #completion })
+            quote!(#bp::SigPositional { name: #n, required: #req, description: #d, shape: #bp::SigShape::#shape, completion: #completion })
         })
         .collect();
     let sig_flags: Vec<TokenStream2> = flags
@@ -363,17 +367,15 @@ fn expand(input: &DeriveInput) -> syn::Result<TokenStream2> {
             let takes = f.kind != FKind::Switch;
             let shape = shape_ident(&f.attr.shape);
             let completion = opt_str(&f.attr.completion);
-            quote!(crate::command_spec::SigFlag { long: #long, short: #short, takes_value: #takes, description: #help, shape: crate::command_spec::SigShape::#shape, completion: #completion })
+            quote!(#bp::SigFlag { long: #long, short: #short, takes_value: #takes, description: #help, shape: #bp::SigShape::#shape, completion: #completion })
         })
         .collect();
     let sig_const = quote! {
-        pub const SIGMETA: crate::command_spec::SigMeta = crate::command_spec::SigMeta {
-            name: #nu_str,
-            cli_name: #cli_str,
+        pub const SIGMETA: #bp::SigMeta = #bp::SigMeta {
+            name: #canonical,
+            cli_name: #cli_name_lit,
             description: #desc,
-            output: crate::command_spec::OutputKind::#out_ident,
-            shell_owned: #shell_owned,
-            nu_return: #nu_return,
+            output: #bp::OutputKind::#out_ident,
             positionals: &[#(#sig_pos),*],
             flags: &[#(#sig_flags),*],
         };
@@ -381,34 +383,33 @@ fn expand(input: &DeriveInput) -> syn::Result<TokenStream2> {
 
     // ---- from_source: the one parser both front doors share ----
     // Arity policy is expressed once as PosArity data; field extraction
-    // goes through the core helpers. The CLI (Parsed) and Nushell
-    // (CallValues) sources reach this identical code via ArgSource.
+    // goes through the bridge helpers. The CLI and Nushell sources reach
+    // this identical code via ArgSource.
     let arity_ts = if positionals.is_empty() {
-        quote!(crate::parse::check_arity(
+        quote!(#bp::check_arity(
             src.positional_count(),
-            crate::parse::PosArity::Exact0,
+            #bp::PosArity::Exact0,
         )?;)
     } else if positionals.len() == 1 {
         let only = positionals[0];
         if only.kind == FKind::Required {
             let label = &only.label;
-            let missing = opt_str(&only.attr.missing);
-            quote!(crate::parse::check_arity(
+            quote!(#bp::check_arity(
                 src.positional_count(),
-                crate::parse::PosArity::OneRequired { label: #label, missing: #missing },
+                #bp::PosArity::OneRequired { label: #label },
             )?;)
         } else {
             let fname = &only.name_str;
-            quote!(crate::parse::check_arity(
+            quote!(#bp::check_arity(
                 src.positional_count(),
-                crate::parse::PosArity::OneOptional { what: #fname },
+                #bp::PosArity::OneOptional { what: #fname },
             )?;)
         }
     } else {
         let n_pos = positionals.len();
-        quote!(crate::parse::check_arity(
+        quote!(#bp::check_arity(
             src.positional_count(),
-            crate::parse::PosArity::AtMost(#n_pos),
+            #bp::PosArity::AtMost(#n_pos),
         )?;)
     };
 
@@ -422,62 +423,73 @@ fn expand(input: &DeriveInput) -> syn::Result<TokenStream2> {
             pos_idx += 1;
             if f.kind == FKind::Required {
                 let label = &f.label;
-                let missing = opt_str(&f.attr.missing);
-                inits.push(quote!(#fname: crate::parse::req_positional(
+                inits.push(quote!(#fname: #bp::req_positional(
                     src.positional_text(#i),
                     src.positional_count(),
                     #label,
-                    #missing,
                 )?));
             } else {
-                inits.push(quote!(#fname: crate::parse::opt_value(src.positional_text(#i))?));
+                inits.push(quote!(#fname: #bp::opt_value(src.positional_text(#i))?));
             }
         } else if f.kind == FKind::Switch {
             inits.push(quote!(#fname: src.flag_switch(#long)));
         } else if f.kind == FKind::Optional {
-            inits.push(quote!(#fname: crate::parse::opt_value(src.flag_text(#long))?));
+            inits.push(quote!(#fname: #bp::opt_value(src.flag_text(#long))?));
         } else {
-            inits.push(quote!(#fname: crate::parse::req_flag(src.flag_text(#long), #long)?));
+            inits.push(quote!(#fname: #bp::req_flag(src.flag_text(#long), #long)?));
         }
     }
 
+    // Group validation: a `group` names a mutual-exclusion set. The
+    // same declaration that renders `[--a | --b]` in usage generates
+    // the parser check — one source of truth for both.
+    let mut group_names: Vec<&str> = Vec::new();
+    for f in &flags {
+        if let Some(g) = &f.attr.group {
+            if !group_names.contains(&g.as_str()) {
+                group_names.push(g);
+            }
+        }
+    }
+    let group_checks: Vec<TokenStream2> = group_names
+        .iter()
+        .map(|g| {
+            let mut pushes: Vec<TokenStream2> = Vec::new();
+            for f in flags.iter().filter(|f| f.attr.group.as_deref() == Some(*g)) {
+                let fname = &f.name;
+                let long = &f.long;
+                let present = match f.kind {
+                    FKind::Switch => quote!(args.#fname),
+                    FKind::Optional => quote!(args.#fname.is_some()),
+                    FKind::Required => quote!(true),
+                };
+                pushes.push(quote!(if #present { present.push(#long); }));
+            }
+            quote!({
+                let mut present: Vec<&str> = Vec::new();
+                #(#pushes)*
+                #bp::exclusive_group(&present)?;
+            })
+        })
+        .collect();
+
     let args_impl = quote! {
-        impl crate::parse::WsArgs for #struct_name {
-            fn from_source<S: crate::parse::ArgSource>(
+        impl #bp::NuArgs for #struct_name {
+            fn from_source<S: #bp::ArgSource>(
                 src: &S,
-            ) -> crate::error::WsResult<Self> {
+            ) -> Result<Self, #bp::Error> {
                 #arity_ts
-                Ok(Self { #(#inits),* })
+                let args = Self { #(#inits),* };
+                #(#group_checks)*
+                Ok(args)
             }
         }
     };
 
     let meta_impl = quote! {
-        impl crate::parse::WsCommandMeta for #struct_name {
-            const SIGMETA: crate::command_spec::SigMeta = #struct_name::SIGMETA;
+        impl #bp::WsCommandMeta for #struct_name {
+            const SIGMETA: #bp::SigMeta = #struct_name::SIGMETA;
         }
-    };
-
-    let handle_impl = match &cmd.handler {
-        Some(handler) => quote! {
-            impl crate::parse::HandleArgs for #struct_name {
-                fn handle(&self, ctx: &crate::context::Context) -> crate::error::WsResult<crate::types::Outcome> {
-                    #handler(ctx, self)
-                }
-            }
-        },
-        None => TokenStream2::new(),
-    };
-
-    let dispatch_fn = if cmd.handler.is_some() {
-        quote! {
-            pub fn dispatch(ctx: &crate::context::Context, p: &crate::parse::Parsed) -> crate::error::WsResult<crate::types::Outcome> {
-                let args = <Self as crate::parse::WsArgs>::from_parsed(p)?;
-                <Self as crate::parse::HandleArgs>::handle(&args, ctx)
-            }
-        }
-    } else {
-        TokenStream2::new()
     };
 
     Ok(quote! {
@@ -485,11 +497,9 @@ fn expand(input: &DeriveInput) -> syn::Result<TokenStream2> {
             #spec_const
             #path_const
             #sig_const
-            #dispatch_fn
         }
         #args_impl
         #meta_impl
-        #handle_impl
     })
 }
 
@@ -546,10 +556,17 @@ mod tests {
     }
 
     #[test]
-    fn cmd_attr_parses_shell_owned() {
-        let d =
-            input("#[ws_command(cli = \"path\", description = \"d\", shell_owned)] struct X {}");
-        assert!(parse_cmd_attr(&d).expect("parses").shell_owned);
+    fn cmd_attr_parses_name_and_presence() {
+        let d = input(
+            "#[nu_command(name = \"complete\", description = \"d\", cli = false)] struct X {}",
+        );
+        let a = parse_cmd_attr(&d).expect("parses");
+        assert_eq!(a.name, "complete");
+        assert!(!a.cli && a.nu);
+        let d = input("#[nu_command(name = \"rex\", description = \"d\", nu = false)] struct X {}");
+        let a = parse_cmd_attr(&d).expect("parses");
+        assert_eq!(a.name, "rex");
+        assert!(a.cli && !a.nu);
     }
 
     #[test]
@@ -564,7 +581,7 @@ mod tests {
     #[test]
     fn unknown_shape_is_a_derive_error() {
         let d = input(
-            r#"#[ws_command(cli = "x", description = "d")]
+            r#"#[nu_command(name = "x", description = "d")]
                struct X { #[arg(positional, shape = "paths")] pub a: String }"#,
         );
         let e = expand(&d).expect_err("bogus shape must fail");
@@ -575,7 +592,7 @@ mod tests {
     fn known_shapes_expand() {
         for shape in ["path", "str"] {
             let d = input(&format!(
-                r#"#[ws_command(cli = "x", description = "d")]
+                r#"#[nu_command(name = "x", description = "d")]
                    struct X {{ #[arg(positional, shape = "{shape}")] pub a: String }}"#
             ));
             assert!(expand(&d).is_ok(), "shape {shape}");
@@ -583,26 +600,33 @@ mod tests {
     }
 
     #[test]
+    fn missing_name_is_a_derive_error() {
+        let d = input("#[nu_command(description = \"d\")] struct X {}");
+        let e = expand(&d).expect_err("name is required");
+        assert!(e.to_string().contains("requires #[nu_command(name"), "{e}");
+    }
+
+    #[test]
     fn output_kind_is_validated() {
         let text = parse_cmd_attr(&input(
-            r#"#[ws_command(cli = "x", description = "d", output = Text)]
+            r#"#[nu_command(name = "x", description = "d", output = Text)]
                struct X {}"#,
         ))
         .unwrap();
-        assert!(text.text);
+        assert_eq!(text.output, OutKind::Text);
         let any = parse_cmd_attr(&input(
-            r#"#[ws_command(cli = "x", description = "d", output = Any)]
+            r#"#[nu_command(name = "x", description = "d", output = Any)]
                struct X {}"#,
         ))
         .unwrap();
-        assert!(!any.text);
+        assert_eq!(any.output, OutKind::Any);
         let plain = parse_cmd_attr(&input(
-            r#"#[ws_command(cli = "x", description = "d")] struct X {}"#,
+            r#"#[nu_command(name = "x", description = "d")] struct X {}"#,
         ))
         .unwrap();
-        assert!(!plain.text);
+        assert_eq!(plain.output, OutKind::Any);
         let e = parse_cmd_attr(&input(
-            r#"#[ws_command(cli = "x", description = "d", output = Bogus)]
+            r#"#[nu_command(name = "x", description = "d", output = Bogus)]
                struct X {}"#,
         ))
         .err()
@@ -611,20 +635,20 @@ mod tests {
     }
 
     #[test]
-    fn unknown_ws_command_key_is_an_error() {
+    fn unknown_nu_command_key_is_an_error() {
         let e = parse_cmd_attr(&input(
-            r#"#[ws_command(cli = "x", desciption = "d")] struct X {}"#,
+            r#"#[nu_command(name = "x", desciption = "d")] struct X {}"#,
         ))
         .err()
         .expect("misspelled key must fail");
-        assert!(e.to_string().contains("unknown ws_command key"), "{e}");
+        assert!(e.to_string().contains("unknown nu_command key"), "{e}");
     }
 
     #[test]
     fn field_attr_parses_all_keys() {
         let f = only_field(
             "#[arg(long, short = 'g', value_name = \"GRP\", help = \"the group\", \
-             completion = \"groups\", missing = \"need it\", nu = false)] \
+             completion = \"groups\", nu = false)] \
              pub group: Option<String>",
         );
         let a = parse_field_attr(&f).unwrap();
@@ -633,7 +657,6 @@ mod tests {
         assert_eq!(a.value_name.as_deref(), Some("GRP"));
         assert_eq!(a.help, "the group");
         assert_eq!(a.completion.as_deref(), Some("groups"));
-        assert_eq!(a.missing.as_deref(), Some("need it"));
         assert!(!a.nu);
     }
 

@@ -108,10 +108,10 @@ export def "worktree rm" [
 }
 # Remove a workspace with child and repository guardrails
 export def rm [
-    target: string@complete-targets  # Workspace target (required; name it explicitly)
-    --recursive (-r)                 # Remove owned children before the workspace
-    --force (-f)                     # Force removal of dirty worktrees or git repositories
-    --dry-run                        # Preview the removal without mutating anything
+    target?: string@complete-targets  # Workspace target (required; name it explicitly)
+    --recursive (-r)                  # Remove owned children before the workspace
+    --force (-f)                      # Force removal of dirty worktrees or git repositories
+    --dry-run                         # Preview the removal without mutating anything
 ]: nothing -> record {
     ws-core-rm $target --recursive=$recursive --force=$force --dry-run=$dry_run
 }

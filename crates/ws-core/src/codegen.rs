@@ -5,7 +5,23 @@
 //! signatures from) by these functions. `cargo run -p ws-gen` regenerates
 //! the checked-in marked regions; the tests below pin them byte-for-byte.
 
-use crate::command_spec::{SigMeta, SigShape, SIGMETAS};
+use crate::command_spec::{nu_return_for, COMMANDS, PLUGIN_PREFIX, SIGMETAS};
+use nu_bridge::{SigMeta, SigShape};
+
+/// `shell_owned` is a `ws` assembly policy (see `CommandSpec`), joined
+/// onto signature metadata by CLI name for wrapper generation.
+fn is_shell_owned(meta: &SigMeta) -> bool {
+    COMMANDS
+        .iter()
+        .find(|s| s.name == meta.cli_name)
+        .is_some_and(|s| s.shell_owned)
+}
+
+/// Full plugin command name for a wrapper call: registry prefix +
+/// canonical slug (the same rule the bridge applies at registration).
+fn plugin_name(meta: &SigMeta) -> String {
+    format!("{PLUGIN_PREFIX}{}", meta.name)
+}
 
 /// The generated region of `nu/ws/mod.nu`: pass-through wrappers for every
 /// registered command except shell-owned ones (`path` — handwritten, it
@@ -14,7 +30,7 @@ pub fn mod_nu_region() -> String {
     let mut out = String::new();
     for meta in SIGMETAS
         .iter()
-        .filter(|m| !m.cli_name.is_empty() && !m.shell_owned)
+        .filter(|m| !m.cli_name.is_empty() && !is_shell_owned(m))
     {
         if !out.is_empty() {
             out.push('\n');
@@ -72,16 +88,17 @@ fn wrapper(meta: &SigMeta) -> String {
         params.push((head, f.description));
         call_args.push(format!("--{}=${var}", f.long));
     }
+    let target = plugin_name(meta);
     let call = if call_args.is_empty() {
-        meta.name.to_string()
+        target
     } else {
-        format!("{} {}", meta.name, call_args.join(" "))
+        format!("{} {}", target, call_args.join(" "))
     };
     let mut out = format!("# {}\n", meta.description);
     if params.is_empty() {
         out.push_str(&format!(
             "export def {name} []: nothing -> {} {{\n    {call}\n}}",
-            meta.nu_return
+            nu_return_for(meta.cli_name, meta.output)
         ));
         return out;
     }
@@ -96,7 +113,7 @@ fn wrapper(meta: &SigMeta) -> String {
     }
     out.push_str(&format!(
         "]: nothing -> {} {{\n    {call}\n}}",
-        meta.nu_return
+        nu_return_for(meta.cli_name, meta.output)
     ));
     out
 }

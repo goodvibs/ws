@@ -7,7 +7,7 @@ use std::process::ExitCode;
 
 use ws_core::context::Context;
 use ws_core::error::{WsError, WsResult};
-use ws_core::parse::{parse_args, WsArgs};
+use ws_core::parse::{parse_args, ParseExt};
 use ws_core::types::{ChildRmOutcome, FieldValue, Outcome, RemovalOutcome};
 
 fn usage() -> String {

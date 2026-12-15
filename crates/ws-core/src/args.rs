@@ -1,23 +1,20 @@
 //! Typed per-command argument structs — the single definition of every
 //! command's arguments.
 //!
-//! Each struct derives `WsArgs`, generating its `COMMANDS` inventory row,
-//! Nushell signature metadata, and both front-door parsers from this one
-//! field list. Handlers take `&XArgs` (see `handler =` in `#[ws_command]`)
-//! so neither front door extracts arguments by string any more.
+//! Each struct derives `NuArgs` (from `nu-bridge-derive`), generating
+//! its bridge spec fragment, Nushell signature metadata, and the one
+//! parser both front doors share, from this one field list. Handlers
+//! take `&XArgs` (wired by `ws_handlers!` below; `SPEC` rows are
+//! assembled by `ws_specs!` through `command_spec::ws_spec`) so neither
+//! front door extracts arguments by string any more.
 //!
 //! Field declaration order is the spec order (usage rendering follows it).
 
 use crate::types::Kind;
-use ws_derive::WsArgs;
+use nu_bridge_derive::NuArgs;
 
-#[derive(WsArgs, Debug, Clone, PartialEq)]
-#[ws_command(
-    cli = "list",
-    nu = "ws-core-list",
-    description = "List discovered workspaces",
-    nu_return = "list<record>"
-, handler = crate::ops::list_workspaces)]
+#[derive(NuArgs, Debug, Clone, PartialEq)]
+#[nu_command(name = "list", description = "List discovered workspaces")]
 pub struct ListArgs {
     #[arg(
         long,
@@ -35,12 +32,8 @@ pub struct ListArgs {
     pub kind: Option<Kind>,
 }
 
-#[derive(WsArgs, Debug, Clone, PartialEq)]
-#[ws_command(
-    cli = "info",
-    nu = "ws-core-info",
-    description = "Inspect a workspace and its children"
-, handler = crate::ops::info)]
+#[derive(NuArgs, Debug, Clone, PartialEq)]
+#[nu_command(name = "info", description = "Inspect a workspace and its children")]
 pub struct InfoArgs {
     #[arg(
         positional,
@@ -50,8 +43,8 @@ pub struct InfoArgs {
     pub target: Option<String>,
 }
 
-#[derive(WsArgs, Debug, Clone, PartialEq)]
-#[ws_command(cli = "path", nu = "ws-core-path", description = "Resolve a workspace target to its canonical path", output = Text, handler = crate::ops::resolve_path, shell_owned)]
+#[derive(NuArgs, Debug, Clone, PartialEq)]
+#[nu_command(name = "path", description = "Resolve a workspace target to its canonical path", output = Text)]
 pub struct PathArgs {
     #[arg(
         positional,
@@ -69,12 +62,8 @@ pub struct PathArgs {
     pub lenient: bool,
 }
 
-#[derive(WsArgs, Debug, Clone, PartialEq)]
-#[ws_command(
-    cli = "create",
-    nu = "ws-core-create",
-    description = "Create a new workspace directory"
-, handler = crate::ops::create_workspace)]
+#[derive(NuArgs, Debug, Clone, PartialEq)]
+#[nu_command(name = "create", description = "Create a new workspace directory")]
 pub struct CreateArgs {
     #[arg(positional, help = "Directory name (with --group) or path")]
     pub name_or_path: String,
@@ -89,12 +78,11 @@ pub struct CreateArgs {
     pub git: bool,
 }
 
-#[derive(WsArgs, Debug, Clone, PartialEq)]
-#[ws_command(
-    cli = "child add",
-    nu = "ws-core-child-add",
+#[derive(NuArgs, Debug, Clone, PartialEq)]
+#[nu_command(
+    name = "child-add",
     description = "Attach an existing directory as a child"
-, handler = crate::ops::child_add)]
+)]
 pub struct ChildAddArgs {
     #[arg(positional, help = "Child workspace target", completion = "targets")]
     pub target: String,
@@ -109,12 +97,10 @@ pub struct ChildAddArgs {
     pub owned: bool,
 }
 
-#[derive(WsArgs, Debug, Clone, PartialEq)]
-#[ws_command(
-    cli = "child rm",
-    nu = "ws-core-child-rm",
-    description = "Detach (and optionally delete) a child workspace",
-    handler = crate::removal::child_remove
+#[derive(NuArgs, Debug, Clone, PartialEq)]
+#[nu_command(
+    name = "child-rm",
+    description = "Detach (and optionally delete) a child workspace"
 )]
 pub struct ChildRmArgs {
     #[arg(
@@ -143,12 +129,8 @@ pub struct ChildRmArgs {
     pub dry_run: bool,
 }
 
-#[derive(WsArgs, Debug, Clone, PartialEq)]
-#[ws_command(
-    cli = "worktree add",
-    nu = "ws-core-worktree-add",
-    description = "Create a linked git worktree"
-, handler = crate::worktree::worktree_add)]
+#[derive(NuArgs, Debug, Clone, PartialEq)]
+#[nu_command(name = "worktree-add", description = "Create a linked git worktree")]
 pub struct WorktreeAddArgs {
     #[arg(positional, help = "Branch name to check out or create")]
     pub branch: String,
@@ -185,12 +167,11 @@ pub struct WorktreeAddArgs {
     pub parent: Option<String>,
 }
 
-#[derive(WsArgs, Debug, Clone, PartialEq)]
-#[ws_command(
-    cli = "worktree rm",
-    nu = "ws-core-worktree-rm",
+#[derive(NuArgs, Debug, Clone, PartialEq)]
+#[nu_command(
+    name = "worktree-rm",
     description = "Remove a linked git worktree (branch kept)"
-, handler = crate::removal::worktree_remove)]
+)]
 pub struct WorktreeRmArgs {
     #[arg(
         positional,
@@ -204,21 +185,18 @@ pub struct WorktreeRmArgs {
     pub dry_run: bool,
 }
 
-#[derive(WsArgs, Debug, Clone, PartialEq)]
-#[ws_command(
-    cli = "rm",
-    nu = "ws-core-rm",
-    description = "Remove a workspace with child and repository guardrails",
-    note = "      Removing a workspace consumes its ordinary contents, including\n      unregistered directories inside it; registered children are checked."
-, handler = crate::removal::remove_workspace)]
+#[derive(NuArgs, Debug, Clone, PartialEq)]
+#[nu_command(
+    name = "rm",
+    description = "Remove a workspace with child and repository guardrails"
+)]
 pub struct RmArgs {
     #[arg(
         positional,
         help = "Workspace target (required; name it explicitly)",
-        completion = "targets",
-        missing = "rm requires a target; name it explicitly"
+        completion = "targets"
     )]
-    pub target: String,
+    pub target: Option<String>,
     #[arg(long, short = 'r', help = "Remove owned children before the workspace")]
     pub recursive: bool,
     #[arg(
@@ -231,13 +209,11 @@ pub struct RmArgs {
     pub dry_run: bool,
 }
 
-#[derive(WsArgs, Debug, Clone, PartialEq)]
-#[ws_command(
-    cli = "status",
-    nu = "ws-core-status",
-    description = "Show structured git status for a workspace and children",
-    nu_return = "list<record>"
-, handler = crate::ops::workspace_status)]
+#[derive(NuArgs, Debug, Clone, PartialEq)]
+#[nu_command(
+    name = "status",
+    description = "Show structured git status for a workspace and children"
+)]
 pub struct StatusArgs {
     #[arg(
         positional,
@@ -247,21 +223,19 @@ pub struct StatusArgs {
     pub target: Option<String>,
 }
 
-#[derive(WsArgs, Debug, Clone, PartialEq)]
-#[ws_command(
-    cli = "doctor",
-    nu = "ws-core-doctor",
-    description = "Run health checks on configuration and workspaces",
-    nu_return = "list<record>"
-, handler = crate::ops::doctor)]
+#[derive(NuArgs, Debug, Clone, PartialEq)]
+#[nu_command(
+    name = "doctor",
+    description = "Run health checks on configuration and workspaces"
+)]
 pub struct DoctorArgs {}
 
-#[derive(WsArgs, Debug, Clone, PartialEq)]
-#[ws_command(
-    nu = "ws-core-complete",
-    description = "Completion data for ws wrappers",
-    nu_return = "list"
-, handler = crate::ops::complete)]
+#[derive(NuArgs, Debug, Clone, PartialEq)]
+#[nu_command(
+    name = "complete",
+    cli = false,
+    description = "Completion data for ws wrappers"
+)]
 pub struct CompleteArgs {
     #[arg(positional, help = "Completion kind: targets, groups, or kinds")]
     pub kind: String,
@@ -277,23 +251,81 @@ pub struct CompleteArgs {
 /// (`--force` is setup-only) live on the tree leaves in
 /// `command_spec`, so `arg_usage` is empty: leaf names carry the
 /// subcommands.
-#[derive(WsArgs, Debug, Clone, PartialEq)]
-#[ws_command(
-    cli = "rex",
-    description = "Manage the optional Rex integration link",
-    arg_usage = "",
-    note = "      --force is only accepted by 'setup'."
+#[derive(NuArgs, Debug, Clone, PartialEq)]
+#[nu_command(
+    name = "rex",
+    nu = false,
+    description = "Manage the optional Rex integration link"
 )]
 pub struct RexArgs {
-    #[arg(long, value_name = "PATH", help = "Rex entry file path", nu = false)]
+    #[arg(long, value_name = "PATH", help = "Rex entry file path")]
     pub config: Option<String>,
     #[arg(
         long,
         value_name = "",
-        help = "Replace a foreign file or link (setup only)",
-        nu = false
+        help = "Replace a foreign file or link (setup only)"
     )]
     pub force: bool,
+}
+
+impl RexArgs {
+    pub const SPEC: crate::command_spec::CommandSpec =
+        crate::command_spec::ws_spec(&Self::BRIDGE_SPEC);
+}
+
+/// Assemble each registered command's `SPEC` inventory row from its
+/// bridge fragment (the `ws` policies live in `ws_spec`).
+macro_rules! ws_specs {
+    ($($ty:path),+ $(,)?) => {
+        $(impl $ty {
+            pub const SPEC: crate::command_spec::CommandSpec =
+                crate::command_spec::ws_spec(&Self::BRIDGE_SPEC);
+        })*
+    };
+}
+crate::command_types!(ws_specs);
+
+/// Wire each args struct to its handler: generates the bridge
+/// `HandleArgs` impls and the CLI `dispatch` entry points the
+/// dispatch table references.
+macro_rules! ws_handlers {
+    ($($ty:path => $handler:path),+ $(,)?) => {
+        $(
+            impl nu_bridge::HandleArgs<crate::context::Context> for $ty {
+                type Outcome = crate::types::Outcome;
+                type Error = crate::error::WsError;
+                fn handle(
+                    &self,
+                    ctx: &crate::context::Context,
+                ) -> Result<crate::types::Outcome, crate::error::WsError> {
+                    $handler(ctx, self)
+                }
+            }
+            impl $ty {
+                pub fn dispatch(
+                    ctx: &crate::context::Context,
+                    p: &crate::parse::Parsed,
+                ) -> crate::error::WsResult<crate::types::Outcome> {
+                    let args = <Self as crate::parse::ParseExt>::from_parsed(p)?;
+                    <Self as nu_bridge::HandleArgs<crate::context::Context>>::handle(&args, ctx)
+                }
+            }
+        )*
+    };
+}
+ws_handlers! {
+    ListArgs => crate::ops::list_workspaces,
+    InfoArgs => crate::ops::info,
+    PathArgs => crate::ops::resolve_path,
+    CreateArgs => crate::ops::create_workspace,
+    ChildAddArgs => crate::ops::child_add,
+    ChildRmArgs => crate::removal::child_remove,
+    WorktreeAddArgs => crate::worktree::worktree_add,
+    WorktreeRmArgs => crate::removal::worktree_remove,
+    RmArgs => crate::removal::remove_workspace,
+    StatusArgs => crate::ops::workspace_status,
+    DoctorArgs => crate::ops::doctor,
+    CompleteArgs => crate::ops::complete,
 }
 
 /// One row of the generated CLI dispatch table.
@@ -334,7 +366,7 @@ pub fn dispatch(
 mod tests {
     use super::*;
     use crate::command_spec::{COMMANDS, SIGMETAS};
-    use crate::parse::{parse_args, CallValue, CallValues, Parsed, WsArgs};
+    use crate::parse::{parse_args, CallValue, CallValues, NuArgs, ParseExt, Parsed};
     use std::collections::HashSet;
 
     fn cli(name: &str, argv: &[&str]) -> Parsed {
@@ -455,6 +487,36 @@ mod tests {
         assert_eq!(a, b);
     }
 
+    /// `group` is a generated mutual-exclusion constraint: the same
+    /// declaration that renders `[--dest/-d PATH | --parent/-p …]` in
+    /// usage rejects both flags on either front door.
+    #[test]
+    fn group_members_are_mutually_exclusive() {
+        let e = WorktreeAddArgs::from_parsed(&cli(
+            "worktree add",
+            &["feat", "--dest", "/d", "--parent", "p"],
+        ))
+        .unwrap_err();
+        assert!(
+            e.message
+                .contains("cannot specify both --dest and --parent"),
+            "{e:?}"
+        );
+        let e = WorktreeAddArgs::from_values(&values(
+            &["feat"],
+            &[("dest", text("/d")), ("parent", text("p"))],
+        ))
+        .unwrap_err();
+        assert!(
+            e.message()
+                .contains("cannot specify both --dest and --parent"),
+            "{e:?}"
+        );
+        assert!(
+            WorktreeAddArgs::from_parsed(&cli("worktree add", &["feat", "--dest", "/d"])).is_ok()
+        );
+    }
+
     /// Inventory, CLI dispatch, and Nushell metadata cover the same set
     /// of commands (the table-level check behind the compile-enforced
     /// per-type generation).
@@ -477,8 +539,16 @@ mod tests {
             .filter(|c| !c.nu_name.is_empty())
             .map(|c| c.nu_name)
             .collect();
-        let metas: HashSet<&str> = SIGMETAS.iter().map(|m| m.name).collect();
-        assert_eq!(nu_names, metas);
+        // SIGMETAS carry canonical slugs; the registered plugin names
+        // are the ws prefix applied to them.
+        let metas: HashSet<String> = SIGMETAS
+            .iter()
+            .map(|m| format!("{}{}", crate::command_spec::PLUGIN_PREFIX, m.name))
+            .collect();
+        assert_eq!(nu_names.len(), metas.len());
+        for n in &nu_names {
+            assert!(metas.contains(*n), "{n} has no signature metadata");
+        }
     }
     /// Negative corpus for the Nushell surface: the shared validation
     /// path rejects bad calls with the same diagnostics as the CLI.
@@ -486,23 +556,23 @@ mod tests {
     fn from_values_rejects_bad_calls() {
         // Extra positionals.
         let e = InfoArgs::from_values(&values(&["a", "b"], &[])).unwrap_err();
-        assert_eq!(e.message, "expected at most one target");
+        assert_eq!(e.message(), "expected at most one target");
         let e = DoctorArgs::from_values(&values(&["x"], &[])).unwrap_err();
         assert_eq!(
-            e.message,
+            e.message(),
             "expected arguments, got 1 positional argument(s)"
         );
         // Missing required positionals.
         let e = CreateArgs::from_values(&values(&[], &[])).unwrap_err();
         assert_eq!(
-            e.message,
+            e.message(),
             "expected NAME_OR_PATH, got 0 positional argument(s)"
         );
         let e = CompleteArgs::from_values(&values(&[], &[])).unwrap_err();
-        assert_eq!(e.message, "expected KIND, got 0 positional argument(s)");
-        // The per-command custom missing message applies on this surface too.
-        let e = RmArgs::from_values(&values(&[], &[])).unwrap_err();
-        assert_eq!(e.message, "rm requires a target; name it explicitly");
+        assert_eq!(e.message(), "expected KIND, got 0 positional argument(s)");
+        // `rm`'s target is parser-optional by design: the handler
+        // owns the diagnostic (see `removal::remove_workspace`).
+        assert_eq!(RmArgs::from_values(&values(&[], &[])).unwrap().target, None);
         // Present-but-non-text: supplied for arity, missing for text.
         let present = CallValues {
             positionals: vec![Some(CallValue::Present)],
@@ -510,7 +580,7 @@ mod tests {
         };
         let e = CreateArgs::from_values(&present).unwrap_err();
         assert_eq!(
-            e.message,
+            e.message(),
             "expected NAME_OR_PATH, got 1 positional argument(s)"
         );
         assert_eq!(InfoArgs::from_values(&present).unwrap().target, None);
@@ -532,7 +602,11 @@ mod tests {
         assert!(!a.git);
         // Typed conversion failures surface identically.
         let e = ListArgs::from_values(&values(&[], &[("kind", text("bogus"))])).unwrap_err();
-        assert!(e.message.contains("invalid kind 'bogus'"), "{}", e.message);
+        assert!(
+            e.message().contains("invalid kind 'bogus'"),
+            "{}",
+            e.message()
+        );
         // CLI parity: same diagnostics through the tokenizer.
         let e = CreateArgs::from_parsed(&cli("create", &[])).unwrap_err();
         assert_eq!(
@@ -541,7 +615,8 @@ mod tests {
         );
         let e = InfoArgs::from_parsed(&cli("info", &["a", "b"])).unwrap_err();
         assert_eq!(e.message, "expected at most one target");
-        let e = RmArgs::from_parsed(&cli("rm", &[])).unwrap_err();
-        assert_eq!(e.message, "rm requires a target; name it explicitly");
+        // `rm` with no target parses (`None`); the handler rejects it
+        // (see `removal::remove_workspace`).
+        assert_eq!(RmArgs::from_parsed(&cli("rm", &[])).unwrap().target, None);
     }
 }

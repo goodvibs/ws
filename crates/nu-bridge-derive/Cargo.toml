@@ -1,9 +1,9 @@
 [package]
-name = "ws-derive"
+name = "nu-bridge-derive"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "WsArgs derive macro: typed command arguments, parsed on every front door"
+description = "NuArgs derive macro: typed command arguments with generated Nushell signature metadata, spec fragment, and front-door parser"
 
 [lib]
 proc-macro = true
@@ -12,6 +12,7 @@ proc-macro = true
 proc-macro2 = "1"
 quote = "1"
 syn = { version = "2", features = ["full"] }
+proc-macro-crate = "1"
 
 [lints]
 workspace = true

@@ -246,6 +246,14 @@ impl std::error::Error for WsError {}
 
 pub type WsResult<T> = Result<T, WsError>;
 
+/// Bridge argument-collection failures are usage failures: same code,
+/// same message, so CLI diagnostics and exit codes are unchanged.
+impl From<nu_bridge::Error> for WsError {
+    fn from(e: nu_bridge::Error) -> Self {
+        WsError::usage(e.message().to_string())
+    }
+}
+
 impl From<std::io::Error> for WsError {
     fn from(e: std::io::Error) -> Self {
         WsError::io(format!("{e}"))

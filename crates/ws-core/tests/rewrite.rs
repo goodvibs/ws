@@ -113,7 +113,7 @@ fn remove_workspace(
         .map(str::to_owned)
         .unwrap_or_else(|| ctx.cwd.to_string_lossy().into_owned());
     let args = RmArgs {
-        target,
+        target: Some(target),
         recursive,
         force,
         dry_run,

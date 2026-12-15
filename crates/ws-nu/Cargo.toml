@@ -11,6 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 ws-core = { path = "../ws-core" }
+nu-bridge = { path = "../nu-bridge" }
 nu-plugin = "=0.117.0"
 nu-protocol = "=0.117.0"
 serde = { version = "1.0", features = ["derive"] }

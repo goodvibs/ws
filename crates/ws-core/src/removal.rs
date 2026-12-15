@@ -918,8 +918,13 @@ fn run_plan(
 }
 
 pub fn remove_workspace(ctx: &Context, args: &RmArgs) -> WsResult<Outcome> {
+    // Unlike other commands, `rm` never defaults its target to PWD:
+    // removing the ambient workspace implicitly would be destructive.
+    let Some(target) = args.target.as_deref() else {
+        return Err(WsError::usage("rm requires a target; name it explicitly"));
+    };
     let cfg = load_config(ctx)?;
-    let target = Some(args.target.as_str());
+    let target = Some(target);
     let build = || build_rm_plan(ctx, &cfg, target, args.recursive, args.force, false);
     match run_plan(ctx, args.dry_run, args.force, build)? {
         RanPlan::Preview(plan) => Ok(Outcome::Removal(RemovalOutcome::Preview(preview_of(&plan)))),
@@ -1219,6 +1224,20 @@ mod tests {
         root: PathBuf,
         ctx: Context,
         node_dir: PathBuf,
+    }
+
+    #[test]
+    fn remove_workspace_rejects_missing_target() {
+        let f = fixture();
+        let args = RmArgs {
+            target: None,
+            recursive: false,
+            force: false,
+            dry_run: false,
+        };
+        let e = remove_workspace(&f.ctx, &args).unwrap_err();
+        assert_eq!(e.message, "rm requires a target; name it explicitly");
+        assert_eq!(e.code, "usage");
     }
 
     fn fixture() -> GateFixture {

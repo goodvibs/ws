@@ -183,8 +183,9 @@ fn cleanup_partial(
     Ok(())
 }
 
-/// Pre-flight argument validation (pure): branch/base shape and the
-/// `--dest`/`--parent` mutual exclusion, before any resolution or Git.
+/// Pre-flight argument validation (pure): branch/base shape, before
+/// any resolution or Git. (`--dest`/`--parent` mutual exclusion is
+/// generated from their `group` declaration into the parser.)
 fn validate_add_args(args: &WorktreeAddArgs) -> WsResult<()> {
     let branch = &args.branch;
     if branch.trim().is_empty() {
@@ -194,9 +195,6 @@ fn validate_add_args(args: &WorktreeAddArgs) -> WsResult<()> {
         return Err(WsError::invalid_path(format!(
             "invalid git branch name: {branch}"
         )));
-    }
-    if args.dest.is_some() && args.parent.is_some() {
-        return Err(WsError::usage("cannot specify both --dest and --parent"));
     }
     if let Some(b) = &args.base {
         if b.trim().is_empty() || b.starts_with('-') {
@@ -512,10 +510,6 @@ mod tests {
             (add_args("", None, None, None), "cannot be empty"),
             (add_args("  ", None, None, None), "cannot be empty"),
             (add_args("-x", None, None, None), "invalid git branch name"),
-            (
-                add_args("feat", None, Some("/d"), Some("/p")),
-                "cannot specify both --dest and --parent",
-            ),
             (add_args("feat", Some(""), None, None), "invalid git base"),
             (
                 add_args("feat", Some("-main"), None, None),
