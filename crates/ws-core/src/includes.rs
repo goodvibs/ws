@@ -475,3 +475,149 @@ pub fn copy_includes(repo: &Path, target: &Path, include_name: &str) -> WsResult
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_root(label: &str) -> PathBuf {
+        let n = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "ws-includes-test-{}-{n}-{label}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::canonicalize(&dir).unwrap()
+    }
+
+    fn write(p: &Path) {
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, "x").unwrap();
+    }
+
+    fn tree(label: &str) -> PathBuf {
+        let root = temp_root(label);
+        write(&root.join(".env"));
+        write(&root.join("app.toml"));
+        write(&root.join("sub/nested.toml"));
+        write(&root.join("sub/deep/file.txt"));
+        write(&root.join(".git/config"));
+        root
+    }
+
+    fn parts(pattern: &str) -> Vec<Part> {
+        pattern
+            .split('/')
+            .filter(|p| !p.is_empty() && *p != ".")
+            .map(compile_part)
+            .collect()
+    }
+
+    fn matched(root: &Path, pattern: &str, target: &Path) -> Vec<PathBuf> {
+        let mut found = matches(root, &parts(pattern), target);
+        found.sort();
+        found.dedup();
+        found
+    }
+
+    #[test]
+    fn compile_part_variants() {
+        assert!(matches!(compile_part("**"), Part::Recursive));
+        assert!(matches!(compile_part("plain"), Part::Literal(_)));
+        assert!(matches!(compile_part("*.toml"), Part::Glob(_)));
+        assert!(matches!(compile_part("a**b"), Part::Glob(_)));
+        // Invalid glob syntax falls back to a literal name.
+        assert!(matches!(compile_part("["), Part::Literal(_)));
+    }
+
+    #[test]
+    fn matches_literal_and_glob_components() {
+        let root = tree("basic");
+        let target = root.join("elsewhere");
+        assert_eq!(matched(&root, ".env", &target), vec![root.join(".env")]);
+        assert_eq!(
+            matched(&root, "*.toml", &target),
+            vec![root.join("app.toml")]
+        );
+        assert_eq!(
+            matched(&root, "sub/*.toml", &target),
+            vec![root.join("sub/nested.toml")]
+        );
+        assert_eq!(
+            matched(&root, "sub/deep/file.txt", &target),
+            vec![root.join("sub/deep/file.txt")]
+        );
+        assert!(matched(&root, "missing.txt", &target).is_empty());
+    }
+
+    #[test]
+    fn matches_recursive_includes_nested_but_not_git() {
+        let root = tree("recursive");
+        let target = root.join("elsewhere");
+        let found = matched(&root, "**", &target);
+        for expected in [
+            ".env",
+            "app.toml",
+            "sub",
+            "sub/nested.toml",
+            "sub/deep",
+            "sub/deep/file.txt",
+        ] {
+            assert!(found.contains(&root.join(expected)), "missing {expected}");
+        }
+        assert!(!found.contains(&root.join(".git")));
+        assert!(!found.contains(&root.join(".git/config")));
+        // `**/*.toml` reaches nested components through recursion.
+        let found = matched(&root, "**/*.toml", &target);
+        assert!(found.contains(&root.join("app.toml")));
+        assert!(found.contains(&root.join("sub/nested.toml")));
+    }
+
+    #[test]
+    fn matches_excludes_the_target_itself() {
+        let root = tree("target");
+        let found = matched(&root, "**", &root.join("sub"));
+        assert!(!found.contains(&root.join("sub")));
+        assert!(!found.contains(&root.join("sub/nested.toml")));
+        assert!(found.contains(&root.join("app.toml")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn matches_never_descends_through_symlink_intermediates() {
+        let root = tree("symlink");
+        std::os::unix::fs::symlink(root.join("sub"), root.join("linkdir")).unwrap();
+        let target = root.join("elsewhere");
+        // The symlink itself is a leaf match, but nothing below it.
+        let found = matched(&root, "linkdir", &target);
+        assert_eq!(found, vec![root.join("linkdir")]);
+        assert!(matched(&root, "linkdir/nested.toml", &target).is_empty());
+        let found = matched(&root, "**", &target);
+        assert!(found.contains(&root.join("linkdir")));
+        assert!(!found.contains(&root.join("linkdir/nested.toml")));
+    }
+
+    #[test]
+    fn parents_safe_table() {
+        let root = tree("parents");
+        write(&root.join("plain-file"));
+        assert!(parents_safe(&root, &["sub".into(), "deep".into()]).unwrap());
+        assert!(parents_safe(&root, &["absent".into()]).unwrap());
+        assert!(!parents_safe(&root, &[".git".into()]).unwrap());
+        // A file as an intermediate component is a hard collision.
+        let err = parents_safe(&root, &["plain-file".into(), "x".into()]).unwrap_err();
+        assert!(err.message.contains("not a directory"), "{err:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parents_safe_rejects_symlink_parent() {
+        let root = tree("parents-link");
+        std::os::unix::fs::symlink(root.join("sub"), root.join("linkdir")).unwrap();
+        assert!(!parents_safe(&root, &["linkdir".into()]).unwrap());
+    }
+}

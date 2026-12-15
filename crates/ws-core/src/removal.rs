@@ -236,6 +236,20 @@ struct Plan {
     planned: Vec<Effect>,
 }
 
+/// Ownership-cycle decision over the recursion stack (pure): re-entering
+/// a path already being collected is a cycle; the chain renders the loop.
+fn cycle_check(stack: &[PathBuf], key: &Path) -> WsResult<()> {
+    if stack.contains(&key.to_path_buf()) {
+        let mut chain: Vec<String> = stack.iter().map(|p| p.display().to_string()).collect();
+        chain.push(key.display().to_string());
+        return Err(WsError::ownership(format!(
+            "ownership cycle: ({})",
+            chain.join(" -> ")
+        )));
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn collect_node(
     ctx: &Context,
@@ -245,14 +259,7 @@ fn collect_node(
     stack: &mut Vec<PathBuf>,
     known: &mut Vec<Node>,
 ) -> WsResult<()> {
-    if stack.contains(&key.to_path_buf()) {
-        let mut chain: Vec<String> = stack.iter().map(|p| p.display().to_string()).collect();
-        chain.push(key.display().to_string());
-        return Err(WsError::ownership(format!(
-            "ownership cycle: ({})",
-            chain.join(" -> ")
-        )));
-    }
+    cycle_check(stack, key)?;
     if known.iter().any(|n| n.path == key) {
         return Ok(());
     }
@@ -1346,6 +1353,186 @@ mod tests {
         assert_eq!(preview.actions, plan.planned);
         assert_eq!(preview.actions.len(), 2);
         assert!(preview.consumes_contents);
+        let _ = std::fs::remove_dir_all(&f.root);
+    }
+
+    // -- Planning decisions over synthetic nodes (no git/fs reads) --
+
+    fn snode(path: &str, kind: Kind, git: Option<git::CheckoutInspection>) -> Node {
+        Node {
+            path: PathBuf::from(path),
+            id: paths::Identity {
+                dev: 0,
+                ino: 0,
+                ty: "dir".to_string(),
+                link_target: None,
+            },
+            kind,
+            snapshot: manifest::Snapshot::from_data(Path::new(path), None),
+            edges: Vec::new(),
+            disposable: false,
+            git,
+            deps: Vec::new(),
+        }
+    }
+
+    fn inspection(common: &str, members: &[&str]) -> git::CheckoutInspection {
+        git::CheckoutInspection {
+            common: PathBuf::from(common),
+            admin: PathBuf::new(),
+            members: members
+                .iter()
+                .map(|p| git::WorktreeRegistration {
+                    path: PathBuf::from(p),
+                    fields: Vec::new(),
+                    locked: false,
+                    prunable: false,
+                })
+                .collect(),
+        }
+    }
+
+    fn paths_of(nodes: &[Node], order: &[usize]) -> Vec<PathBuf> {
+        order.iter().map(|&i| nodes[i].path.clone()).collect()
+    }
+
+    #[test]
+    fn cycle_check_reports_the_chain() {
+        let stack = vec![PathBuf::from("/a"), PathBuf::from("/a/b")];
+        let err = cycle_check(&stack, Path::new("/a")).unwrap_err();
+        assert_eq!(err.message, "ownership cycle: (/a -> /a/b -> /a)");
+        assert!(cycle_check(&stack, Path::new("/a/c")).is_ok());
+        assert!(cycle_check(&[], Path::new("/a")).is_ok());
+    }
+
+    #[test]
+    fn order_nodes_puts_contained_children_first() {
+        let mut nodes = vec![
+            snode("/ws/a", Kind::Default, None),
+            snode("/ws/a/b", Kind::Default, None),
+            snode("/ws/z", Kind::Default, None),
+        ];
+        let order = order_nodes(&mut nodes, false).unwrap();
+        assert_eq!(
+            paths_of(&nodes, &order),
+            vec![
+                PathBuf::from("/ws/a/b"),
+                PathBuf::from("/ws/z"),
+                PathBuf::from("/ws/a")
+            ]
+        );
+        assert_eq!(nodes[0].deps, vec![PathBuf::from("/ws/a/b")]);
+    }
+
+    #[test]
+    fn order_nodes_repo_requires_force() {
+        let mut nodes = vec![snode(
+            "/ws/r",
+            Kind::Repo,
+            Some(inspection("/ws/r/.git", &[])),
+        )];
+        let err = order_nodes(&mut nodes, false).unwrap_err();
+        assert!(
+            err.message
+                .contains("refusing to remove git repository without --force: (/ws/r)"),
+            "{}",
+            err.message
+        );
+        assert!(order_nodes(&mut nodes, true).is_ok());
+    }
+
+    #[test]
+    fn order_nodes_linked_worktree_member_first() {
+        let mut nodes = vec![
+            snode(
+                "/ws/r",
+                Kind::Repo,
+                Some(inspection("/ws/r/.git", &["/ws/r-wt"])),
+            ),
+            snode(
+                "/ws/r-wt",
+                Kind::Worktree,
+                Some(inspection("/ws/r/.git", &[])),
+            ),
+        ];
+        let order = order_nodes(&mut nodes, true).unwrap();
+        assert_eq!(paths_of(&nodes, &order)[0], PathBuf::from("/ws/r-wt"));
+        assert!(nodes[0].deps.contains(&PathBuf::from("/ws/r-wt")));
+    }
+
+    #[test]
+    fn order_nodes_member_outside_plan_refused() {
+        let mut nodes = vec![snode(
+            "/ws/r",
+            Kind::Repo,
+            Some(inspection("/ws/r/.git", &["/ws/ghost"])),
+        )];
+        let err = order_nodes(&mut nodes, true).unwrap_err();
+        assert!(
+            err.message
+                .contains("active linked worktree outside the plan: (/ws/ghost)"),
+            "{}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn order_nodes_member_common_mismatch_refused() {
+        // A same-path worktree registered against a *different* common
+        // dir does not satisfy the repo's membership dependency.
+        let mut nodes = vec![
+            snode(
+                "/ws/r",
+                Kind::Repo,
+                Some(inspection("/ws/r/.git", &["/ws/r-wt"])),
+            ),
+            snode(
+                "/ws/r-wt",
+                Kind::Worktree,
+                Some(inspection("/elsewhere/.git", &[])),
+            ),
+        ];
+        let err = order_nodes(&mut nodes, true).unwrap_err();
+        assert!(
+            err.message.contains("outside the plan: (/ws/r-wt)"),
+            "{}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn check_references_refuses_nonowned_child_in_footprint() {
+        let f = fixture();
+        let inner = f.node_dir.join("inner");
+        std::fs::create_dir_all(&inner).unwrap();
+        std::fs::write(inner.join("file.txt"), "x").unwrap();
+        let outside = f.root.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let node = snode(&f.node_dir.to_string_lossy(), Kind::Default, None);
+        let entry = |path: &Path, raw: &str| manifest::ChildEntry {
+            child: crate::types::Child {
+                name: "kid".to_string(),
+                path: path.to_string_lossy().into_owned(),
+                raw_path: raw.to_string(),
+                owned: false,
+                kind: Kind::Default,
+                missing: false,
+            },
+            entry: path.to_path_buf(),
+        };
+        // Non-owned child directory inside the footprint: refused.
+        let err =
+            check_references(std::slice::from_ref(&node), &[entry(&inner, "inner")]).unwrap_err();
+        assert!(
+            err.message.contains("non-owned child would be destroyed"),
+            "{}",
+            err.message
+        );
+        // Outside the footprint, or a plain file inside it: fine.
+        assert!(
+            check_references(std::slice::from_ref(&node), &[entry(&outside, "outside")]).is_ok()
+        );
+        assert!(check_references(&[node], &[entry(&inner.join("file.txt"), "file.txt")]).is_ok());
         let _ = std::fs::remove_dir_all(&f.root);
     }
 }

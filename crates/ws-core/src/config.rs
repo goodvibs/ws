@@ -234,3 +234,131 @@ pub fn load_config(ctx: &Context) -> WsResult<Config> {
     }
     Ok(insp.config)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ctx() -> Context {
+        Context::from_env_pairs(
+            PathBuf::from("/work"),
+            [("HOME".to_string(), "/home/u".to_string())],
+        )
+    }
+
+    fn validate_str(src: &str) -> (Config, Vec<String>) {
+        let doc: DocumentMut = src.parse().expect("test toml parses");
+        validate(&ctx(), &doc)
+    }
+
+    #[test]
+    fn valid_group_name_table() {
+        for good in ["work", "a b", "a.b", ".hidden", "123"] {
+            assert!(valid_group_name(good), "{good:?} should be valid");
+        }
+        for bad in ["", "  ", ".", "..", "~x", "a/b", "a\\b", "a\0b"] {
+            assert!(!valid_group_name(bad), "{bad:?} should be invalid");
+        }
+    }
+
+    #[test]
+    fn valid_include_file_table() {
+        for good in [
+            ".env",
+            "sub/.env.local",
+            ".gitkeep",
+            "a/./b",
+            "dir/file.txt",
+        ] {
+            assert!(valid_include_file(good), "{good:?} should be valid");
+        }
+        for bad in [
+            "",
+            "  ",
+            "/abs",
+            "~/x",
+            "a\\b",
+            ".git/config",
+            "sub/.git",
+            "sub/.GIT/config",
+            "..",
+            "../x",
+            "a/.../b",
+            "trailing/",
+            "a/.",
+        ] {
+            assert!(!valid_include_file(bad), "{bad:?} should be invalid");
+        }
+    }
+
+    #[test]
+    fn validate_accepts_well_formed_doc() {
+        let (cfg, errors) = validate_str(
+            "pins = [\"~/pin1\", \"/abs/pin2\"]\n\
+             [groups]\n\
+             work = \"~/git\"\n\
+             plain = \"/srv/ws\"\n\
+             [worktree]\n\
+             separator = \"--wt--\"\n\
+             include_file = \"sub/.env\"\n",
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(
+            cfg.groups,
+            vec![
+                ("work".to_string(), PathBuf::from("/home/u/git")),
+                ("plain".to_string(), PathBuf::from("/srv/ws")),
+            ]
+        );
+        assert_eq!(
+            cfg.pins,
+            vec![PathBuf::from("/home/u/pin1"), PathBuf::from("/abs/pin2")]
+        );
+        assert_eq!(cfg.separator, "--wt--");
+        assert_eq!(cfg.include_file, "sub/.env");
+    }
+
+    #[test]
+    fn validate_diagnostics_table() {
+        let cases: &[(&str, &str)] = &[
+            ("groups = 3\n", "groups must be a table"),
+            ("[groups]\n\"..\" = \"/x\"\n", "invalid group name: '..'"),
+            (
+                "[groups]\nwork = \"\"\n",
+                "groups.work must be a nonempty directory path string",
+            ),
+            ("pins = {}\n", "pins must be an array"),
+            (
+                "pins = [3]\n",
+                "pins[0] must be a nonempty directory path string",
+            ),
+            ("pins = [\"/ok\", \"\"]\n", "pins[1] must be a nonempty"),
+            (
+                "[worktree]\nseparator = \"a/b\"\n",
+                "worktree.separator must be a nonempty string without path separators",
+            ),
+            (
+                "[worktree]\ninclude_file = \".git/x\"\n",
+                "worktree.include_file must name a relative file inside the repository, outside .git",
+            ),
+            ("worktree = 3\n", "worktree must be a table"),
+        ];
+        for (src, needle) in cases {
+            let (_, errors) = validate_str(src);
+            assert!(
+                errors.iter().any(|e| e.contains(needle)),
+                "{src:?} errors {errors:?} should contain {needle:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_keeps_valid_subset_alongside_errors() {
+        let (cfg, errors) =
+            validate_str("pins = [\"/good\", 3]\n[groups]\nwork = \"/srv\"\nbad = \"\"\n");
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        assert_eq!(cfg.pins, vec![PathBuf::from("/good")]);
+        assert_eq!(cfg.groups.len(), 1);
+        assert_eq!(cfg.groups[0].0, "work");
+    }
+}

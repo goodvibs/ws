@@ -138,3 +138,117 @@ pub fn select_data_dir(env: &HashMap<String, String>, home: &Path, cwd: &Path) -
     }
     home.join(".local").join("share")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn env(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn config_selection_precedence_and_fallthrough() {
+        let home = Path::new("/home/u");
+        let cwd = Path::new("/work");
+        // WS_CONFIG wins over XDG and HOME.
+        let e = env(&[
+            ("WS_CONFIG", "/abs/c.toml"),
+            ("XDG_CONFIG_HOME", "/xdg"),
+            ("HOME", "/home/u"),
+        ]);
+        assert_eq!(
+            select_config_path(&e, home, cwd),
+            PathBuf::from("/abs/c.toml")
+        );
+        // Relative WS_CONFIG is absolutized against cwd; tilde expands.
+        let e = env(&[("WS_CONFIG", "rel/c.toml")]);
+        assert_eq!(
+            select_config_path(&e, home, cwd),
+            PathBuf::from("/work/rel/c.toml")
+        );
+        let e = env(&[("WS_CONFIG", "~/c.toml")]);
+        assert_eq!(
+            select_config_path(&e, home, cwd),
+            PathBuf::from("/home/u/c.toml")
+        );
+        // Blank WS_CONFIG falls through to XDG; blank XDG falls to HOME.
+        let e = env(&[("WS_CONFIG", "  "), ("XDG_CONFIG_HOME", "/xdg")]);
+        assert_eq!(
+            select_config_path(&e, home, cwd),
+            PathBuf::from("/xdg/ws/config.toml")
+        );
+        let e = env(&[("XDG_CONFIG_HOME", " ")]);
+        assert_eq!(
+            select_config_path(&e, home, cwd),
+            PathBuf::from("/home/u/.config/ws/config.toml")
+        );
+        let e = env(&[]);
+        assert_eq!(
+            select_config_path(&e, home, cwd),
+            PathBuf::from("/home/u/.config/ws/config.toml")
+        );
+        // Relative XDG is absolutized against cwd.
+        let e = env(&[("XDG_CONFIG_HOME", "xdg-rel")]);
+        assert_eq!(
+            select_config_path(&e, home, cwd),
+            PathBuf::from("/work/xdg-rel/ws/config.toml")
+        );
+    }
+
+    #[test]
+    fn state_and_data_selection() {
+        let home = Path::new("/home/u");
+        let cwd = Path::new("/work");
+        let e = env(&[("XDG_STATE_HOME", "/state")]);
+        assert_eq!(select_state_dir(&e, home, cwd), PathBuf::from("/state/ws"));
+        assert_eq!(state_home_for(&e, home), PathBuf::from("/state"));
+        // Relative XDG_STATE_HOME is ignored (absolute-only rule).
+        let e = env(&[("XDG_STATE_HOME", "rel/state")]);
+        assert_eq!(
+            select_state_dir(&e, home, cwd),
+            PathBuf::from("/home/u/.local/state/ws")
+        );
+        assert_eq!(
+            state_home_for(&e, home),
+            PathBuf::from("/home/u/.local/state")
+        );
+        let e = env(&[]);
+        assert_eq!(
+            select_state_dir(&e, home, cwd),
+            PathBuf::from("/home/u/.local/state/ws")
+        );
+
+        let e = env(&[("XDG_DATA_HOME", "/data")]);
+        assert_eq!(select_data_dir(&e, home, cwd), PathBuf::from("/data"));
+        let e = env(&[("XDG_DATA_HOME", "rel")]);
+        assert_eq!(select_data_dir(&e, home, cwd), PathBuf::from("/work/rel"));
+        let e = env(&[("XDG_DATA_HOME", "~/data")]);
+        assert_eq!(
+            select_data_dir(&e, home, cwd),
+            PathBuf::from("/home/u/data")
+        );
+        let e = env(&[("XDG_DATA_HOME", "  ")]);
+        assert_eq!(
+            select_data_dir(&e, home, cwd),
+            PathBuf::from("/home/u/.local/share")
+        );
+    }
+
+    #[test]
+    fn from_env_pairs_applies_selection() {
+        let ctx = Context::from_env_pairs(
+            PathBuf::from("/work"),
+            env(&[("HOME", "/home/u"), ("XDG_CONFIG_HOME", "/xdg")]),
+        );
+        assert_eq!(ctx.home, PathBuf::from("/home/u"));
+        assert_eq!(ctx.config_path, PathBuf::from("/xdg/ws/config.toml"));
+        assert_eq!(ctx.state_dir, PathBuf::from("/home/u/.local/state/ws"));
+        // Blank HOME collapses to "/".
+        let ctx = Context::from_env_pairs(PathBuf::from("/work"), env(&[("HOME", " ")]));
+        assert_eq!(ctx.home, PathBuf::from("/"));
+    }
+}

@@ -183,8 +183,10 @@ fn cleanup_partial(
     Ok(())
 }
 
-pub fn worktree_add(ctx: &Context, args: &WorktreeAddArgs) -> WsResult<Outcome> {
-    let branch = args.branch.clone();
+/// Pre-flight argument validation (pure): branch/base shape and the
+/// `--dest`/`--parent` mutual exclusion, before any resolution or Git.
+fn validate_add_args(args: &WorktreeAddArgs) -> WsResult<()> {
+    let branch = &args.branch;
     if branch.trim().is_empty() {
         return Err(WsError::invalid_path("branch name cannot be empty"));
     }
@@ -201,6 +203,78 @@ pub fn worktree_add(ctx: &Context, args: &WorktreeAddArgs) -> WsResult<Outcome> 
             return Err(WsError::invalid_path(format!("invalid git base: {b}")));
         }
     }
+    Ok(())
+}
+
+/// Where a new branch starts from (pure decision over branch-state facts).
+#[derive(Debug, PartialEq)]
+enum StartPoint {
+    ExistingLocal,
+    Base(String),
+    Remote(String),
+    Head,
+}
+
+fn start_point(
+    local: bool,
+    on_remote: bool,
+    base: Option<&str>,
+    remote_ref: Option<&str>,
+    branch: &str,
+) -> WsResult<StartPoint> {
+    if base.is_some() && (local || on_remote) {
+        return Err(WsError::already_exists(format!(
+            "cannot use --base when branch '{branch}' already exists"
+        )));
+    }
+    Ok(if local {
+        StartPoint::ExistingLocal
+    } else if let Some(b) = base {
+        StartPoint::Base(b.to_string())
+    } else if on_remote {
+        StartPoint::Remote(
+            remote_ref
+                .expect("on_remote implies a remote ref")
+                .to_string(),
+        )
+    } else {
+        StartPoint::Head
+    })
+}
+
+/// Destination derivation (pure): explicit `--dest`, else inside the
+/// `--parent` workspace, else a sibling named `<main><sep><slug>`.
+fn candidate_path(
+    args: &WorktreeAddArgs,
+    parent_canonical: Option<&Path>,
+    main_name: &str,
+    separator: &str,
+    home: &Path,
+    cwd: &Path,
+    sibling_root: &Path,
+) -> WsResult<PathBuf> {
+    if let Some(d) = &args.dest {
+        return Ok(paths::absolutize_lexical(
+            &paths::expand_tilde(d, home),
+            cwd,
+        ));
+    }
+    if let Some(parent) = parent_canonical {
+        return Ok(parent.join(main_name));
+    }
+    let slug = slugify(&args.branch);
+    if slug.is_empty() {
+        return Err(WsError::invalid_path(format!(
+            "could not derive a directory name for branch: {}",
+            args.branch
+        )));
+    }
+    Ok(sibling_root.join(format!("{main_name}{separator}{slug}")))
+}
+
+pub fn worktree_add(ctx: &Context, args: &WorktreeAddArgs) -> WsResult<Outcome> {
+    let branch = args.branch.clone();
+    validate_add_args(args)?;
 
     let (cfg, repo_sel) = resolve_target(ctx, args.repo.as_deref(), false)?;
     let repo_selected = repo_sel.canonical_required()?;
@@ -228,26 +302,20 @@ pub fn worktree_add(ctx: &Context, args: &WorktreeAddArgs) -> WsResult<Outcome> 
         Some(r) => git::has_ref(ctx, &main, r)?,
         None => false,
     };
-    if args.base.is_some() && (local || on_remote) {
-        return Err(WsError::already_exists(format!(
-            "cannot use --base when branch '{branch}' already exists"
-        )));
-    }
     // Start commit for a new branch: explicit base, else the same-name
     // remote branch, else the selected checkout's HEAD (the amended rule;
     // resolved in the selected checkout, not the main one).
-    let start_oid: Option<String> = if local {
-        None
-    } else if let Some(b) = &args.base {
-        Some(git::rev_parse_commit(ctx, &main, b)?)
-    } else if on_remote {
-        Some(git::rev_parse_commit(
-            ctx,
-            &main,
-            remote_ref.as_ref().unwrap(),
-        )?)
-    } else {
-        Some(git::rev_parse_commit(ctx, &repo_selected, "HEAD")?)
+    let start_oid: Option<String> = match start_point(
+        local,
+        on_remote,
+        args.base.as_deref(),
+        remote_ref.as_deref(),
+        &branch,
+    )? {
+        StartPoint::ExistingLocal => None,
+        StartPoint::Base(b) => Some(git::rev_parse_commit(ctx, &main, &b)?),
+        StartPoint::Remote(r) => Some(git::rev_parse_commit(ctx, &main, &r)?),
+        StartPoint::Head => Some(git::rev_parse_commit(ctx, &repo_selected, "HEAD")?),
     };
 
     let main_name = paths::base_name(&main)?;
@@ -258,21 +326,15 @@ pub fn worktree_add(ctx: &Context, args: &WorktreeAddArgs) -> WsResult<Outcome> 
         }
         None => None,
     };
-    let candidate_lexical: PathBuf = if let Some(d) = &args.dest {
-        paths::absolutize_lexical(&paths::expand_tilde(d, &ctx.home), &ctx.cwd)
-    } else if let Some(parent) = &parent_canonical {
-        parent.join(&main_name)
-    } else {
-        let slug = slugify(&branch);
-        if slug.is_empty() {
-            return Err(WsError::invalid_path(format!(
-                "could not derive a directory name for branch: {branch}"
-            )));
-        }
-        main.parent()
-            .unwrap_or(Path::new("/"))
-            .join(format!("{main_name}{}{slug}", cfg.separator))
-    };
+    let candidate_lexical = candidate_path(
+        args,
+        parent_canonical.as_deref(),
+        &main_name,
+        &cfg.separator,
+        &ctx.home,
+        &ctx.cwd,
+        main.parent().unwrap_or(Path::new("/")),
+    )?;
     let dirs = missing_directories(&candidate_lexical)?;
     let target = dirs.last().cloned().unwrap();
     let common = git::git_path(ctx, &main, "--git-common-dir")?;
@@ -406,5 +468,163 @@ pub fn worktree_add(ctx: &Context, args: &WorktreeAddArgs) -> WsResult<Outcome> 
                 )),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn add_args(
+        branch: &str,
+        base: Option<&str>,
+        dest: Option<&str>,
+        parent: Option<&str>,
+    ) -> WorktreeAddArgs {
+        WorktreeAddArgs {
+            branch: branch.to_string(),
+            repo: None,
+            base: base.map(str::to_string),
+            dest: dest.map(str::to_string),
+            parent: parent.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn slugify_table() {
+        assert_eq!(slugify("feat/x"), "feat-x");
+        assert_eq!(slugify("a//b"), "a-b");
+        assert_eq!(slugify("-x-"), "x");
+        assert_eq!(slugify("a.b_c-d"), "a.b_c-d");
+        assert_eq!(slugify("///"), "");
+        assert_eq!(slugify(""), "");
+        assert_eq!(slugify("ünïcödé"), "n-c-d");
+    }
+
+    #[test]
+    fn validate_add_args_table() {
+        assert!(validate_add_args(&add_args("feat", None, None, None)).is_ok());
+        assert!(validate_add_args(&add_args("feat", Some("main"), Some("/d"), None)).is_ok());
+        for (args, needle) in [
+            (add_args("", None, None, None), "cannot be empty"),
+            (add_args("  ", None, None, None), "cannot be empty"),
+            (add_args("-x", None, None, None), "invalid git branch name"),
+            (
+                add_args("feat", None, Some("/d"), Some("/p")),
+                "cannot specify both --dest and --parent",
+            ),
+            (add_args("feat", Some(""), None, None), "invalid git base"),
+            (
+                add_args("feat", Some("-main"), None, None),
+                "invalid git base",
+            ),
+        ] {
+            let err = validate_add_args(&args).unwrap_err();
+            assert!(err.message.contains(needle), "{} -> {err:?}", err.message);
+        }
+    }
+
+    #[test]
+    fn start_point_table() {
+        assert_eq!(
+            start_point(true, false, None, None, "x").unwrap(),
+            StartPoint::ExistingLocal
+        );
+        assert_eq!(
+            start_point(false, false, Some("dev"), None, "x").unwrap(),
+            StartPoint::Base("dev".to_string())
+        );
+        assert_eq!(
+            start_point(false, true, None, Some("refs/remotes/origin/x"), "x").unwrap(),
+            StartPoint::Remote("refs/remotes/origin/x".to_string())
+        );
+        assert_eq!(
+            start_point(false, false, None, None, "x").unwrap(),
+            StartPoint::Head
+        );
+        for (local, on_remote) in [(true, false), (false, true), (true, true)] {
+            let err = start_point(local, on_remote, Some("dev"), Some("r"), "x").unwrap_err();
+            assert!(
+                err.message
+                    .contains("cannot use --base when branch 'x' already exists"),
+                "{}",
+                err.message
+            );
+        }
+    }
+
+    #[test]
+    fn candidate_path_table() {
+        let home = Path::new("/home/u");
+        let cwd = Path::new("/work");
+        // Explicit dest: relative absolutized, tilde expanded.
+        let a = add_args("feat", None, Some("rel/path"), None);
+        assert_eq!(
+            candidate_path(&a, None, "repo", "--", home, cwd, Path::new("/srv")).unwrap(),
+            PathBuf::from("/work/rel/path")
+        );
+        let a = add_args("feat", None, Some("~/x"), None);
+        assert_eq!(
+            candidate_path(&a, None, "repo", "--", home, cwd, Path::new("/srv")).unwrap(),
+            PathBuf::from("/home/u/x")
+        );
+        // Parent: inside the parent workspace under the main repo name.
+        let a = add_args("feat", None, None, Some("/parent/ws"));
+        assert_eq!(
+            candidate_path(
+                &a,
+                Some(Path::new("/parent/ws")),
+                "repo",
+                "--",
+                home,
+                cwd,
+                Path::new("/srv")
+            )
+            .unwrap(),
+            PathBuf::from("/parent/ws/repo")
+        );
+        // Default: sibling `<main><sep><slug>`.
+        let a = add_args("feat/x", None, None, None);
+        assert_eq!(
+            candidate_path(&a, None, "repo", "--", home, cwd, Path::new("/srv")).unwrap(),
+            PathBuf::from("/srv/repo--feat-x")
+        );
+        // Unslugifiable branch is an error.
+        let a = add_args("///", None, None, None);
+        let err = candidate_path(&a, None, "repo", "--", home, cwd, Path::new("/srv")).unwrap_err();
+        assert!(err.message.contains("could not derive a directory name"));
+    }
+
+    fn temp_root(label: &str) -> PathBuf {
+        let n = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "ws-worktree-test-{}-{n}-{label}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::canonicalize(&dir).unwrap()
+    }
+
+    #[test]
+    fn missing_directories_table() {
+        let root = temp_root("missing");
+        std::fs::create_dir_all(root.join("a")).unwrap();
+        assert_eq!(
+            missing_directories(&root.join("a/b/c")).unwrap(),
+            vec![root.join("a/b"), root.join("a/b/c")]
+        );
+        let err = missing_directories(&root.join("a")).unwrap_err();
+        assert!(err.message.contains("target path already exists"));
+        let err = missing_directories(&root.join("new/.git/wt")).unwrap_err();
+        assert!(
+            err.message.contains("inside Git metadata"),
+            "{}",
+            err.message
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

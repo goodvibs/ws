@@ -163,15 +163,7 @@ fn status_row(ctx: &Context, role: &str, rec: &Workspace, child: Option<&Child>)
 }
 
 pub fn workspace_status(ctx: &Context, args: &StatusArgs) -> WsResult<Outcome> {
-    let (cfg, sel) = resolve_target(ctx, args.target.as_deref(), false)?;
-    let rec = make_record(
-        ctx,
-        &cfg,
-        &sel.entry,
-        sel.canonical.as_deref(),
-        sel.group.clone(),
-        true,
-    )?;
+    let rec = crate::discovery::resolve_workspace(ctx, args.target.as_deref())?;
     let mut rows = vec![status_row(ctx, "self", &rec, None)];
     if let Some(children) = &rec.children {
         for c in children {
