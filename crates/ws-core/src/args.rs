@@ -189,7 +189,7 @@ pub struct WorktreeRmArgs {
 #[nu_command(
     name = "rm",
     description = "Remove a workspace with child and repository guardrails",
-    note = "      Removing a workspace consumes its ordinary contents, including\n      unregistered directories inside it; registered children are checked.",
+    note = "Removing a workspace consumes its ordinary contents, including\nunregistered directories inside it; registered children are checked.",
     arg_usage = "TARGET"
 )]
 pub struct RmArgs {
@@ -257,8 +257,7 @@ pub struct CompleteArgs {
 #[nu_command(
     name = "rex",
     nu = false,
-    description = "Manage the optional Rex integration link",
-    note = "      --force is only accepted by 'setup'."
+    description = "Manage the optional Rex integration link"
 )]
 pub struct RexArgs {
     #[arg(long, value_name = "PATH", help = "Rex entry file path")]

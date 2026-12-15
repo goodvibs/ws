@@ -5,16 +5,13 @@
 use std::io::{BufRead, IsTerminal, Write};
 use std::process::ExitCode;
 
+mod format;
 mod rex_install;
 
 use ws_core::context::Context;
 use ws_core::error::{WsError, WsResult};
 use ws_core::parse::{parse_args, ParseExt};
 use ws_core::types::{ChildRmOutcome, FieldValue, Outcome, RemovalOutcome};
-
-fn usage() -> String {
-    ws_core::command_spec::usage_text()
-}
 
 fn print_json<T: serde::Serialize>(value: &T) {
     let mut s = serde_json::to_string(value).unwrap_or_else(|_| "null".to_string());
@@ -122,7 +119,7 @@ fn pick_interactive(ctx: &Context) -> WsResult<String> {
 fn run_help_topic(args: &[String], json_requested: bool) -> Result<i32, (WsError, bool)> {
     let err = |e: WsError| (e, json_requested);
     if args.is_empty() {
-        println!("{}", usage());
+        println!("{}", format::usage());
         return Ok(0);
     }
     // Walk matched tree segments; an unmatched tail is ignored, matching
@@ -141,12 +138,12 @@ fn run_help_topic(args: &[String], json_requested: bool) -> Result<i32, (WsError
             .unwrap_or_default();
         return Err(err(WsError::usage(format!(
             "unknown help topic: {topic}\n{suggestion}\n{}",
-            usage()
+            format::usage()
         ))));
     }
     println!(
         "{}",
-        ws_core::command_spec::help_text_for_path(&path).expect("matched path has help")
+        format::help_for_path(&path).expect("matched path has help")
     );
     Ok(0)
 }
@@ -157,7 +154,7 @@ fn run() -> Result<i32, (WsError, bool)> {
     let ctx = Context::from_process_env();
     let err = |e: WsError| (e, json_requested);
     if argv.is_empty() || matches!(argv[0].as_str(), "-h" | "--help") {
-        println!("{}", usage());
+        println!("{}", format::usage());
         return Ok(0);
     }
     if argv[0] == "help" {
@@ -169,7 +166,7 @@ fn run() -> Result<i32, (WsError, bool)> {
         let segments: Vec<&str> = topic.iter().map(|s| s.as_str()).collect();
         println!(
             "{}",
-            ws_core::command_spec::help_text_for_path(&segments).unwrap_or_else(usage)
+            format::help_for_path(&segments).unwrap_or_else(format::usage)
         );
         return Ok(0);
     }
@@ -195,7 +192,7 @@ fn run() -> Result<i32, (WsError, bool)> {
                     .unwrap_or_default();
                 return Err(err(WsError::usage(format!(
                     "unknown command: {unknown}\n{suggestion}\n{}",
-                    usage()
+                    format::usage()
                 ))));
             }
             if group == "rex" {
@@ -229,7 +226,7 @@ fn run() -> Result<i32, (WsError, bool)> {
             .unwrap_or_default();
         return Err(err(WsError::usage(format!(
             "unknown command: {name}\n{suggestion}\n{}",
-            usage()
+            format::usage()
         ))));
     };
     let p = map_err!(ws_core::parse::parse_args(res.rest, &node.parse_spec()));
