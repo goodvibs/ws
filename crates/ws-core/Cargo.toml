@@ -12,6 +12,8 @@ toml_edit = "0.22"
 libc = "0.2"
 globset = "0.4"
 time = { version = "0.3", features = ["formatting"] }
+lexopt = "0.3"
+ws-derive = { path = "../ws-derive" }
 
 [dev-dependencies]
 tempfile = "3"

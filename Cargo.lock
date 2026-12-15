@@ -2699,7 +2699,6 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 name = "ws-cli"
 version = "0.2.0"
 dependencies = [
- "lexopt",
  "serde",
  "serde_json",
  "tempfile",
@@ -2711,12 +2710,30 @@ name = "ws-core"
 version = "0.2.0"
 dependencies = [
  "globset",
+ "lexopt",
  "libc",
  "serde",
  "serde_json",
  "tempfile",
  "time",
  "toml_edit",
+ "ws-derive",
+]
+
+[[package]]
+name = "ws-derive"
+version = "0.2.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "ws-gen"
+version = "0.2.0"
+dependencies = [
+ "ws-core",
 ]
 
 [[package]]

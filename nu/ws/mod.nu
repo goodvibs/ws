@@ -48,20 +48,84 @@ def run-in-workspace [rec: record, action: closure] {
     $rec | do $action $rec
 }
 
-# List discovered workspaces across configured groups and pins.
+# GENERATED-BEGIN: mechanical wrappers from the ws-core registry (codegen.rs). Do not edit by hand; regenerate with: cargo run -p ws-gen -- mod-nu
+# List discovered workspaces
 export def list [
     --group (-g): string@complete-groups  # Filter by configured group name
     --kind (-k): string@complete-kinds    # Filter by kind (default, repo, worktree)
 ]: nothing -> list<record> {
     ws-core-list --group=$group --kind=$kind
 }
-
-# Inspect a single workspace and its explicit children.
+# Inspect a workspace and its children
 export def info [
-    target?: string@complete-targets  # Path, group/name, or unique workspace name (defaults to PWD)
+    target?: string@complete-targets  # Workspace target (defaults to PWD)
 ]: nothing -> record {
     ws-core-info $target
 }
+# Create a new workspace directory
+export def create [
+    name_or_path: string                  # Directory name (with --group) or path
+    --group (-g): string@complete-groups  # Create inside a configured group
+    --git                                 # Initialize a git repository
+]: nothing -> record {
+    ws-core-create $name_or_path --group=$group --git=$git
+}
+# Attach an existing directory as a child
+export def "child add" [
+    target: string@complete-targets         # Child workspace target
+    --parent (-p): string@complete-targets  # Parent workspace (defaults to PWD)
+    --owned                                 # Mark child as owned by parent workspace
+]: nothing -> record {
+    ws-core-child-add $target --parent=$parent --owned=$owned
+}
+# Detach (and optionally delete) a child workspace
+export def "child rm" [
+    target: string@complete-targets         # Child path, relative path, or name
+    --parent (-p): string@complete-targets  # Parent workspace (defaults to PWD)
+    --delete                                # Also remove the child directory on disk (owned only)
+    --force (-f)                            # Force removal of a dirty worktree or git repository
+    --dry-run                               # Preview the removal without mutating anything
+]: nothing -> record {
+    ws-core-child-rm $target --parent=$parent --delete=$delete --force=$force --dry-run=$dry_run
+}
+# Create a linked git worktree
+export def "worktree add" [
+    branch: string                          # Branch name to check out or create
+    --repo (-r): string@complete-targets    # Source repository (defaults to PWD)
+    --base (-b): string                     # Base ref for new branches
+    --dest (-d): path                       # Explicit destination directory
+    --parent (-p): string@complete-targets  # Parent workspace to place worktree inside and register owned
+]: nothing -> record {
+    ws-core-worktree-add $branch --repo=$repo --base=$base --dest=$dest --parent=$parent
+}
+# Remove a linked git worktree (branch kept)
+export def "worktree rm" [
+    target?: string@complete-targets  # Worktree target (defaults to PWD)
+    --force (-f)                      # Remove even with uncommitted changes
+    --dry-run                         # Preview the removal without mutating anything
+]: nothing -> record {
+    ws-core-worktree-rm $target --force=$force --dry-run=$dry_run
+}
+# Remove a workspace with child and repository guardrails
+export def rm [
+    target: string@complete-targets  # Workspace target (required; name it explicitly)
+    --recursive (-r)                 # Remove owned children before the workspace
+    --force (-f)                     # Force removal of dirty worktrees or git repositories
+    --dry-run                        # Preview the removal without mutating anything
+]: nothing -> record {
+    ws-core-rm $target --recursive=$recursive --force=$force --dry-run=$dry_run
+}
+# Show structured git status for a workspace and children
+export def status [
+    target?: string@complete-targets  # Workspace target (defaults to PWD)
+]: nothing -> list<record> {
+    ws-core-status $target
+}
+# Run health checks on configuration and workspaces
+export def doctor []: nothing -> list<record> {
+    ws-core-doctor
+}
+# GENERATED-END
 
 # Resolve a workspace target to its canonical path (defaults to PWD, or --pick to fuzzy-select).
 export def path [
@@ -118,76 +182,4 @@ export def exec [
         | each {|child| normalize-workspace $child }
     } else { $parents }
     $selected | each {|rec| run-in-workspace $rec $action }
-}
-
-# Create a new default (or git repo) workspace directory.
-export def create [
-    name_or_path: string                  # Directory name (with --group) or path
-    --group (-g): string@complete-groups  # Create inside a configured group directory
-    --git                                 # Initialize a git repository
-]: nothing -> record {
-    ws-core-create $name_or_path --group=$group --git=$git
-}
-
-# Create a linked git worktree, copy .worktreeinclude, and optionally attach to a parent workspace.
-export def "worktree add" [
-    branch: string                         # Branch name to check out or create
-    --repo (-r): string@complete-targets   # Source repository target (defaults to PWD)
-    --base (-b): string                    # Base ref for new branches
-    --dest (-d): path                      # Explicit destination directory
-    --parent (-p): string@complete-targets # Parent workspace to place worktree inside and register as owned child
-]: nothing -> record {
-    let dest_str = if $dest == null { null } else { $dest | into string }
-    ws-core-worktree-add $branch --repo=$repo --base=$base --dest=$dest_str --parent=$parent
-}
-
-# Remove a linked git worktree while keeping its git branch.
-export def "worktree rm" [
-    target?: string@complete-targets  # Worktree target (defaults to PWD)
-    --force (-f)                      # Remove even with uncommitted changes
-    --dry-run                         # Preview the removal without mutating anything
-]: nothing -> record {
-    ws-core-worktree-rm $target --force=$force --dry-run=$dry_run
-}
-
-# Attach an existing directory as a child of a parent workspace (.ws.toml).
-export def "child add" [
-    target: string@complete-targets        # Child workspace target
-    --parent (-p): string@complete-targets # Parent workspace target (defaults to PWD)
-    --owned                                # Mark child as owned by parent workspace
-]: nothing -> record {
-    ws-core-child-add $target --parent=$parent --owned=$owned
-}
-
-# Detach a child from a parent workspace (and optionally delete if owned).
-export def "child rm" [
-    target: string                         # Child target, path, relative path, or name
-    --parent (-p): string@complete-targets # Parent workspace target (defaults to PWD)
-    --delete                               # Also remove the child directory/worktree on disk (owned children only)
-    --force (-f)                           # Force removal if child is dirty or a git repo
-    --dry-run                              # Preview the removal without mutating anything
-]: nothing -> record {
-    ws-core-child-rm $target --parent=$parent --delete=$delete --force=$force --dry-run=$dry_run
-}
-
-# Safely remove a workspace with child and repository guardrails.
-export def rm [
-    target: string@complete-targets   # Workspace target (required; name it explicitly)
-    --recursive (-r)                  # Remove owned children and detach non-owned references
-    --force (-f)                      # Force removal of dirty worktrees or git repositories
-    --dry-run                         # Preview the removal without mutating anything
-]: nothing -> record {
-    ws-core-rm $target --recursive=$recursive --force=$force --dry-run=$dry_run
-}
-
-# Show structured git status for a workspace and its explicit children.
-export def status [
-    target?: string@complete-targets  # Workspace target (defaults to PWD)
-]: nothing -> list<record> {
-    ws-core-status $target
-}
-
-# Run health checks on ws configuration, groups, git, children, and worktrees.
-export def doctor []: nothing -> list<record> {
-    ws-core-doctor
 }

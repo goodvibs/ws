@@ -13,13 +13,12 @@ use nu_protocol::{
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
+use ws_core::command_spec::{OutputKind, SigMeta, SigShape};
 use ws_core::context::{Context, ENV_KEYS};
 use ws_core::discovery;
 use ws_core::error::WsError;
-use ws_core::ops;
-use ws_core::removal::{child_remove, remove_workspace, worktree_remove};
-use ws_core::types::{ChildRmOutcome, RemovalOutcome, Workspace};
-use ws_core::worktree::{worktree_add, WorktreeAddRequest};
+use ws_core::parse::{HandleArgs, WsArgs, WsCommandMeta};
+use ws_core::types::{ChildRmOutcome, Outcome, RemovalOutcome, Workspace};
 
 struct WsPlugin;
 
@@ -28,20 +27,15 @@ impl Plugin for WsPlugin {
         env!("CARGO_PKG_VERSION").to_string()
     }
     fn commands(&self) -> Vec<Box<dyn nu_plugin::PluginCommand<Plugin = Self>>> {
-        vec![
-            Box::new(ListCmd),
-            Box::new(InfoCmd),
-            Box::new(PathCmd),
-            Box::new(CreateCmd),
-            Box::new(ChildAddCmd),
-            Box::new(ChildRmCmd),
-            Box::new(WorktreeAddCmd),
-            Box::new(WorktreeRmCmd),
-            Box::new(RmCmd),
-            Box::new(StatusCmd),
-            Box::new(DoctorCmd),
-            Box::new(CompleteCmd),
-        ]
+        macro_rules! register {
+            ($($ty:path),+ $(,)?) => {
+                vec![$(
+                    Box::new(GenericCmd::<$ty>(std::marker::PhantomData))
+                        as Box<dyn nu_plugin::PluginCommand<Plugin = Self>>
+                ),*]
+            };
+        }
+        ws_core::command_types!(register)
     }
 }
 
@@ -83,24 +77,29 @@ fn value_to_string(v: &Value) -> Option<String> {
     }
 }
 
-fn positional_string(call: &EvaluatedCall, idx: usize) -> Option<String> {
-    call.positional.get(idx).and_then(value_to_string)
-}
-
-fn named_string(call: &EvaluatedCall, name: &str) -> Option<String> {
-    call.named
-        .iter()
-        .find(|(n, _)| n.item == name)
-        .and_then(|(_, v)| v.as_ref())
-        .and_then(value_to_string)
-}
-
-fn named_switch(call: &EvaluatedCall, name: &str) -> bool {
-    match call.named.iter().find(|(n, _)| n.item == name) {
-        None => false,
-        Some((_, Some(Value::Bool { val, .. }))) => *val,
-        Some((_, Some(_))) => true,
-        Some((_, None)) => true,
+/// Reduce one `EvaluatedCall` to the core-neutral [`CallValues`] the
+/// generated argument parsers consume. This is the only per-call
+/// conversion the plugin performs; extraction is no longer hand-written
+/// per command.
+fn call_values(call: &EvaluatedCall) -> ws_core::parse::CallValues {
+    use ws_core::parse::CallValue;
+    let convert = |v: &Value| -> CallValue {
+        match v {
+            Value::Bool { val, .. } => CallValue::Bool(*val),
+            Value::String { val, .. } | Value::Glob { val, .. } => CallValue::Text(val.clone()),
+            other => match other.coerce_string() {
+                Ok(s) => CallValue::Text(s),
+                Err(_) => CallValue::Present,
+            },
+        }
+    };
+    ws_core::parse::CallValues {
+        positionals: call.positional.iter().map(|v| Some(convert(v))).collect(),
+        named: call
+            .named
+            .iter()
+            .map(|(n, v)| (n.item.clone(), v.as_ref().map(convert)))
+            .collect(),
     }
 }
 
@@ -200,58 +199,6 @@ fn to_value<T: serde::Serialize>(v: &T, span: Span) -> Result<Value, LabeledErro
     Ok(json_to_value(&json, span))
 }
 
-fn map_outcome_removal(
-    outcome: &RemovalOutcome,
-    call: &EvaluatedCall,
-) -> Result<Value, LabeledError> {
-    match outcome {
-        RemovalOutcome::Preview(p) => to_value(p, call.head),
-        RemovalOutcome::Done(r) => to_value(r, call.head),
-    }
-}
-
-fn target_completions(ctx: &Context) -> Vec<String> {
-    let Ok(cfg) = ws_core::config::load_config(ctx) else {
-        return Vec::new();
-    };
-    let Ok(all) = discovery::entries(ctx, &cfg, None) else {
-        return Vec::new();
-    };
-    let dirs: Vec<_> = all
-        .into_iter()
-        .filter(|e| {
-            std::fs::canonicalize(&e.entry)
-                .map(|c| c.is_dir())
-                .unwrap_or(false)
-        })
-        .collect();
-    let mut counts: HashMap<String, usize> = HashMap::new();
-    for e in &dirs {
-        *counts.entry(e.name.clone()).or_default() += 1;
-    }
-    let mut out: Vec<String> = Vec::new();
-    for e in &dirs {
-        if let Some(g) = &e.group {
-            out.push(format!("{g}/{}", e.name));
-        }
-        if counts.get(&e.name).cloned().unwrap_or(0) == 1 {
-            out.push(e.name.clone());
-        }
-    }
-    out.sort();
-    out.dedup();
-    out
-}
-
-fn group_completions(ctx: &Context) -> Vec<String> {
-    let Ok(cfg) = ws_core::config::load_config(ctx) else {
-        return Vec::new();
-    };
-    let mut names = cfg.group_names();
-    names.sort();
-    names
-}
-
 fn suggestions(items: Vec<String>, span: Span) -> Vec<DynamicSuggestion> {
     items
         .into_iter()
@@ -266,28 +213,29 @@ fn suggestions(items: Vec<String>, span: Span) -> Vec<DynamicSuggestion> {
 // ---------------------------------------------------------------------------
 // Commands
 
-/// Build a plugin `Signature` from the core command inventory entry.
-fn build_signature(spec: &ws_core::command_spec::CommandSpec) -> Signature {
-    let mut sig = Signature::build(spec.nu_name).input_output_type(
+/// Build a plugin `Signature` from the generated metadata for one command.
+fn build_signature(meta: &SigMeta) -> Signature {
+    let shape = |s: SigShape| match s {
+        SigShape::Path => SyntaxShape::Filepath,
+        SigShape::Str => SyntaxShape::String,
+    };
+    let mut sig = Signature::build(meta.name).input_output_type(
         Type::Nothing,
-        match spec.output {
-            ws_core::command_spec::OutputKind::Text => Type::String,
-            ws_core::command_spec::OutputKind::Any => Type::Any,
+        match meta.output {
+            OutputKind::Text => Type::String,
+            OutputKind::Any => Type::Any,
         },
     );
-    for p in spec.positionals {
+    for p in meta.positionals {
         sig = if p.required {
-            sig.required(p.name, SyntaxShape::String, p.description)
+            sig.required(p.name, shape(p.shape), p.description)
         } else {
-            sig.optional(p.name, SyntaxShape::String, p.description)
+            sig.optional(p.name, shape(p.shape), p.description)
         };
     }
-    for f in spec.flags {
-        if !f.nu {
-            continue;
-        }
+    for f in meta.flags {
         sig = if f.takes_value {
-            sig.named(f.long, SyntaxShape::String, f.description, f.short)
+            sig.named(f.long, shape(f.shape), f.description, f.short)
         } else {
             sig.switch(f.long, f.description, f.short)
         };
@@ -295,258 +243,104 @@ fn build_signature(spec: &ws_core::command_spec::CommandSpec) -> Signature {
     sig
 }
 
-macro_rules! ws_command {
-    ($name:ident, $cmd_name:expr, $body:expr) => {
-        struct $name;
-        impl SimplePluginCommand for $name {
-            type Plugin = WsPlugin;
-            fn name(&self) -> &str {
-                $cmd_name
-            }
-            fn description(&self) -> &str {
-                ws_core::command_spec::find_nu($cmd_name)
-                    .expect("command in inventory")
-                    .description
-            }
-            fn signature(&self) -> Signature {
-                build_signature(
-                    ws_core::command_spec::find_nu($cmd_name).expect("command in inventory"),
-                )
-            }
-            fn run(
-                &self,
-                _plugin: &WsPlugin,
-                engine: &EngineInterface,
-                call: &EvaluatedCall,
-                _input: &Value,
-            ) -> Result<Value, LabeledError> {
-                #[allow(clippy::redundant_closure_call)]
-                $body(engine, call)
-            }
-            fn get_dynamic_completion(
-                &self,
-                _plugin: &WsPlugin,
-                engine: &EngineInterface,
-                call: nu_plugin::DynamicCompletionCall,
-                _arg_type: nu_protocol::engine::ArgType<'_>,
-                _marker: nu_protocol::engine::ExperimentalMarker,
-            ) -> Option<Vec<DynamicSuggestion>> {
-                let ctx = context(engine);
-                let span = call.call.head;
-                match completion_kind(self.name()) {
-                    Some("group") => Some(suggestions(group_completions(&ctx), span)),
-                    Some("target") => Some(suggestions(target_completions(&ctx), span)),
-                    _ => None,
-                }
-            }
-        }
-    };
-}
+/// The one plugin command implementation: every registered command is
+/// this generic instantiation over its typed args struct.
+struct GenericCmd<A>(std::marker::PhantomData<A>);
 
-fn completion_kind(cmd: &str) -> Option<&'static str> {
-    // Commands whose first positional or --group accepts targets/groups.
-    match cmd {
-        "ws-core-list" | "ws-core-create" => Some("group"),
-        "ws-core-info"
-        | "ws-core-path"
-        | "ws-core-child-add"
-        | "ws-core-worktree-add"
-        | "ws-core-worktree-rm"
-        | "ws-core-rm"
-        | "ws-core-status"
-        | "ws-core-child-rm" => Some("target"),
-        _ => None,
+impl<A> SimplePluginCommand for GenericCmd<A>
+where
+    A: WsArgs + HandleArgs + WsCommandMeta + 'static + Sync,
+{
+    type Plugin = WsPlugin;
+
+    fn name(&self) -> &str {
+        A::SIGMETA.name
+    }
+
+    fn description(&self) -> &str {
+        A::SIGMETA.description
+    }
+
+    fn signature(&self) -> Signature {
+        build_signature(&A::SIGMETA)
+    }
+
+    fn run(
+        &self,
+        _plugin: &WsPlugin,
+        engine: &EngineInterface,
+        call: &EvaluatedCall,
+        _input: &Value,
+    ) -> Result<Value, LabeledError> {
+        let ctx = context(engine);
+        let args = A::from_values(&call_values(call)).map_err(labeled)?;
+        let outcome = args.handle(&ctx).map_err(labeled)?;
+        outcome_value(&outcome, call.head)
+    }
+
+    fn get_dynamic_completion(
+        &self,
+        _plugin: &WsPlugin,
+        engine: &EngineInterface,
+        call: nu_plugin::DynamicCompletionCall,
+        _arg_type: nu_protocol::engine::ArgType<'_>,
+        _marker: nu_protocol::engine::ExperimentalMarker,
+    ) -> Option<Vec<DynamicSuggestion>> {
+        let ctx = context(engine);
+        let span = call.call.head;
+        match completion_kind(&A::SIGMETA) {
+            Some("group") => Some(suggestions(discovery::group_completions(&ctx), span)),
+            Some("target") => Some(suggestions(discovery::target_completions(&ctx), span)),
+            _ => None,
+        }
     }
 }
 
-ws_command!(
-    ListCmd,
-    "ws-core-list",
-    |engine: &EngineInterface, call: &EvaluatedCall| {
-        let ctx = context(engine);
-        let rows = ops::list_workspaces(
-            &ctx,
-            named_string(call, "group").as_deref(),
-            named_string(call, "kind").as_deref(),
-        )
-        .map_err(labeled)?;
-        Ok(workspaces_value(&rows, call.head))
-    }
-);
-
-ws_command!(
-    InfoCmd,
-    "ws-core-info",
-    |engine: &EngineInterface, call: &EvaluatedCall| {
-        let ctx = context(engine);
-        let rec = ops::info(&ctx, positional_string(call, 0).as_deref()).map_err(labeled)?;
-        Ok(workspace_value(&rec, call.head))
-    }
-);
-
-ws_command!(
-    PathCmd,
-    "ws-core-path",
-    |engine: &EngineInterface, call: &EvaluatedCall| {
-        let ctx = context(engine);
-        let p = ops::resolve_path(&ctx, positional_string(call, 0).as_deref()).map_err(labeled)?;
-        let s = p.to_string_lossy().into_owned();
-        Ok(Value::string(s, call.head))
-    }
-);
-
-ws_command!(
-    CreateCmd,
-    "ws-core-create",
-    |engine: &EngineInterface, call: &EvaluatedCall| {
-        let ctx = context(engine);
-        let name = positional_string(call, 0)
-            .ok_or_else(|| LabeledError::new("missing required argument: name_or_path"))?;
-        let rec = ops::create_workspace(
-            &ctx,
-            &name,
-            named_string(call, "group").as_deref(),
-            named_switch(call, "git"),
-        )
-        .map_err(labeled)?;
-        Ok(workspace_value(&rec, call.head))
-    }
-);
-
-ws_command!(
-    ChildAddCmd,
-    "ws-core-child-add",
-    |engine: &EngineInterface, call: &EvaluatedCall| {
-        let ctx = context(engine);
-        let target = positional_string(call, 0)
-            .ok_or_else(|| LabeledError::new("missing required argument: target"))?;
-        let child = ops::child_add(
-            &ctx,
-            &target,
-            named_string(call, "parent").as_deref(),
-            named_switch(call, "owned"),
-        )
-        .map_err(labeled)?;
-        to_value(&child, call.head)
-    }
-);
-
-ws_command!(
-    ChildRmCmd,
-    "ws-core-child-rm",
-    |engine: &EngineInterface, call: &EvaluatedCall| {
-        let ctx = context(engine);
-        let target = positional_string(call, 0)
-            .ok_or_else(|| LabeledError::new("missing required argument: target"))?;
-        let outcome = child_remove(
-            &ctx,
-            named_string(call, "parent").as_deref(),
-            &target,
-            named_switch(call, "delete"),
-            named_switch(call, "force"),
-            named_switch(call, "dry-run"),
-        )
-        .map_err(labeled)?;
-        match &outcome {
-            ChildRmOutcome::Preview(p) => to_value(p, call.head),
-            ChildRmOutcome::Done(r) => to_value(r, call.head),
+/// Which completion source a command draws from, derived from its
+/// generated completion annotations: a `groups` source anywhere makes it
+/// group-completing; otherwise a `targets` source makes it
+/// target-completing.
+fn completion_kind(meta: &SigMeta) -> Option<&'static str> {
+    let mut has_targets = false;
+    for c in meta
+        .positionals
+        .iter()
+        .filter_map(|p| p.completion)
+        .chain(meta.flags.iter().filter_map(|f| f.completion))
+    {
+        match c {
+            "groups" => return Some("group"),
+            "targets" => has_targets = true,
+            _ => {}
         }
     }
-);
-
-ws_command!(
-    WorktreeAddCmd,
-    "ws-core-worktree-add",
-    |engine: &EngineInterface, call: &EvaluatedCall| {
-        let ctx = context(engine);
-        let branch = positional_string(call, 0)
-            .ok_or_else(|| LabeledError::new("missing required argument: branch"))?;
-        let rec = worktree_add(
-            &ctx,
-            WorktreeAddRequest {
-                branch,
-                repo: named_string(call, "repo"),
-                base: named_string(call, "base"),
-                dest: named_string(call, "dest"),
-                parent: named_string(call, "parent"),
-            },
-        )
-        .map_err(labeled)?;
-        Ok(workspace_value(&rec, call.head))
+    if has_targets {
+        Some("target")
+    } else {
+        None
     }
-);
+}
 
-ws_command!(
-    WorktreeRmCmd,
-    "ws-core-worktree-rm",
-    |engine: &EngineInterface, call: &EvaluatedCall| {
-        let ctx = context(engine);
-        let outcome = worktree_remove(
-            &ctx,
-            positional_string(call, 0).as_deref(),
-            named_switch(call, "force"),
-            named_switch(call, "dry-run"),
-        )
-        .map_err(labeled)?;
-        map_outcome_removal(&outcome, call)
+/// Render one erased handler outcome as native Nushell values.
+fn outcome_value(outcome: &Outcome, span: Span) -> Result<Value, LabeledError> {
+    match outcome {
+        Outcome::Workspaces(rows) => Ok(workspaces_value(rows, span)),
+        Outcome::Workspace(rec) => Ok(workspace_value(rec, span)),
+        Outcome::Child(child) => to_value(child, span),
+        Outcome::Text(text) => Ok(Value::string(text.clone(), span)),
+        Outcome::Statuses(rows) => to_value(rows, span),
+        Outcome::Checks(checks) => to_value(checks, span),
+        Outcome::Removal(outcome) => match outcome {
+            RemovalOutcome::Preview(pr) => to_value(pr, span),
+            RemovalOutcome::Done(r) => to_value(r, span),
+        },
+        Outcome::ChildRm(outcome) => match outcome {
+            ChildRmOutcome::Preview(pr) => to_value(pr, span),
+            ChildRmOutcome::Done(r) => to_value(r, span),
+        },
+        Outcome::Completions(items) => to_value(items, span),
     }
-);
-
-ws_command!(
-    RmCmd,
-    "ws-core-rm",
-    |engine: &EngineInterface, call: &EvaluatedCall| {
-        let ctx = context(engine);
-        let outcome = remove_workspace(
-            &ctx,
-            positional_string(call, 0).as_deref(),
-            named_switch(call, "recursive"),
-            named_switch(call, "force"),
-            named_switch(call, "dry-run"),
-        )
-        .map_err(labeled)?;
-        map_outcome_removal(&outcome, call)
-    }
-);
-
-ws_command!(
-    StatusCmd,
-    "ws-core-status",
-    |engine: &EngineInterface, call: &EvaluatedCall| {
-        let ctx = context(engine);
-        let rows =
-            ops::workspace_status(&ctx, positional_string(call, 0).as_deref()).map_err(labeled)?;
-        to_value(&rows, call.head)
-    }
-);
-
-ws_command!(
-    DoctorCmd,
-    "ws-core-doctor",
-    |engine: &EngineInterface, call: &EvaluatedCall| {
-        let ctx = context(engine);
-        let checks = ops::doctor(&ctx);
-        to_value(&checks, call.head)
-    }
-);
-
-ws_command!(
-    CompleteCmd,
-    "ws-core-complete",
-    |engine: &EngineInterface, call: &EvaluatedCall| {
-        let ctx = context(engine);
-        let kind = positional_string(call, 0).unwrap_or_default();
-        let items: Vec<String> = match kind.as_str() {
-            "groups" => group_completions(&ctx),
-            "kinds" => ws_core::ops::KINDS
-                .iter()
-                .map(|k| (*k).to_string())
-                .collect(),
-            _ => target_completions(&ctx),
-        };
-        to_value(&items, call.head)
-    }
-);
+}
 
 fn main() {
     serve_plugin(&WsPlugin, MsgPackSerializer);

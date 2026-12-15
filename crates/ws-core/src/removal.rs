@@ -2,6 +2,7 @@
 //! `child rm --delete`. Every invocation replans from current disk state;
 //! there is no durable journal, retry receipt, or operation identity.
 
+use crate::args::{ChildRmArgs, RmArgs, WorktreeRmArgs};
 use crate::config::{load_config, Config};
 use crate::context::Context;
 use crate::discovery::select_target;
@@ -10,7 +11,8 @@ use crate::git;
 use crate::manifest::{self, ChildEntry};
 use crate::paths;
 use crate::types::{
-    Child, ChildRmOutcome, ChildRmResult, Effect, Kind, Preview, RemovalOutcome, RemovalResult,
+    Child, ChildRmOutcome, ChildRmResult, Effect, Kind, Outcome, Preview, RemovalOutcome,
+    RemovalResult,
 };
 use std::path::{Path, PathBuf};
 
@@ -890,51 +892,42 @@ fn run_plan(
     Ok(RanPlan::Done(plan, effects))
 }
 
-pub fn remove_workspace(
-    ctx: &Context,
-    target: Option<&str>,
-    recursive: bool,
-    force: bool,
-    dry_run: bool,
-) -> WsResult<RemovalOutcome> {
+pub fn remove_workspace(ctx: &Context, args: &RmArgs) -> WsResult<Outcome> {
     let cfg = load_config(ctx)?;
-    let build = || build_rm_plan(ctx, &cfg, target, recursive, force, false);
-    match run_plan(ctx, dry_run, force, build)? {
-        RanPlan::Preview(plan) => Ok(RemovalOutcome::Preview(preview_of(&plan))),
+    let target = Some(args.target.as_str());
+    let build = || build_rm_plan(ctx, &cfg, target, args.recursive, args.force, false);
+    match run_plan(ctx, args.dry_run, args.force, build)? {
+        RanPlan::Preview(plan) => Ok(Outcome::Removal(RemovalOutcome::Preview(preview_of(&plan)))),
         RanPlan::Done(plan, effects) => {
             let (removed_children, detached_children) = summaries(&plan, &effects);
-            Ok(RemovalOutcome::Done(RemovalResult {
+            Ok(Outcome::Removal(RemovalOutcome::Done(RemovalResult {
                 path: plan.root_key.to_string_lossy().into_owned(),
                 kind: plan.root_kind,
                 removed: true,
                 removed_children,
                 detached_children,
                 effects,
-            }))
+            })))
         }
     }
 }
 
-pub fn worktree_remove(
-    ctx: &Context,
-    target: Option<&str>,
-    force: bool,
-    dry_run: bool,
-) -> WsResult<RemovalOutcome> {
+pub fn worktree_remove(ctx: &Context, args: &WorktreeRmArgs) -> WsResult<Outcome> {
     let cfg = load_config(ctx)?;
-    let build = || build_rm_plan(ctx, &cfg, target, false, force, true);
-    match run_plan(ctx, dry_run, force, build)? {
-        RanPlan::Preview(plan) => Ok(RemovalOutcome::Preview(preview_of(&plan))),
+    let target = args.target.as_deref();
+    let build = || build_rm_plan(ctx, &cfg, target, false, args.force, true);
+    match run_plan(ctx, args.dry_run, args.force, build)? {
+        RanPlan::Preview(plan) => Ok(Outcome::Removal(RemovalOutcome::Preview(preview_of(&plan)))),
         RanPlan::Done(plan, effects) => {
             let (removed_children, detached_children) = summaries(&plan, &effects);
-            Ok(RemovalOutcome::Done(RemovalResult {
+            Ok(Outcome::Removal(RemovalOutcome::Done(RemovalResult {
                 path: plan.root_key.to_string_lossy().into_owned(),
                 kind: plan.root_kind,
                 removed: true,
                 removed_children,
                 detached_children,
                 effects,
-            }))
+            })))
         }
     }
 }
@@ -1161,22 +1154,17 @@ fn build_child_plan(
     }
 }
 
-pub fn child_remove(
-    ctx: &Context,
-    parent_target: Option<&str>,
-    reference: &str,
-    delete: bool,
-    force: bool,
-    dry_run: bool,
-) -> WsResult<ChildRmOutcome> {
+pub fn child_remove(ctx: &Context, args: &ChildRmArgs) -> WsResult<Outcome> {
     let cfg = load_config(ctx)?;
-    let build = || build_child_plan(ctx, &cfg, parent_target, reference, delete, force);
-    match run_plan(ctx, dry_run, force, build)? {
-        RanPlan::Preview(plan) => Ok(ChildRmOutcome::Preview(preview_of(&plan))),
+    let parent_target = args.parent.as_deref();
+    let reference = args.target.as_str();
+    let build = || build_child_plan(ctx, &cfg, parent_target, reference, args.delete, args.force);
+    match run_plan(ctx, args.dry_run, args.force, build)? {
+        RanPlan::Preview(plan) => Ok(Outcome::ChildRm(ChildRmOutcome::Preview(preview_of(&plan)))),
         // Detach-only plans have no nodes; execute_plan handles the authorizer.
         RanPlan::Done(plan, effects) => {
-            let deleted = delete && !plan.nodes.is_empty();
-            Ok(ChildRmOutcome::Done(ChildRmResult {
+            let deleted = args.delete && !plan.nodes.is_empty();
+            Ok(Outcome::ChildRm(ChildRmOutcome::Done(ChildRmResult {
                 child: plan.child_before.clone().unwrap_or(Child {
                     name: String::new(),
                     path: String::new(),
@@ -1187,7 +1175,7 @@ pub fn child_remove(
                 }),
                 deleted,
                 effects,
-            }))
+            })))
         }
     }
 }

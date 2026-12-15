@@ -15,6 +15,44 @@ local M = {}
 local PACKAGED_WS_BIN = nil
 local PACKAGED_STORE_BIN = nil
 
+-- GENERATED-BEGIN: argv prefixes and flag spellings from the ws-core registry (codegen.rs). Do not edit by hand; regenerate with: cargo run -p ws-gen -- rex-lua
+local WS_COMMANDS = {
+    list = { "list" },
+    info = { "info" },
+    path = { "path" },
+    create = { "create" },
+    child_add = { "child", "add" },
+    child_rm = { "child", "rm" },
+    worktree_add = { "worktree", "add" },
+    worktree_rm = { "worktree", "rm" },
+    rm = { "rm" },
+    status = { "status" },
+    doctor = { "doctor" },
+}
+
+local WS_FLAGS = {
+    list = { group = "--group", kind = "--kind" },
+    info = {},
+    path = {},
+    create = { group = "--group", git = "--git" },
+    child_add = { parent = "--parent", owned = "--owned" },
+    child_rm = { parent = "--parent", delete = "--delete", force = "--force", dry_run = "--dry-run" },
+    worktree_add = { repo = "--repo", base = "--base", dest = "--dest", parent = "--parent" },
+    worktree_rm = { force = "--force", dry_run = "--dry-run" },
+    rm = { recursive = "--recursive", force = "--force", dry_run = "--dry-run" },
+    status = {},
+    doctor = {},
+}
+
+local function argv_for(key)
+    local argv = {}
+    for _, a in ipairs(WS_COMMANDS[key]) do
+        table.insert(argv, a)
+    end
+    return argv
+end
+-- GENERATED-END
+
 local function home_dir()
   return os.getenv("HOME") or ""
 end
@@ -141,7 +179,10 @@ end
 
 local function workspace_path(target, opts, allow_missing)
   if trim(target) == "" then error("Workspace path is required", 0) end
-  local ok, out = pcall(exec, { ws_bin(opts), "path", target }, nil, opts)
+  local path_cmd = { ws_bin(opts) }
+  for _, a in ipairs(argv_for("path")) do table.insert(path_cmd, a) end
+  table.insert(path_cmd, target)
+  local ok, out = pcall(exec, path_cmd, nil, opts)
   if not ok then
     -- For close, canonicalize the surviving prefix of a removed absolute path.
     -- In particular, /tmp may denote /private/tmp. Never guess by basename.
@@ -377,13 +418,13 @@ end
 -- Core workspace & session operations -----------------------------------------
 
 function M.list(filter_opts, setup_opts)
-  local argv = { "list" }
+  local argv = argv_for("list")
   if filter_opts and filter_opts.group and trim(filter_opts.group) ~= "" then
-    table.insert(argv, "--group")
+    table.insert(argv, WS_FLAGS.list.group)
     table.insert(argv, trim(filter_opts.group))
   end
   if filter_opts and filter_opts.kind and trim(filter_opts.kind) ~= "" then
-    table.insert(argv, "--kind")
+    table.insert(argv, WS_FLAGS.list.kind)
     table.insert(argv, trim(filter_opts.kind))
   end
   return run_ws_json(argv, setup_opts) or {}
@@ -608,13 +649,16 @@ function M.create_worktree(ctx, repo, branch, base, parent, agent_opts, setup_op
 
   validate_launch(agent_opts, setup_opts)
 
-  local argv = { "worktree", "add", branch, "--repo", repo }
+  local argv = argv_for("worktree_add")
+  table.insert(argv, branch)
+  table.insert(argv, WS_FLAGS.worktree_add.repo)
+  table.insert(argv, repo)
   if base ~= nil and trim(base) ~= "" then
-    table.insert(argv, "--base")
+    table.insert(argv, WS_FLAGS.worktree_add.base)
     table.insert(argv, trim(base))
   end
   if parent ~= nil and trim(parent) ~= "" then
-    table.insert(argv, "--parent")
+    table.insert(argv, WS_FLAGS.worktree_add.parent)
     table.insert(argv, trim(parent))
   end
 
@@ -668,10 +712,11 @@ local function parse_ws_error(err)
 end
 
 local function rm_argv(target, rm_opts, dry_run)
-  local argv = { "rm", target }
-  if dry_run then table.insert(argv, "--dry-run") end
-  if rm_opts.recursive then table.insert(argv, "--recursive") end
-  if rm_opts.force then table.insert(argv, "--force") end
+  local argv = argv_for("rm")
+  table.insert(argv, target)
+  if dry_run then table.insert(argv, WS_FLAGS.rm.dry_run) end
+  if rm_opts.recursive then table.insert(argv, WS_FLAGS.rm.recursive) end
+  if rm_opts.force then table.insert(argv, WS_FLAGS.rm.force) end
   return argv
 end
 
@@ -944,13 +989,14 @@ function M.setup(opts)
         return
       end
 
-      local argv = { "create", trim(name_or_path) }
+      local argv = argv_for("create")
+      table.insert(argv, trim(name_or_path))
       if group_choice ~= "__path__" then
-        table.insert(argv, "--group")
+        table.insert(argv, WS_FLAGS.create.group)
         table.insert(argv, group_choice)
       end
       if git_choice == "git" then
-        table.insert(argv, "--git")
+        table.insert(argv, WS_FLAGS.create.git)
       end
 
       local created = run_ws_json(argv, opts)
@@ -1070,7 +1116,9 @@ function M.setup(opts)
         error("Workspace picker failed (" .. tostring(why) .. (detail and (": " .. detail) or "") .. ")", 0)
       end
 
-      local entry = run_ws_json({ "info", chosen }, opts)
+      local info_argv = argv_for("info")
+      table.insert(info_argv, chosen)
+      local entry = run_ws_json(info_argv, opts)
       local has_children = entry and type(entry.children) == "table" and #entry.children > 0
       -- Confirm from the same dry-run plan the executor will use; execution
       -- replans fresh, so a changed tree is rechecked rather than forced.

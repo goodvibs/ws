@@ -1,6 +1,7 @@
 //! Read operations and the simpler mutations: list/info/path/create,
 //! child add, status, doctor.
 
+use crate::args::{ChildAddArgs, CreateArgs, DoctorArgs, InfoArgs, ListArgs, PathArgs, StatusArgs};
 use crate::config::{inspect_config, load_config};
 use crate::context::Context;
 use crate::discovery::{
@@ -10,7 +11,7 @@ use crate::error::{WsError, WsResult};
 use crate::git;
 use crate::manifest;
 use crate::paths;
-use crate::types::{Check, Child, Kind, StatusRow, Workspace};
+use crate::types::{Check, Child, Kind, Outcome, StatusRow, Workspace};
 use std::path::{Path, PathBuf};
 
 pub const KINDS: [&str; 3] = ["default", "repo", "worktree"];
@@ -33,20 +34,9 @@ fn directory_entries(
 
 /// Deduplicated workspace rows: first representative by group order, then
 /// entry name, then pins; final sort by case-insensitive name, then path.
-pub fn list_workspaces(
-    ctx: &Context,
-    group: Option<&str>,
-    kind: Option<&str>,
-) -> WsResult<Vec<Workspace>> {
-    if let Some(k) = kind {
-        if !KINDS.contains(&k) {
-            return Err(WsError::usage(format!(
-                "invalid kind '{k}' (expected: default, repo, worktree)"
-            )));
-        }
-    }
+pub fn list_workspaces(ctx: &Context, args: &ListArgs) -> WsResult<Outcome> {
     let cfg = load_config(ctx)?;
-    let dirs = directory_entries(ctx, &cfg, group)?;
+    let dirs = directory_entries(ctx, &cfg, args.group.as_deref())?;
     let mut seen: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
     let mut rows: Vec<Workspace> = Vec::new();
     for e in &dirs {
@@ -56,9 +46,8 @@ pub fn list_workspaces(
         }
         rows.push(make_record(ctx, &cfg, &e.entry, e.group.clone(), false)?);
     }
-    if let Some(k) = kind {
-        let wanted = Kind::parse(k);
-        rows.retain(|r| r.kind == wanted);
+    if let Some(k) = args.kind {
+        rows.retain(|r| r.kind == k);
     }
     rows.sort_by(|a, b| {
         a.name
@@ -66,26 +55,28 @@ pub fn list_workspaces(
             .cmp(&b.name.to_lowercase())
             .then_with(|| a.path.cmp(&b.path))
     });
-    Ok(rows)
+    Ok(Outcome::Workspaces(rows))
 }
 
-pub fn info(ctx: &Context, target: Option<&str>) -> WsResult<Workspace> {
-    resolve_workspace(ctx, target)
+pub fn info(ctx: &Context, args: &InfoArgs) -> WsResult<Outcome> {
+    Ok(Outcome::Workspace(resolve_workspace(
+        ctx,
+        args.target.as_deref(),
+    )?))
 }
 
 /// Canonical path for a target (defaults to the caller cwd).
-pub fn resolve_path(ctx: &Context, target: Option<&str>) -> WsResult<PathBuf> {
-    let (_, sel) = resolve_target(ctx, target, false)?;
-    sel.canonical_required()
+pub fn resolve_path(ctx: &Context, args: &PathArgs) -> WsResult<Outcome> {
+    let (_, sel) = resolve_target(ctx, args.target.as_deref(), false)?;
+    Ok(Outcome::Text(
+        sel.canonical_required()?.to_string_lossy().into_owned(),
+    ))
 }
 
-pub fn create_workspace(
-    ctx: &Context,
-    name_or_path: &str,
-    group: Option<&str>,
-    git_init: bool,
-) -> WsResult<Workspace> {
+pub fn create_workspace(ctx: &Context, args: &CreateArgs) -> WsResult<Outcome> {
     let cfg = load_config(ctx)?;
+    let name_or_path = args.name_or_path.as_str();
+    let group = args.group.as_deref();
     let clean = name_or_path.trim();
     if clean.is_empty() {
         return Err(WsError::invalid_path(
@@ -114,7 +105,7 @@ pub fn create_workspace(
     let _lock = crate::locking::writer_lock(ctx)?;
     std::fs::create_dir_all(&target)
         .map_err(|e| WsError::io(format!("could not create {}: {e}", target.display())))?;
-    if git_init {
+    if args.git {
         let out = git::run_git_raw(
             Some(&target),
             &["init".into(), "-b".into(), "main".into()],
@@ -128,20 +119,17 @@ pub fn create_workspace(
             )));
         }
     }
-    make_record(ctx, &cfg, &target, None, false)
+    Ok(Outcome::Workspace(make_record(
+        ctx, &cfg, &target, None, false,
+    )?))
 }
 
 /// Register `target` under `parent` (defaults to caller cwd) in `.ws.toml`.
-pub fn child_add(
-    ctx: &Context,
-    target: &str,
-    parent: Option<&str>,
-    owned: bool,
-) -> WsResult<Child> {
-    let (cfg, parent_sel) = resolve_target(ctx, parent, false)?;
+pub fn child_add(ctx: &Context, args: &ChildAddArgs) -> WsResult<Outcome> {
+    let (cfg, parent_sel) = resolve_target(ctx, args.parent.as_deref(), false)?;
     let parent_entry = parent_sel.entry.clone();
     let parent_canonical = parent_sel.canonical_required()?;
-    let child_sel = select_target(ctx, &cfg, Some(target), false)?;
+    let child_sel = select_target(ctx, &cfg, Some(args.target.as_str()), false)?;
     let child_entry = child_sel.entry.clone();
     let child_canonical = child_sel.canonical_required()?;
     if parent_canonical == child_canonical {
@@ -151,7 +139,7 @@ pub fn child_add(
         )));
     }
     let guard = crate::locking::acquire_writer(ctx)?;
-    manifest::register_child(
+    Ok(Outcome::Child(manifest::register_child(
         ctx,
         &guard,
         &parent_entry,
@@ -159,8 +147,8 @@ pub fn child_add(
         &child_entry,
         &child_canonical,
         &child_sel.name,
-        owned,
-    )
+        args.owned,
+    )?))
 }
 
 // ---------------------------------------------------------------------------
@@ -263,8 +251,8 @@ fn status_row(role: &str, rec: &Workspace, child: Option<&Child>) -> StatusRow {
     }
 }
 
-pub fn workspace_status(ctx: &Context, target: Option<&str>) -> WsResult<Vec<StatusRow>> {
-    let (cfg, sel) = resolve_target(ctx, target, false)?;
+pub fn workspace_status(ctx: &Context, args: &StatusArgs) -> WsResult<Outcome> {
+    let (cfg, sel) = resolve_target(ctx, args.target.as_deref(), false)?;
     let rec = make_record(ctx, &cfg, &sel.entry, sel.group.clone(), true)?;
     let mut rows = vec![status_row("self", &rec, None)];
     if let Some(children) = &rec.children {
@@ -272,7 +260,7 @@ pub fn workspace_status(ctx: &Context, target: Option<&str>) -> WsResult<Vec<Sta
             rows.push(status_row("child", &rec, Some(c)));
         }
     }
-    Ok(rows)
+    Ok(Outcome::Statuses(rows))
 }
 
 // ---------------------------------------------------------------------------
@@ -380,7 +368,7 @@ fn workspace_checks(roots: Vec<PathBuf>, has_git: bool, ctx: &Context) -> Vec<Ch
     checks
 }
 
-pub fn doctor(ctx: &Context) -> Vec<Check> {
+pub fn doctor(ctx: &Context, _args: &DoctorArgs) -> WsResult<Outcome> {
     let insp = inspect_config(ctx);
     let valid = insp.errors.is_empty();
     let message = if !valid {
@@ -458,5 +446,16 @@ pub fn doctor(ctx: &Context) -> Vec<Check> {
         roots.push(pin.clone());
     }
     checks.extend(workspace_checks(roots, has_git, ctx));
-    checks
+    Ok(Outcome::Checks(checks))
+}
+
+/// Completion candidates for a `--completion` kind argument (Nushell only
+/// as a command; the enumeration logic is core logic).
+pub fn complete(ctx: &Context, args: &crate::args::CompleteArgs) -> WsResult<Outcome> {
+    let items = match args.kind.as_str() {
+        "groups" => crate::discovery::group_completions(ctx),
+        "kinds" => KINDS.iter().map(|k| (*k).to_string()).collect(),
+        _ => crate::discovery::target_completions(ctx),
+    };
+    Ok(Outcome::Completions(items))
 }

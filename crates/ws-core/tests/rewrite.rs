@@ -7,14 +7,199 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use ws_core::args::{
+    ChildAddArgs, ChildRmArgs, CreateArgs, DoctorArgs, InfoArgs, ListArgs, PathArgs, RmArgs,
+    StatusArgs, WorktreeAddArgs, WorktreeRmArgs,
+};
 use ws_core::context::Context;
 use ws_core::discovery::make_record;
-use ws_core::error::WsError;
-use ws_core::ops;
-use ws_core::removal::{child_remove, remove_workspace, worktree_remove};
-use ws_core::types::Kind;
-use ws_core::types::{ChildRmOutcome, RemovalOutcome};
-use ws_core::worktree::{worktree_add, WorktreeAddRequest};
+use ws_core::error::{WsError, WsResult};
+use ws_core::types::{
+    Check, Child, ChildRmOutcome, Kind, Outcome, RemovalOutcome, StatusRow, Workspace,
+};
+
+/// Test-local adapters presenting the pre-derive handler signatures, so
+/// behavioral call sites below stay unchanged while production handlers
+/// take typed args structs and return `Outcome`.
+pub struct WorktreeAddRequest {
+    pub branch: String,
+    pub repo: Option<String>,
+    pub base: Option<String>,
+    pub dest: Option<String>,
+    pub parent: Option<String>,
+}
+
+fn list_workspaces(
+    ctx: &Context,
+    group: Option<&str>,
+    kind: Option<&str>,
+) -> WsResult<Vec<Workspace>> {
+    let kind = match kind {
+        Some(k) => Some(Kind::parse_strict(k).ok_or_else(|| {
+            WsError::usage(format!(
+                "invalid kind '{k}' (expected: default, repo, worktree)"
+            ))
+        })?),
+        None => None,
+    };
+    match ws_core::ops::list_workspaces(
+        ctx,
+        &ListArgs {
+            group: group.map(str::to_owned),
+            kind,
+        },
+    )? {
+        Outcome::Workspaces(rows) => Ok(rows),
+        _ => unreachable!(),
+    }
+}
+
+fn info(ctx: &Context, target: Option<&str>) -> WsResult<Workspace> {
+    match ws_core::ops::info(
+        ctx,
+        &InfoArgs {
+            target: target.map(str::to_owned),
+        },
+    )? {
+        Outcome::Workspace(rec) => Ok(rec),
+        _ => unreachable!(),
+    }
+}
+
+fn resolve_path(ctx: &Context, target: Option<&str>) -> WsResult<PathBuf> {
+    match ws_core::ops::resolve_path(
+        ctx,
+        &PathArgs {
+            target: target.map(str::to_owned),
+            pick: false,
+        },
+    )? {
+        Outcome::Text(s) => Ok(PathBuf::from(s)),
+        _ => unreachable!(),
+    }
+}
+
+fn create_workspace(
+    ctx: &Context,
+    name_or_path: &str,
+    group: Option<&str>,
+    git_init: bool,
+) -> WsResult<Workspace> {
+    let args = CreateArgs {
+        name_or_path: name_or_path.to_owned(),
+        group: group.map(str::to_owned),
+        git: git_init,
+    };
+    match ws_core::ops::create_workspace(ctx, &args)? {
+        Outcome::Workspace(rec) => Ok(rec),
+        _ => unreachable!(),
+    }
+}
+
+fn child_add(ctx: &Context, target: &str, parent: Option<&str>, owned: bool) -> WsResult<Child> {
+    let args = ChildAddArgs {
+        target: target.to_owned(),
+        parent: parent.map(str::to_owned),
+        owned,
+    };
+    match ws_core::ops::child_add(ctx, &args)? {
+        Outcome::Child(child) => Ok(child),
+        _ => unreachable!(),
+    }
+}
+
+fn workspace_status(ctx: &Context, target: Option<&str>) -> WsResult<Vec<StatusRow>> {
+    match ws_core::ops::workspace_status(
+        ctx,
+        &StatusArgs {
+            target: target.map(str::to_owned),
+        },
+    )? {
+        Outcome::Statuses(rows) => Ok(rows),
+        _ => unreachable!(),
+    }
+}
+
+fn doctor(ctx: &Context) -> Vec<Check> {
+    match ws_core::ops::doctor(ctx, &DoctorArgs {}).unwrap() {
+        Outcome::Checks(checks) => checks,
+        _ => unreachable!(),
+    }
+}
+
+fn remove_workspace(
+    ctx: &Context,
+    target: Option<&str>,
+    recursive: bool,
+    force: bool,
+    dry_run: bool,
+) -> WsResult<RemovalOutcome> {
+    let target = target
+        .map(str::to_owned)
+        .unwrap_or_else(|| ctx.cwd.to_string_lossy().into_owned());
+    let args = RmArgs {
+        target,
+        recursive,
+        force,
+        dry_run,
+    };
+    match ws_core::removal::remove_workspace(ctx, &args)? {
+        Outcome::Removal(outcome) => Ok(outcome),
+        _ => unreachable!(),
+    }
+}
+
+fn worktree_remove(
+    ctx: &Context,
+    target: Option<&str>,
+    force: bool,
+    dry_run: bool,
+) -> WsResult<RemovalOutcome> {
+    let args = WorktreeRmArgs {
+        target: target.map(str::to_owned),
+        force,
+        dry_run,
+    };
+    match ws_core::removal::worktree_remove(ctx, &args)? {
+        Outcome::Removal(outcome) => Ok(outcome),
+        _ => unreachable!(),
+    }
+}
+
+fn child_remove(
+    ctx: &Context,
+    parent_target: Option<&str>,
+    reference: &str,
+    delete: bool,
+    force: bool,
+    dry_run: bool,
+) -> WsResult<ChildRmOutcome> {
+    let args = ChildRmArgs {
+        target: reference.to_owned(),
+        parent: parent_target.map(str::to_owned),
+        delete,
+        force,
+        dry_run,
+    };
+    match ws_core::removal::child_remove(ctx, &args)? {
+        Outcome::ChildRm(outcome) => Ok(outcome),
+        _ => unreachable!(),
+    }
+}
+
+fn worktree_add(ctx: &Context, req: WorktreeAddRequest) -> WsResult<Workspace> {
+    let args = WorktreeAddArgs {
+        branch: req.branch,
+        repo: req.repo,
+        base: req.base,
+        dest: req.dest,
+        parent: req.parent,
+    };
+    match ws_core::worktree::worktree_add(ctx, &args)? {
+        Outcome::Workspace(rec) => Ok(rec),
+        _ => unreachable!(),
+    }
+}
 
 struct Fixture {
     _tmp: tempfile::TempDir,
@@ -134,7 +319,7 @@ fn config_missing_selected_file_uses_defaults_without_fallthrough() {
     // the selected (missing) file means empty defaults, no fall-through.
     let mut ctx = fx.ctx.clone();
     ctx.config_path = fx.root.join("does-not-exist.toml");
-    let rows = ops::list_workspaces(&ctx, None, None).unwrap();
+    let rows = list_workspaces(&ctx, None, None).unwrap();
     assert!(
         rows.is_empty(),
         "missing selected config must yield defaults"
@@ -151,11 +336,11 @@ fn config_symlink_valid_then_dangling_is_invalid() {
     std::os::unix::fs::symlink(&target, &link).unwrap();
     let mut ctx = fx.ctx.clone();
     ctx.config_path = link.clone();
-    assert!(ops::list_workspaces(&ctx, None, None).is_ok());
+    assert!(list_workspaces(&ctx, None, None).is_ok());
     std::fs::remove_file(&target).unwrap();
-    let e = ops::list_workspaces(&ctx, None, None).unwrap_err();
+    let e = list_workspaces(&ctx, None, None).unwrap_err();
     assert_eq!(e.code, "invalid_config");
-    let checks = ops::doctor(&ctx);
+    let checks = doctor(&ctx);
     assert!(checks.iter().any(|c| c.check == "config" && !c.ok));
 }
 
@@ -169,7 +354,7 @@ fn alias_record_and_unlink_preview_leave_target_alone() {
     let alias = fx.work.join("editor");
     #[cfg(unix)]
     std::os::unix::fs::symlink(&src, &alias).unwrap();
-    let rec = ops::info(&fx.ctx, Some("work/editor")).unwrap();
+    let rec = info(&fx.ctx, Some("work/editor")).unwrap();
     assert_eq!(rec.name, "editor");
     assert_eq!(rec.entry, alias.to_string_lossy());
     assert_eq!(
@@ -210,7 +395,7 @@ fn two_aliases_one_row_but_bare_name_is_ambiguous() {
         std::os::unix::fs::symlink(&src, fx.work.join("one")).unwrap();
         std::os::unix::fs::symlink(&src, fx.work.join("two")).unwrap();
     }
-    let rows = ops::list_workspaces(&fx.ctx, None, None).unwrap();
+    let rows = list_workspaces(&fx.ctx, None, None).unwrap();
     // Both aliases and the real repo resolve to one canonical path: one row.
     let mine: Vec<_> = rows.iter().filter(|r| r.path.contains("real")).collect();
     assert_eq!(mine.len(), 1);
@@ -222,22 +407,22 @@ fn two_aliases_one_row_but_bare_name_is_ambiguous() {
         std::os::unix::fs::symlink(&src, fx.work.join("dup2")).unwrap();
         // rename trick: make bare name 'dup' match two entries in two groups is
         // covered by origin; here qualified names must resolve distinctly.
-        let a = ops::resolve_path(&fx.ctx, Some("work/dup")).unwrap();
-        let b = ops::resolve_path(&fx.ctx, Some("work/dup2")).unwrap();
+        let a = resolve_path(&fx.ctx, Some("work/dup")).unwrap();
+        let b = resolve_path(&fx.ctx, Some("work/dup2")).unwrap();
         assert_eq!(a, b);
-        assert_eq!(ops::info(&fx.ctx, Some("work/dup")).unwrap().name, "dup");
+        assert_eq!(info(&fx.ctx, Some("work/dup")).unwrap().name, "dup");
     }
 }
 
 #[test]
 fn create_duplicate_and_bad_group_name_fail() {
     let fx = Fixture::new();
-    ops::create_workspace(&fx.ctx, "proj", Some("work"), false).unwrap();
-    let e = ops::create_workspace(&fx.ctx, "proj", Some("work"), false).unwrap_err();
+    create_workspace(&fx.ctx, "proj", Some("work"), false).unwrap();
+    let e = create_workspace(&fx.ctx, "proj", Some("work"), false).unwrap_err();
     assert_eq!(e.code, "already_exists");
-    let e = ops::create_workspace(&fx.ctx, "a/b", Some("work"), false).unwrap_err();
+    let e = create_workspace(&fx.ctx, "a/b", Some("work"), false).unwrap_err();
     assert_eq!(e.code, "invalid_path");
-    let e = ops::create_workspace(&fx.ctx, "x", Some("nope"), false).unwrap_err();
+    let e = create_workspace(&fx.ctx, "x", Some("nope"), false).unwrap_err();
     assert_eq!(e.code, "not_found");
 }
 
@@ -251,7 +436,7 @@ fn malformed_manifest_list_keeps_row_info_fails() {
     let bad_dir = fx.work.join("bad");
     std::fs::create_dir_all(&bad_dir).unwrap();
     std::fs::write(bad_dir.join(".ws.toml"), "children = 42\n").unwrap();
-    let rows = ops::list_workspaces(&fx.ctx, None, None).unwrap();
+    let rows = list_workspaces(&fx.ctx, None, None).unwrap();
     let bad = rows
         .iter()
         .find(|r| r.name == "bad")
@@ -262,7 +447,7 @@ fn malformed_manifest_list_keeps_row_info_fails() {
         rows.iter().any(|r| r.name == "good"),
         "sibling stays visible"
     );
-    let e = ops::info(&fx.ctx, Some("work/bad")).unwrap_err();
+    let e = info(&fx.ctx, Some("work/bad")).unwrap_err();
     assert_eq!(e.code, "invalid_manifest");
     let _ = good;
 }
@@ -276,7 +461,7 @@ fn child_add_owned_reference_and_readd_updates() {
     std::fs::create_dir_all(&inner).unwrap();
     let ext = fx.make_repo("shared");
 
-    let c = ops::child_add(
+    let c = child_add(
         &fx.ctx,
         &inner.to_string_lossy(),
         Some(&parent.to_string_lossy()),
@@ -289,7 +474,7 @@ fn child_add_owned_reference_and_readd_updates() {
     assert!(text.contains("[[children]]"), "manifest:\n{text}");
 
     // Re-adding as a reference updates ownership without duplicating.
-    let c2 = ops::child_add(
+    let c2 = child_add(
         &fx.ctx,
         &inner.to_string_lossy(),
         Some(&parent.to_string_lossy()),
@@ -305,7 +490,7 @@ fn child_add_owned_reference_and_readd_updates() {
     );
 
     // External reference stores the absolute spelling.
-    let c3 = ops::child_add(
+    let c3 = child_add(
         &fx.ctx,
         &ext.to_string_lossy(),
         Some(&parent.to_string_lossy()),
@@ -314,7 +499,7 @@ fn child_add_owned_reference_and_readd_updates() {
     .unwrap();
     assert_eq!(c3.raw_path, ext.to_string_lossy());
 
-    let rec = ops::info(&fx.ctx, Some(&parent.to_string_lossy())).unwrap();
+    let rec = info(&fx.ctx, Some(&parent.to_string_lossy())).unwrap();
     assert_eq!(rec.children.unwrap().len(), 2);
 }
 
@@ -330,7 +515,7 @@ fn manifest_edits_preserve_unknown_fields() {
     .unwrap();
     let x = parent.join("x");
     std::fs::create_dir_all(&x).unwrap();
-    ops::child_add(
+    child_add(
         &fx.ctx,
         &x.to_string_lossy(),
         Some(&parent.to_string_lossy()),
@@ -350,7 +535,7 @@ fn owned_child_must_be_contained() {
     let parent = fx.work.join("task");
     std::fs::create_dir_all(&parent).unwrap();
     let outside = fx.make_repo("outside");
-    let e = ops::child_add(
+    let e = child_add(
         &fx.ctx,
         &outside.to_string_lossy(),
         Some(&parent.to_string_lossy()),
@@ -667,7 +852,7 @@ fn child_rm_detach_then_delete_owned() {
     assert!(wt.exists());
     assert!(!fx.manifest_text(&parent).contains("api"));
     // Re-register owned, then delete.
-    ops::child_add(
+    child_add(
         &fx.ctx,
         &wt.to_string_lossy(),
         Some(&parent.to_string_lossy()),
@@ -702,7 +887,7 @@ fn child_rm_delete_missing_owned_detaches_without_delete() {
     std::fs::create_dir_all(&parent).unwrap();
     let inner = parent.join("gone");
     std::fs::create_dir_all(&inner).unwrap();
-    ops::child_add(
+    child_add(
         &fx.ctx,
         &inner.to_string_lossy(),
         Some(&parent.to_string_lossy()),
@@ -762,13 +947,13 @@ fn status_plain_dirty_and_git_failure() {
     let fx = Fixture::new();
     let plain = fx.work.join("plain");
     std::fs::create_dir_all(&plain).unwrap();
-    let rows = ops::workspace_status(&fx.ctx, Some(&plain.to_string_lossy())).unwrap();
+    let rows = workspace_status(&fx.ctx, Some(&plain.to_string_lossy())).unwrap();
     assert_eq!(rows[0].dirty, Some(false));
     assert_eq!(rows[0].branch, None);
 
     let repo = fx.make_repo("api");
     std::fs::write(repo.join("file.txt"), "changed\n").unwrap();
-    let rows = ops::workspace_status(&fx.ctx, Some(&repo.to_string_lossy())).unwrap();
+    let rows = workspace_status(&fx.ctx, Some(&repo.to_string_lossy())).unwrap();
     assert_eq!(rows[0].dirty, Some(true));
     assert!(rows[0].changes.unwrap() >= 1);
     assert_eq!(rows[0].branch.as_deref(), Some("main"));
@@ -777,7 +962,7 @@ fn status_plain_dirty_and_git_failure() {
     let broken = fx.work.join("broken");
     std::fs::create_dir_all(&broken).unwrap();
     std::fs::write(broken.join(".git"), "garbage\n").unwrap();
-    let rows = ops::workspace_status(&fx.ctx, Some(&broken.to_string_lossy())).unwrap();
+    let rows = workspace_status(&fx.ctx, Some(&broken.to_string_lossy())).unwrap();
     assert_eq!(rows[0].kind, Kind::Worktree);
     assert!(
         rows[0].error.is_some(),
@@ -794,7 +979,7 @@ fn doctor_reports_invalid_config_but_runs() {
     let bad_cfg = fx.root.join("bad.toml");
     std::fs::write(&bad_cfg, "groups = 5\n").unwrap();
     ctx.config_path = bad_cfg;
-    let checks = ops::doctor(&ctx);
+    let checks = doctor(&ctx);
     assert!(checks.iter().any(|c| c.check == "config" && !c.ok));
     assert!(checks.iter().any(|c| c.check == "binary"));
 }
@@ -982,7 +1167,7 @@ fn status_missing_child_is_marked() {
     std::fs::create_dir_all(&parent).unwrap();
     let inner = parent.join("gone");
     std::fs::create_dir_all(&inner).unwrap();
-    ops::child_add(
+    child_add(
         &fx.ctx,
         &inner.to_string_lossy(),
         Some(&parent.to_string_lossy()),
@@ -990,7 +1175,7 @@ fn status_missing_child_is_marked() {
     )
     .unwrap();
     std::fs::remove_dir_all(&inner).unwrap();
-    let rows = ops::workspace_status(&fx.ctx, Some(&parent.to_string_lossy())).unwrap();
+    let rows = workspace_status(&fx.ctx, Some(&parent.to_string_lossy())).unwrap();
     let child = rows.iter().find(|r| r.role == "child").unwrap();
     assert!(child.missing);
     assert_eq!(child.kind, Kind::Missing);
@@ -1027,6 +1212,6 @@ fn writer_lock_blocks_until_released() {
 #[test]
 fn err_code_helper_sanity() {
     let fx = Fixture::new();
-    let e = ops::info(&fx.ctx, Some("work/ghost"));
+    let e = info(&fx.ctx, Some("work/ghost"));
     assert_eq!(err_code(&e), "not_found");
 }

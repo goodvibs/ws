@@ -1,6 +1,8 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/ws-derive",
+    "crates/ws-gen",
     "crates/ws-core",
     "crates/ws-cli",
     "crates/ws-nu",

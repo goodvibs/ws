@@ -2,6 +2,7 @@
 //! needed, register/checkout via Git, copy includes, and publish the owned
 //! child registration last. Failures clean up only this run's resources.
 
+use crate::args::WorktreeAddArgs;
 use crate::context::Context;
 use crate::discovery::{make_record, resolve_target, select_target};
 use crate::error::{Candidate, WsError, WsResult};
@@ -9,17 +10,9 @@ use crate::git;
 use crate::includes;
 use crate::manifest;
 use crate::paths;
-use crate::types::Workspace;
+use crate::types::{Outcome, Workspace};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-
-pub struct WorktreeAddRequest {
-    pub branch: String,
-    pub repo: Option<String>,
-    pub base: Option<String>,
-    pub dest: Option<String>,
-    pub parent: Option<String>,
-}
 
 fn slugify(branch: &str) -> String {
     let mut out = String::new();
@@ -236,8 +229,8 @@ fn cleanup_partial(
     Ok(())
 }
 
-pub fn worktree_add(ctx: &Context, req: WorktreeAddRequest) -> WsResult<Workspace> {
-    let branch = req.branch.clone();
+pub fn worktree_add(ctx: &Context, args: &WorktreeAddArgs) -> WsResult<Outcome> {
+    let branch = args.branch.clone();
     if branch.trim().is_empty() {
         return Err(WsError::invalid_path("branch name cannot be empty"));
     }
@@ -246,16 +239,16 @@ pub fn worktree_add(ctx: &Context, req: WorktreeAddRequest) -> WsResult<Workspac
             "invalid git branch name: {branch}"
         )));
     }
-    if req.dest.is_some() && req.parent.is_some() {
+    if args.dest.is_some() && args.parent.is_some() {
         return Err(WsError::usage("cannot specify both --dest and --parent"));
     }
-    if let Some(b) = &req.base {
+    if let Some(b) = &args.base {
         if b.trim().is_empty() || b.starts_with('-') {
             return Err(WsError::invalid_path(format!("invalid git base: {b}")));
         }
     }
 
-    let (cfg, repo_sel) = resolve_target(ctx, req.repo.as_deref(), false)?;
+    let (cfg, repo_sel) = resolve_target(ctx, args.repo.as_deref(), false)?;
     let repo_selected = repo_sel.canonical_required()?;
     let main = git::resolve_main_repo(&repo_selected)?;
 
@@ -301,7 +294,7 @@ pub fn worktree_add(ctx: &Context, req: WorktreeAddRequest) -> WsResult<Workspac
         Some(r) => git::has_ref(&main, r)?,
         None => false,
     };
-    if req.base.is_some() && (local || on_remote) {
+    if args.base.is_some() && (local || on_remote) {
         return Err(WsError::already_exists(format!(
             "cannot use --base when branch '{branch}' already exists"
         )));
@@ -311,7 +304,7 @@ pub fn worktree_add(ctx: &Context, req: WorktreeAddRequest) -> WsResult<Workspac
     // resolved in the selected checkout, not the main one).
     let start_oid: Option<String> = if local {
         None
-    } else if let Some(b) = &req.base {
+    } else if let Some(b) = &args.base {
         Some(git::rev_parse_commit(&main, b)?)
     } else if on_remote {
         Some(git::rev_parse_commit(&main, remote_ref.as_ref().unwrap())?)
@@ -320,14 +313,14 @@ pub fn worktree_add(ctx: &Context, req: WorktreeAddRequest) -> WsResult<Workspac
     };
 
     let main_name = paths::base_name(&main)?;
-    let parent_canonical: Option<PathBuf> = match &req.parent {
+    let parent_canonical: Option<PathBuf> = match &args.parent {
         Some(p) => {
             let sel = select_target(ctx, &cfg, Some(p), false)?;
             Some(sel.canonical_required()?)
         }
         None => None,
     };
-    let candidate_lexical: PathBuf = if let Some(d) = &req.dest {
+    let candidate_lexical: PathBuf = if let Some(d) = &args.dest {
         paths::absolutize_lexical(&paths::expand_tilde(d, &ctx.home), &ctx.cwd)
     } else if let Some(parent) = &parent_canonical {
         parent.join(&main_name)
@@ -456,7 +449,7 @@ pub fn worktree_add(ctx: &Context, req: WorktreeAddRequest) -> WsResult<Workspac
     })();
 
     match attempt {
-        Ok(rec) => Ok(rec),
+        Ok(rec) => Ok(Outcome::Workspace(rec)),
         Err(err) => {
             let cleanup_result: WsResult<()> = (|| {
                 if registering {

@@ -376,6 +376,51 @@ pub fn make_record(
     })
 }
 
+/// All completable target spellings: `group/name` for every discovered
+/// entry, plus the bare name when it is unique across groups.
+pub fn target_completions(ctx: &Context) -> Vec<String> {
+    let Ok(cfg) = crate::config::load_config(ctx) else {
+        return Vec::new();
+    };
+    let Ok(all) = entries(ctx, &cfg, None) else {
+        return Vec::new();
+    };
+    let dirs: Vec<_> = all
+        .into_iter()
+        .filter(|e| {
+            std::fs::canonicalize(&e.entry)
+                .map(|c| c.is_dir())
+                .unwrap_or(false)
+        })
+        .collect();
+    let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for e in &dirs {
+        *counts.entry(e.name.clone()).or_default() += 1;
+    }
+    let mut out: Vec<String> = Vec::new();
+    for e in &dirs {
+        if let Some(g) = &e.group {
+            out.push(format!("{g}/{}", e.name));
+        }
+        if counts.get(&e.name).cloned().unwrap_or(0) == 1 {
+            out.push(e.name.clone());
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Configured group names, sorted (completion source for `--group`).
+pub fn group_completions(ctx: &Context) -> Vec<String> {
+    let Ok(cfg) = crate::config::load_config(ctx) else {
+        return Vec::new();
+    };
+    let mut names = cfg.group_names();
+    names.sort();
+    names
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

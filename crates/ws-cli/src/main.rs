@@ -2,57 +2,18 @@
 //! calls `ws-core`, and renders results. Ordinary commands never probe Rex,
 //! require Nushell, or create a session registry.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use ws_core::context::Context;
 use ws_core::error::{WsError, WsResult};
-use ws_core::ops;
-use ws_core::removal;
-use ws_core::types::{ChildRmOutcome, RemovalOutcome};
-use ws_core::worktree::{worktree_add, WorktreeAddRequest};
+use ws_core::parse::{parse_args, WsArgs};
+use ws_core::types::{ChildRmOutcome, Outcome, RemovalOutcome};
 
 fn usage() -> String {
     ws_core::command_spec::usage_text()
-}
-
-struct Parsed {
-    positionals: Vec<String>,
-    values: HashMap<String, String>,
-    switches: HashSet<String>,
-}
-
-impl Parsed {
-    fn get(&self, name: &str) -> Option<&str> {
-        self.values.get(name).map(|s| s.as_str())
-    }
-    fn has(&self, name: &str) -> bool {
-        self.switches.contains(name)
-    }
-    fn exactly(&self, n: usize, what: &str) -> WsResult<()> {
-        if self.positionals.len() != n {
-            return Err(WsError::usage(format!(
-                "expected {what}, got {} positional argument(s)",
-                self.positionals.len()
-            )));
-        }
-        Ok(())
-    }
-    fn at_most_one(&self, what: &str) -> WsResult<()> {
-        if self.positionals.len() > 1 {
-            return Err(WsError::usage(format!("expected at most one {what}")));
-        }
-        Ok(())
-    }
-    fn one(&self, what: &str) -> WsResult<&str> {
-        self.exactly(1, what)?;
-        Ok(&self.positionals[0])
-    }
-    fn optional(&self) -> Option<&str> {
-        self.positionals.first().map(|s| s.as_str())
-    }
 }
 
 /// Parse flags per `spec`: (long name, short char, takes_value).
@@ -65,81 +26,6 @@ fn spec_for(name: &str) -> Vec<(&'static str, Option<char>, bool)> {
         .parse_spec()
 }
 
-fn parse_args(args: &[String], spec: &[(&str, Option<char>, bool)]) -> WsResult<Parsed> {
-    let by_long: HashMap<&str, (Option<char>, bool)> =
-        spec.iter().map(|(l, s, v)| (*l, (*s, *v))).collect();
-    let by_short: HashMap<char, (&str, bool)> = spec
-        .iter()
-        .filter_map(|(l, s, v)| s.map(|c| (c, (*l, *v))))
-        .collect();
-    let mut out = Parsed {
-        positionals: Vec::new(),
-        values: HashMap::new(),
-        switches: HashSet::new(),
-    };
-    // Values arrive as OsString; argv came from env::args (valid UTF-8), but
-    // stay lossy-safe rather than panicking.
-    let to_string = |v: std::ffi::OsString| -> String {
-        v.into_string()
-            .unwrap_or_else(|os| os.to_string_lossy().into_owned())
-    };
-    // from_args (not from_iter): our slice excludes the binary name already.
-    let mut parser = lexopt::Parser::from_args(args.iter().map(std::ffi::OsString::from));
-    // An attached value on a flag (`--git=x`, `-f=x`) surfaces from lexopt as
-    // UnexpectedValue on the following next(); translate it to our diagnostic.
-    let translate = |e: lexopt::Error| match e {
-        lexopt::Error::UnexpectedValue { option, .. } => {
-            WsError::usage(format!("option {option} does not take a value"))
-        }
-        other => WsError::usage(other.to_string()),
-    };
-    while let Some(arg) = parser.next().map_err(translate)? {
-        match arg {
-            lexopt::Arg::Value(v) => out.positionals.push(to_string(v)),
-            lexopt::Arg::Long(name) => {
-                // Copy out before parser.value() (the &str borrows the parser).
-                let name = name.to_owned();
-                let Some(&(_, takes_value)) = by_long.get(name.as_str()) else {
-                    return Err(WsError::usage(format!("unknown option: --{name}")));
-                };
-                if takes_value {
-                    let value = parser
-                        .value()
-                        .map_err(|_| WsError::usage(format!("option --{name} requires a value")))?;
-                    if out
-                        .values
-                        .insert(name.to_string(), to_string(value))
-                        .is_some()
-                    {
-                        return Err(WsError::usage(format!("option --{name} given twice")));
-                    }
-                } else {
-                    out.switches.insert(name.to_string());
-                }
-            }
-            lexopt::Arg::Short(c) => {
-                let Some(&(name, takes_value)) = by_short.get(&c) else {
-                    return Err(WsError::usage(format!("unknown option: -{c}")));
-                };
-                if takes_value {
-                    let value = parser
-                        .value()
-                        .map_err(|_| WsError::usage(format!("option -{c} requires a value")))?;
-                    if out
-                        .values
-                        .insert(name.to_string(), to_string(value))
-                        .is_some()
-                    {
-                        return Err(WsError::usage(format!("option --{name} given twice")));
-                    }
-                } else {
-                    out.switches.insert(name.to_string());
-                }
-            }
-        }
-    }
-    Ok(out)
-}
 fn print_json<T: serde::Serialize>(value: &T) {
     let mut s = serde_json::to_string(value).unwrap_or_else(|_| "null".to_string());
     s.push('\n');
@@ -184,7 +70,16 @@ fn pick_interactive(ctx: &Context) -> WsResult<String> {
     if !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) {
         return Err(WsError::usage("picker requires an interactive terminal"));
     }
-    let rows = ops::list_workspaces(ctx, None, None)?;
+    let rows = match ws_core::ops::list_workspaces(
+        ctx,
+        &ws_core::args::ListArgs {
+            group: None,
+            kind: None,
+        },
+    )? {
+        Outcome::Workspaces(rows) => rows,
+        _ => unreachable!(),
+    };
     if rows.is_empty() {
         return Err(WsError::not_found(
             "no workspaces discovered from configured groups or pins",
@@ -323,16 +218,68 @@ fn run() -> Result<i32, (WsError, bool)> {
             $e.map_err(err)?
         };
     }
-    match cmd.as_str() {
-        "list" => {
-            let p = map_err!(parse_args(rest, &spec_for("list")));
-            p.exactly(0, "arguments").map_err(err)?;
-            let rows = map_err!(ops::list_workspaces(&ctx, p.get("group"), p.get("kind")));
-            if p.has("json") {
-                print_json(&rows);
+    // Resolve group subcommands (`child add`, `worktree rm`, ...) to their
+    // registered names. `rex` keeps its bespoke handler in this binary.
+    let (name, args): (String, &[String]) = match cmd.as_str() {
+        "child" | "worktree" => {
+            let Some(sub) = rest.first() else {
+                return Err(err(WsError::usage(format!("usage: ws {cmd} add|rm ..."))));
+            };
+            if !matches!(sub.as_str(), "add" | "rm") {
+                let suggestion = ws_core::command_spec::suggest_from(sub, &["add", "rm"])
+                    .map(|s| format!(" (did you mean '{s}'?)"))
+                    .unwrap_or_default();
+                return Err(err(WsError::usage(format!(
+                    "unknown {cmd} command: {sub}{suggestion}"
+                ))));
+            }
+            (format!("{cmd} {sub}"), &rest[1..])
+        }
+        "rex" => return rex::run(&ctx, rest, json_requested),
+        _ => (cmd.clone(), rest),
+    };
+    let Some(entry) = ws_core::args::DISPATCH
+        .iter()
+        .find(|d| d.name == name && ws_core::command_spec::find(&name).is_some_and(|c| c.cli))
+    else {
+        let suggestion = ws_core::command_spec::suggest_command(&name)
+            .map(|s| format!("\ndid you mean '{s}'?\n"))
+            .unwrap_or_default();
+        return Err(err(WsError::usage(format!(
+            "unknown command: {name}\n{suggestion}\n{}",
+            usage()
+        ))));
+    };
+    let p = map_err!(ws_core::parse::parse_args(args, &spec_for(&name)));
+    // `path --pick` is terminal UI owned by this binary, not the core.
+    if name == "path" {
+        let a = ws_core::args::PathArgs::from_parsed(&p).map_err(err)?;
+        if a.pick && a.target.is_some() {
+            return Err(err(WsError::usage(
+                "target and picker are mutually exclusive",
+            )));
+        }
+        if a.pick {
+            let picked = pick_interactive(&ctx).map_err(err)?;
+            println!("{picked}");
+            return Ok(0);
+        }
+    }
+    let outcome = map_err!((entry.run)(&ctx, &p));
+    render(&outcome, p.has("json"));
+    Ok(0)
+}
+
+/// Render one erased handler outcome: one JSON value with `--json`,
+/// otherwise the command's human-readable text form.
+fn render(outcome: &Outcome, json: bool) {
+    match outcome {
+        Outcome::Workspaces(rows) => {
+            if json {
+                print_json(rows);
             } else {
                 println!("{:<20} {:<12} {:<10} PATH", "NAME", "GROUP", "KIND");
-                for r in &rows {
+                for r in rows {
                     println!(
                         "{:<20} {:<12} {:<10} {}",
                         r.name,
@@ -343,12 +290,9 @@ fn run() -> Result<i32, (WsError, bool)> {
                 }
             }
         }
-        "info" => {
-            let p = map_err!(parse_args(rest, &spec_for("info")));
-            p.at_most_one("target").map_err(err)?;
-            let rec = map_err!(ops::info(&ctx, p.optional()));
-            if p.has("json") {
-                print_json(&rec);
+        Outcome::Workspace(rec) => {
+            if json {
+                print_json(rec);
             } else {
                 println!("name: {}", rec.name);
                 println!("entry: {}", rec.entry);
@@ -380,73 +324,15 @@ fn run() -> Result<i32, (WsError, bool)> {
                 }
             }
         }
-        "path" => {
-            let p = map_err!(parse_args(rest, &spec_for("path")));
-            p.at_most_one("target").map_err(err)?;
-            if p.has("pick") && p.optional().is_some() {
-                return Err(err(WsError::usage(
-                    "target and picker are mutually exclusive",
-                )));
-            }
-            let path = if p.has("pick") {
-                pick_interactive(&ctx).map_err(err)?
+        Outcome::Child(child) => {
+            emit_json_or(child.clone(), json, |c| println!("{}", c.path));
+        }
+        Outcome::Text(text) => println!("{text}"),
+        Outcome::Statuses(rows) => {
+            if json {
+                print_json(rows);
             } else {
-                map_err!(ops::resolve_path(&ctx, p.optional()))
-                    .to_string_lossy()
-                    .into_owned()
-            };
-            println!("{path}");
-        }
-        "create" => {
-            let p = map_err!(parse_args(rest, &spec_for("create")));
-            let name = p.one("NAME_OR_PATH").map_err(err)?.to_string();
-            let rec = map_err!(ops::create_workspace(
-                &ctx,
-                &name,
-                p.get("group"),
-                p.has("git")
-            ));
-            emit_json_or(rec, p.has("json"), |r| println!("{}", r.path));
-        }
-        "child" => {
-            return run_child(&ctx, rest, json_requested);
-        }
-        "worktree" => {
-            return run_worktree(&ctx, rest, json_requested);
-        }
-        "rm" => {
-            let p = map_err!(parse_args(rest, &spec_for("rm")));
-            let target = if p.positionals.is_empty() {
-                return Err(err(WsError::usage(
-                    "rm requires a target; name it explicitly",
-                )));
-            } else {
-                p.one("TARGET").map_err(err)?.to_string()
-            };
-            let outcome = map_err!(removal::remove_workspace(
-                &ctx,
-                Some(&target),
-                p.has("recursive"),
-                p.has("force"),
-                p.has("dry-run")
-            ));
-            if p.has("json") {
-                match &outcome {
-                    RemovalOutcome::Preview(pr) => print_json(pr),
-                    RemovalOutcome::Done(r) => print_json(r),
-                }
-            } else {
-                print_removal(&outcome);
-            }
-        }
-        "status" => {
-            let p = map_err!(parse_args(rest, &spec_for("status")));
-            p.at_most_one("target").map_err(err)?;
-            let rows = map_err!(ops::workspace_status(&ctx, p.optional()));
-            if p.has("json") {
-                print_json(&rows);
-            } else {
-                for r in &rows {
+                for r in rows {
                     let dirty = match r.dirty {
                         Some(true) => "dirty",
                         Some(false) => "clean",
@@ -466,14 +352,11 @@ fn run() -> Result<i32, (WsError, bool)> {
                 }
             }
         }
-        "doctor" => {
-            let p = map_err!(parse_args(rest, &spec_for("doctor")));
-            p.exactly(0, "arguments").map_err(err)?;
-            let checks = ops::doctor(&ctx);
-            if p.has("json") {
-                print_json(&checks);
+        Outcome::Checks(checks) => {
+            if json {
+                print_json(checks);
             } else {
-                for c in &checks {
+                for c in checks {
                     println!(
                         "{} {} {}: {}",
                         if c.ok { "ok" } else { "FAIL" },
@@ -484,54 +367,24 @@ fn run() -> Result<i32, (WsError, bool)> {
                 }
             }
         }
-        "rex" => {
-            return rex::run(&ctx, rest, json_requested);
+        Outcome::Removal(outcome) => {
+            if json {
+                match outcome {
+                    RemovalOutcome::Preview(pr) => print_json(pr),
+                    RemovalOutcome::Done(r) => print_json(r),
+                }
+            } else {
+                print_removal(outcome);
+            }
         }
-        other => {
-            let suggestion = ws_core::command_spec::suggest_command(other)
-                .map(|s| format!("\ndid you mean '{s}'?\n"))
-                .unwrap_or_default();
-            return Err(err(WsError::usage(format!(
-                "unknown command: {other}\n{suggestion}\n{}",
-                usage()
-            ))));
-        }
-    }
-    Ok(0)
-}
-
-fn run_child(ctx: &Context, rest: &[String], json_requested: bool) -> Result<i32, (WsError, bool)> {
-    let err = |e: WsError| (e, json_requested);
-    if rest.is_empty() {
-        return Err(err(WsError::usage("usage: ws child add|rm ...")));
-    }
-    match rest[0].as_str() {
-        "add" => {
-            let p = parse_args(&rest[1..], &spec_for("child add")).map_err(err)?;
-            let target = p.one("TARGET").map_err(err)?.to_string();
-            let child =
-                ops::child_add(ctx, &target, p.get("parent"), p.has("owned")).map_err(err)?;
-            emit_json_or(child, p.has("json"), |c| println!("{}", c.path));
-        }
-        "rm" => {
-            let p = parse_args(&rest[1..], &spec_for("child rm")).map_err(err)?;
-            let target = p.one("CHILD").map_err(err)?.to_string();
-            let outcome = removal::child_remove(
-                ctx,
-                p.get("parent"),
-                &target,
-                p.has("delete"),
-                p.has("force"),
-                p.has("dry-run"),
-            )
-            .map_err(err)?;
-            if p.has("json") {
-                match &outcome {
+        Outcome::ChildRm(outcome) => {
+            if json {
+                match outcome {
                     ChildRmOutcome::Preview(pr) => print_json(pr),
                     ChildRmOutcome::Done(r) => print_json(r),
                 }
             } else {
-                match &outcome {
+                match outcome {
                     ChildRmOutcome::Preview(pr) => print_preview(pr, true),
                     ChildRmOutcome::Done(r) => {
                         println!("{}", r.child.path);
@@ -540,69 +393,9 @@ fn run_child(ctx: &Context, rest: &[String], json_requested: bool) -> Result<i32
                 }
             }
         }
-        other => {
-            let suggestion = ws_core::command_spec::suggest_from(other, &["add", "rm"])
-                .map(|s| format!(" (did you mean '{s}'?)"))
-                .unwrap_or_default();
-            return Err(err(WsError::usage(format!(
-                "unknown child command: {other}{suggestion}"
-            ))));
-        }
+        // Nushell-only command; never reached through the CLI table.
+        Outcome::Completions(_) => {}
     }
-    Ok(0)
-}
-
-fn run_worktree(
-    ctx: &Context,
-    rest: &[String],
-    json_requested: bool,
-) -> Result<i32, (WsError, bool)> {
-    let err = |e: WsError| (e, json_requested);
-    if rest.is_empty() {
-        return Err(err(WsError::usage("usage: ws worktree add|rm ...")));
-    }
-    match rest[0].as_str() {
-        "add" => {
-            let p = parse_args(&rest[1..], &spec_for("worktree add")).map_err(err)?;
-            let branch = p.one("BRANCH").map_err(err)?.to_string();
-            let rec = worktree_add(
-                ctx,
-                WorktreeAddRequest {
-                    branch,
-                    repo: p.get("repo").map(|s| s.to_string()),
-                    base: p.get("base").map(|s| s.to_string()),
-                    dest: p.get("dest").map(|s| s.to_string()),
-                    parent: p.get("parent").map(|s| s.to_string()),
-                },
-            )
-            .map_err(err)?;
-            emit_json_or(rec, p.has("json"), |r| println!("{}", r.path));
-        }
-        "rm" => {
-            let p = parse_args(&rest[1..], &spec_for("worktree rm")).map_err(err)?;
-            p.at_most_one("target").map_err(err)?;
-            let outcome =
-                removal::worktree_remove(ctx, p.optional(), p.has("force"), p.has("dry-run"))
-                    .map_err(err)?;
-            if p.has("json") {
-                match &outcome {
-                    RemovalOutcome::Preview(pr) => print_json(pr),
-                    RemovalOutcome::Done(r) => print_json(r),
-                }
-            } else {
-                print_removal(&outcome);
-            }
-        }
-        other => {
-            let suggestion = ws_core::command_spec::suggest_from(other, &["add", "rm"])
-                .map(|s| format!(" (did you mean '{s}'?)"))
-                .unwrap_or_default();
-            return Err(err(WsError::usage(format!(
-                "unknown worktree command: {other}{suggestion}"
-            ))));
-        }
-    }
-    Ok(0)
 }
 
 mod rex {

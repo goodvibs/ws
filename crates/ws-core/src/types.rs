@@ -35,6 +35,17 @@ impl Kind {
         }
     }
 
+    /// Strict parse for user-supplied kind filters: only the listable
+    /// kinds are accepted (the same set `ops::KINDS` advertises).
+    pub fn parse_strict(s: &str) -> Option<Kind> {
+        match s {
+            "default" => Some(Kind::Default),
+            "repo" => Some(Kind::Repo),
+            "worktree" => Some(Kind::Worktree),
+            _ => None,
+        }
+    }
+
     /// A real Git checkout (main repo or linked worktree).
     pub fn is_checkout(&self) -> bool {
         matches!(self, Kind::Repo | Kind::Worktree)
@@ -187,6 +198,24 @@ pub enum RemovalOutcome {
 pub enum ChildRmOutcome {
     Preview(Preview),
     Done(ChildRmResult),
+}
+
+/// The erased result of any command handler, rendered generically by each
+/// front door (CLI text/JSON, Nushell values). Handlers return this so
+/// dispatch needs no per-command return-type plumbing.
+#[derive(Debug)]
+pub enum Outcome {
+    Workspaces(Vec<Workspace>),
+    Workspace(Workspace),
+    Child(Child),
+    /// A single plain string (`path` command; rendered bare on the CLI).
+    Text(String),
+    Statuses(Vec<StatusRow>),
+    Checks(Vec<Check>),
+    Removal(RemovalOutcome),
+    ChildRm(ChildRmOutcome),
+    /// Completion candidates (`complete` command, Nushell only).
+    Completions(Vec<String>),
 }
 
 #[cfg(test)]
