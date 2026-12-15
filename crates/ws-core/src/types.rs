@@ -89,6 +89,80 @@ where
     }
 }
 
+/// One displayable value of a [`Workspace`], erased for table-driven
+/// rendering: the CLI record loop and the Nushell record builder both
+/// iterate [`WORKSPACE_FIELDS`] instead of hand-maintaining the field
+/// list. (`Child`/`StatusRow`/`Check` need no table — their consumers
+/// already derive from the serde shapes.)
+pub enum FieldValue {
+    Text(String),
+    DateTime(Option<time::OffsetDateTime>),
+    Children(Option<Vec<Child>>),
+    Nothing,
+}
+
+/// One `Workspace` display field: stable name plus typed getter.
+pub struct DisplayField {
+    pub name: &'static str,
+    pub get: fn(&Workspace) -> FieldValue,
+}
+
+/// The `Workspace` field list, in display/serialization order — the one
+/// list both front doors render from.
+pub static WORKSPACE_FIELDS: &[DisplayField] = &[
+    DisplayField {
+        name: "name",
+        get: |w| FieldValue::Text(w.name.clone()),
+    },
+    DisplayField {
+        name: "entry",
+        get: |w| FieldValue::Text(w.entry.clone()),
+    },
+    DisplayField {
+        name: "path",
+        get: |w| FieldValue::Text(w.path.clone()),
+    },
+    DisplayField {
+        name: "group",
+        get: |w| {
+            w.group
+                .clone()
+                .map_or(FieldValue::Nothing, FieldValue::Text)
+        },
+    },
+    DisplayField {
+        name: "kind",
+        get: |w| FieldValue::Text(w.kind.as_str().to_string()),
+    },
+    DisplayField {
+        name: "modified",
+        get: |w| FieldValue::DateTime(w.modified),
+    },
+    DisplayField {
+        name: "children",
+        get: |w| FieldValue::Children(w.children.clone()),
+    },
+    DisplayField {
+        name: "manifest_error",
+        get: |w| {
+            w.manifest_error
+                .clone()
+                .map_or(FieldValue::Nothing, FieldValue::Text)
+        },
+    },
+];
+
+impl Workspace {
+    /// Display value of one named field (`Nothing` for unknown names).
+    pub fn field_value(&self, name: &str) -> FieldValue {
+        WORKSPACE_FIELDS
+            .iter()
+            .find(|f| f.name == name)
+            .map(|f| (f.get)(self))
+            .unwrap_or(FieldValue::Nothing)
+    }
+}
+
 /// A child registration from a parent workspace's `.ws.toml`, resolved.
 #[derive(Debug, Clone, Serialize)]
 pub struct Child {
@@ -241,5 +315,45 @@ mod tests {
         assert_eq!(Kind::parse("bogus"), Kind::Default);
         assert!(Kind::Repo.is_checkout());
         assert!(!Kind::Default.is_checkout());
+    }
+
+    #[test]
+    fn workspace_display_table_is_the_single_field_list() {
+        let names: Vec<&str> = WORKSPACE_FIELDS.iter().map(|f| f.name).collect();
+        assert_eq!(
+            names,
+            [
+                "name",
+                "entry",
+                "path",
+                "group",
+                "kind",
+                "modified",
+                "children",
+                "manifest_error"
+            ]
+        );
+        let w = Workspace {
+            name: "demo".into(),
+            entry: "demo".into(),
+            path: "/tmp/demo".into(),
+            group: None,
+            kind: Kind::Repo,
+            modified: None,
+            children: None,
+            manifest_error: Some("bad manifest".into()),
+        };
+        assert!(matches!(w.field_value("group"), FieldValue::Nothing));
+        assert!(matches!(w.field_value("name"), FieldValue::Text(ref s) if s == "demo"));
+        assert!(matches!(w.field_value("kind"), FieldValue::Text(ref s) if s == "repo"));
+        assert!(matches!(
+            w.field_value("modified"),
+            FieldValue::DateTime(None)
+        ));
+        assert!(matches!(
+            w.field_value("manifest_error"),
+            FieldValue::Text(ref s) if s == "bad manifest"
+        ));
+        assert!(matches!(w.field_value("bogus"), FieldValue::Nothing));
     }
 }

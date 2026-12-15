@@ -149,40 +149,33 @@ fn json_to_value(v: &serde_json::Value, span: Span) -> Value {
     }
 }
 
-/// Typed conversion for `Workspace`: `modified` becomes a native Nu
-/// datetime from the core datetime type, never by field-name inspection.
+/// Typed conversion for `Workspace` by iterating the core display
+/// table: `modified` becomes a native Nu datetime from the core
+/// datetime type (the one hand-written conversion seam); children keep
+/// the generic serde conversion (`Child` has no table).
 fn workspace_value(w: &Workspace, span: Span) -> Value {
-    let string_or_nothing = |o: &Option<String>| -> Value {
-        match o {
-            Some(s) => Value::string(s.clone(), span),
-            None => Value::nothing(span),
-        }
-    };
-    let modified = match w.modified {
-        Some(dt) => match chrono::DateTime::from_timestamp(dt.unix_timestamp(), dt.nanosecond()) {
-            Some(d) => Value::date(d.fixed_offset(), span),
-            None => Value::nothing(span),
-        },
-        None => Value::nothing(span),
-    };
-    let children = match &w.children {
-        Some(list) => Value::list(
-            list.iter()
-                .map(|c| to_value(c, span).unwrap_or_else(|_| Value::nothing(span)))
-                .collect(),
-            span,
-        ),
-        None => Value::nothing(span),
-    };
     let mut rec = Record::new();
-    rec.push("name", Value::string(w.name.clone(), span));
-    rec.push("entry", Value::string(w.entry.clone(), span));
-    rec.push("path", Value::string(w.path.clone(), span));
-    rec.push("group", string_or_nothing(&w.group));
-    rec.push("kind", Value::string(w.kind.as_str(), span));
-    rec.push("modified", modified);
-    rec.push("children", children);
-    rec.push("manifest_error", string_or_nothing(&w.manifest_error));
+    for f in ws_core::types::WORKSPACE_FIELDS {
+        let value = match (f.get)(w) {
+            ws_core::types::FieldValue::Text(s) => Value::string(s, span),
+            ws_core::types::FieldValue::Nothing => Value::nothing(span),
+            ws_core::types::FieldValue::DateTime(Some(dt)) => {
+                match chrono::DateTime::from_timestamp(dt.unix_timestamp(), dt.nanosecond()) {
+                    Some(d) => Value::date(d.fixed_offset(), span),
+                    None => Value::nothing(span),
+                }
+            }
+            ws_core::types::FieldValue::DateTime(None) => Value::nothing(span),
+            ws_core::types::FieldValue::Children(Some(list)) => Value::list(
+                list.iter()
+                    .map(|c| to_value(c, span).unwrap_or_else(|_| Value::nothing(span)))
+                    .collect(),
+                span,
+            ),
+            ws_core::types::FieldValue::Children(None) => Value::nothing(span),
+        };
+        rec.push(f.name, value);
+    }
     Value::record(rec, span)
 }
 

@@ -8,7 +8,7 @@ use std::process::ExitCode;
 use ws_core::context::Context;
 use ws_core::error::{WsError, WsResult};
 use ws_core::parse::{parse_args, WsArgs};
-use ws_core::types::{ChildRmOutcome, Outcome, RemovalOutcome};
+use ws_core::types::{ChildRmOutcome, FieldValue, Outcome, RemovalOutcome};
 
 fn usage() -> String {
     ws_core::command_spec::usage_text()
@@ -262,14 +262,20 @@ fn render(outcome: &Outcome, json: bool) {
             if json {
                 print_json(rows);
             } else {
+                // Column choice/widths are CLI presentation; cell values
+                // come from the single core field table.
+                let cell = |r: &ws_core::types::Workspace, name: &str| match r.field_value(name) {
+                    FieldValue::Text(s) => s,
+                    _ => "-".to_string(),
+                };
                 println!("{:<20} {:<12} {:<10} PATH", "NAME", "GROUP", "KIND");
                 for r in rows {
                     println!(
                         "{:<20} {:<12} {:<10} {}",
-                        r.name,
-                        r.group.as_deref().unwrap_or("-"),
-                        r.kind,
-                        r.path
+                        cell(r, "name"),
+                        cell(r, "group"),
+                        cell(r, "kind"),
+                        cell(r, "path")
                     );
                 }
             }
@@ -278,33 +284,47 @@ fn render(outcome: &Outcome, json: bool) {
             if json {
                 print_json(rec);
             } else {
-                println!("name: {}", rec.name);
-                println!("entry: {}", rec.entry);
-                println!("path: {}", rec.path);
-                println!("group: {}", rec.group.as_deref().unwrap_or("-"));
-                println!("kind: {}", rec.kind);
-                if let Some(m) = &rec.modified {
-                    println!("modified: {}", ws_core::paths::format_rfc3339(*m));
-                }
-                match (&rec.children, &rec.manifest_error) {
-                    (Some(children), _) => {
-                        if children.is_empty() {
-                            println!("children: (none)");
-                        } else {
-                            println!("children:");
-                            for c in children {
-                                println!(
-                                    "  - {} ({}{}) {}",
-                                    c.name,
-                                    c.kind,
-                                    if c.owned { ", owned" } else { "" },
-                                    c.path
-                                );
+                let manifest_error = rec.field_value("manifest_error");
+                for f in ws_core::types::WORKSPACE_FIELDS {
+                    match (f.get)(rec) {
+                        FieldValue::Text(s) => {
+                            if f.name != "manifest_error" {
+                                println!("{}: {}", f.name, s);
+                            }
+                        }
+                        FieldValue::Nothing => {
+                            if f.name == "group" {
+                                println!("group: -");
+                            }
+                        }
+                        FieldValue::DateTime(Some(m)) => {
+                            println!("modified: {}", ws_core::paths::format_rfc3339(m));
+                        }
+                        FieldValue::DateTime(None) => {}
+                        FieldValue::Children(Some(children)) => {
+                            if children.is_empty() {
+                                println!("children: (none)");
+                            } else {
+                                println!("children:");
+                                for c in &children {
+                                    println!(
+                                        "  - {} ({}{}) {}",
+                                        c.name,
+                                        c.kind,
+                                        if c.owned { ", owned" } else { "" },
+                                        c.path
+                                    );
+                                }
+                            }
+                        }
+                        // Malformed manifest: the diagnostic rides in
+                        // place of the children block.
+                        FieldValue::Children(None) => {
+                            if let FieldValue::Text(e) = &manifest_error {
+                                println!("manifest_error: {e}");
                             }
                         }
                     }
-                    (None, Some(e)) => println!("manifest_error: {e}"),
-                    _ => {}
                 }
             }
         }
