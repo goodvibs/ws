@@ -57,6 +57,10 @@ pub fn info(ctx: &Context, args: &InfoArgs) -> WsResult<Outcome> {
 
 /// Canonical path for a target (defaults to the caller cwd).
 pub fn resolve_path(ctx: &Context, args: &PathArgs) -> WsResult<Outcome> {
+    if args.lenient {
+        let resolved = crate::discovery::resolve_path_lenient(ctx, args.target.as_deref())?;
+        return Ok(Outcome::Text(resolved.to_string_lossy().into_owned()));
+    }
     let (_, sel) = resolve_target(ctx, args.target.as_deref(), false)?;
     Ok(Outcome::Text(
         sel.canonical_required()?.to_string_lossy().into_owned(),

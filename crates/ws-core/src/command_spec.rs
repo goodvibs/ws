@@ -344,7 +344,7 @@ ws — workspace manager
 USAGE:
   ws list [--group/-g GROUP] [--kind/-k KIND] [--json]
   ws info [TARGET] [--json]
-  ws path [TARGET] [--pick/-p]
+  ws path [TARGET] [--pick/-p] [--lenient]
   ws create NAME_OR_PATH [--group/-g GROUP] [--git] [--json]
   ws child add TARGET [--parent/-p PARENT] [--owned] [--json]
   ws child rm CHILD [--parent/-p PARENT] [--delete] [--force/-f] [--dry-run] [--json]

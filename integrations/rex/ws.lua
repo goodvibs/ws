@@ -93,15 +93,6 @@ local function dirname(path)
   return path:match("^(.*)/[^/]+$")
 end
 
-local function file_exists(path)
-  local f = io.open(path, "r")
-  if f then
-    f:close()
-    return true
-  end
-  return false
-end
-
 local function ws_bin(opts)
   local explicit = trim(opts and opts.ws_bin)
   if explicit == "" then explicit = trim(os.getenv("WS_BIN")) end
@@ -149,20 +140,50 @@ local function exec_env(opts)
   }
 end
 
-local function exec(cmd, stdin, opts)
+-- ws client: one section owns exec/decode/diagnostics. `client_exec`
+-- never raises for a ws failure; it returns a structured result:
+--   { ok = true,  stdout = ... }
+--   { ok = false, message = ..., diag = { code, message, details } | nil,
+--     transport = ..., code = <exit code> | nil }
+-- `diag` is the decoded `--json` error object when stderr carried one.
+-- `exec` remains as the raising adapter for callers that want stdout.
+
+local function decode_diag(text)
+  local decoded, dec_err = rex.json.decode(tostring(text))
+  if dec_err == nil and type(decoded) == "table" and decoded.code ~= nil then
+    return decoded
+  end
+  return nil
+end
+
+local function client_exec(cmd, stdin, opts)
   local res, err = rex.exec(cmd, { env = exec_env(opts), stdin = stdin })
   if err ~= nil then
-    error("Could not run " .. cmd[1] .. ": " .. tostring(err), 0)
+    return {
+      ok = false,
+      message = "Could not run " .. cmd[1] .. ": " .. tostring(err),
+      transport = tostring(err),
+    }
   end
   if res == nil or not res.ok then
     local msg = trim(res and res.stderr or "")
-    if msg == "" then
-      msg = cmd[1] .. " exited with code " .. tostring(res and res.code)
-    end
-    error(msg, 0)
+    return {
+      ok = false,
+      message = msg ~= "" and msg or (cmd[1] .. " exited with code " .. tostring(res and res.code)),
+      diag = msg ~= "" and decode_diag(msg) or nil,
+      code = res and res.code,
+    }
   end
+  return { ok = true, stdout = res.stdout or "" }
+end
 
-  return res.stdout or ""
+local function raise_for(result)
+  if result.ok then return result.stdout end
+  error(result.diag and result.diag.message or result.message, 0)
+end
+
+local function exec(cmd, stdin, opts)
+  return raise_for(client_exec(cmd, stdin, opts))
 end
 
 local function exec_json(cmd, stdin, opts)
@@ -181,29 +202,13 @@ local function workspace_path(target, opts, allow_missing)
   if trim(target) == "" then error("Workspace path is required", 0) end
   local path_cmd = { ws_bin(opts) }
   for _, a in ipairs(argv_for("path")) do table.insert(path_cmd, a) end
+  -- Lenient resolution (canonicalizing the surviving prefix of a
+  -- missing absolute path) is a resolver, so it lives in core behind
+  -- `ws path --lenient`; adapters never implement resolvers.
+  if allow_missing then table.insert(path_cmd, "--lenient") end
   table.insert(path_cmd, target)
-  local ok, out = pcall(exec, path_cmd, nil, opts)
-  if not ok then
-    -- For close, canonicalize the surviving prefix of a removed absolute path.
-    -- In particular, /tmp may denote /private/tmp. Never guess by basename.
-    if not allow_missing or target:sub(1, 1) ~= "/" or target == "/" then error(out, 0) end
-    local missing = target:gsub("/+$", "")
-    local parent = dirname(missing)
-    if not parent then error(out, 0) end
-    local prefix = workspace_path(parent ~= "" and parent or "/", opts, true)
-    local leaf = basename(missing)
-    if leaf == "." then return prefix end
-    if leaf == ".." then
-      local up = dirname(prefix)
-      return up and up ~= "" and up or "/"
-    end
-    return prefix:gsub("/$", "") .. "/" .. leaf
-  end
-  local path = out:gsub("\n$", "")
-  if path:sub(1, 1) ~= "/" or not file_exists(path .. "/.") then
-    error("Not a workspace directory: " .. path, 0)
-  end
-  return path
+  local out = exec(path_cmd, nil, opts)
+  return (out:gsub("\n$", ""))
 end
 
 local function run_ws_json(argv, opts)
@@ -211,6 +216,25 @@ local function run_ws_json(argv, opts)
   for _, arg in ipairs(argv) do table.insert(cmd, arg) end
   table.insert(cmd, "--json")
   return exec_json(cmd, nil, opts)
+end
+
+-- Structured ws call: like run_ws_json, but failures return
+-- { ok = false, diag, message } instead of raising, so callers can
+-- branch on diagnostics (e.g. partial-removal `details.completed`)
+-- without re-parsing error strings.
+local function run_ws_call(argv, opts)
+  local cmd = { ws_bin(opts) }
+  for _, arg in ipairs(argv) do table.insert(cmd, arg) end
+  table.insert(cmd, "--json")
+  local result = client_exec(cmd, nil, opts)
+  if not result.ok then return result end
+  local out = trim(result.stdout)
+  if out == "" then return { ok = true, value = nil } end
+  local decoded, dec_err = rex.json.decode(out)
+  if dec_err ~= nil then
+    return { ok = false, message = "Invalid JSON from " .. cmd[1] .. ": " .. tostring(dec_err) }
+  end
+  return { ok = true, value = decoded }
 end
 
 -- Layout helpers & launch argument validation ---------------------------------
@@ -701,16 +725,6 @@ local function physical_roots(actions)
   return roots
 end
 
-local function parse_ws_error(err)
-  -- exec() raises with the trimmed stderr text; `ws --json` failures are a
-  -- single {code,message,details} JSON object there.
-  local decoded, dec_err = rex.json.decode(tostring(err))
-  if dec_err == nil and type(decoded) == "table" and decoded.code ~= nil then
-    return decoded
-  end
-  return nil
-end
-
 local function rm_argv(target, rm_opts, dry_run)
   local argv = argv_for("rm")
   table.insert(argv, target)
@@ -742,17 +756,17 @@ local function execute_removal(target, rm_opts, opts, server)
   -- Execute once. On failure, a `partial` diagnostic still confirms the
   -- effects in details.completed; every other failure confirms nothing.
   local confirmed, failure = {}, nil
-  local ok, res = pcall(run_ws_json, rm_argv(target, rm_opts, false), opts)
-  if ok and type(res) == "table" then
-    result.removed = res.removed == true
-    result.path = res.path or result.path
-    for _, e in ipairs(res.effects or {}) do
+  local call = run_ws_call(rm_argv(target, rm_opts, false), opts)
+  if call.ok and type(call.value) == "table" then
+    result.removed = call.value.removed == true
+    result.path = call.value.path or result.path
+    for _, e in ipairs(call.value.effects or {}) do
       if e.kind == "remove_dir" or e.kind == "remove_worktree" then
         table.insert(confirmed, e.path)
       end
     end
   else
-    local diag = parse_ws_error(res)
+    local diag = call.diag
     if diag and diag.code == "partial" and type(diag.details) == "table" then
       result.partial = true
       failure = diag
@@ -763,7 +777,7 @@ local function execute_removal(target, rm_opts, opts, server)
       end
       result.removed = #confirmed > 0
     else
-      failure = diag or res
+      failure = diag or call.message
     end
   end
   if type(failure) == "table" then

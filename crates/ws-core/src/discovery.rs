@@ -403,6 +403,75 @@ pub fn resolve_workspace(ctx: &Context, target: Option<&str>) -> WsResult<Worksp
     )
 }
 
+/// Lua `dirname` semantics (`^(.*)/[^/]+$`): everything before the
+/// last slash, or `None` when no non-slash tail follows it.
+fn parent_prefix(path: &str) -> Option<String> {
+    let idx = path.rfind('/')?;
+    if idx + 1 >= path.len() {
+        return None;
+    }
+    Some(path[..idx].to_string())
+}
+
+/// Lua `basename` semantics: last component after stripping trailing
+/// slashes (`"/"` for an all-slashes path).
+fn leaf_component(path: &str) -> String {
+    let cleaned = path.trim_end_matches('/');
+    if cleaned.is_empty() {
+        return "/".to_string();
+    }
+    match cleaned.rfind('/') {
+        Some(i) => cleaned[i + 1..].to_string(),
+        None => cleaned.to_string(),
+    }
+}
+
+/// Resolve a target to its canonical path, tolerating a missing tail:
+/// for an absolute target whose strict resolution fails, canonicalize
+/// the surviving parent prefix (recursively) and re-append the missing
+/// components lexically — `.` stays, `..` climbs one canonical level.
+/// Non-absolute targets keep the strict error untouched.
+///
+/// This is the resolver the Rex adapter's close flow needs for
+/// already-deleted workspaces; adapters must not re-implement it.
+pub fn resolve_path_lenient(ctx: &Context, target: Option<&str>) -> WsResult<PathBuf> {
+    let Some(target) = target else {
+        let (_, sel) = resolve_target(ctx, None, false)?;
+        return sel.canonical_required();
+    };
+    match resolve_target(ctx, Some(target), false) {
+        Ok((_, sel)) => sel.canonical_required(),
+        Err(strict_err) => {
+            if !target.starts_with('/') || target == "/" {
+                return Err(strict_err);
+            }
+            let missing = target.trim_end_matches('/');
+            let Some(parent) = parent_prefix(missing) else {
+                return Err(strict_err);
+            };
+            let prefix =
+                resolve_path_lenient(ctx, Some(if parent.is_empty() { "/" } else { &parent }))?;
+            let leaf = leaf_component(missing);
+            if leaf == "." {
+                return Ok(prefix);
+            }
+            if leaf == ".." {
+                let up = parent_prefix(&prefix.to_string_lossy());
+                return Ok(match up {
+                    Some(u) if !u.is_empty() => PathBuf::from(u),
+                    _ => PathBuf::from("/"),
+                });
+            }
+            let base = prefix.to_string_lossy().into_owned();
+            let base = match base.strip_suffix('/') {
+                Some(stripped) => stripped.to_string(),
+                None => base,
+            };
+            Ok(PathBuf::from(format!("{base}/{leaf}")))
+        }
+    }
+}
+
 pub fn modified_of(dir: &Path) -> Option<time::OffsetDateTime> {
     use std::time::UNIX_EPOCH;
     let st = std::fs::metadata(dir).ok()?.modified().ok()?;
@@ -661,6 +730,36 @@ mod tests {
             .filter(|e| e.entry.entry == f.ga.join("shared"))
             .count();
         assert_eq!(hits, 1);
+        let _ = std::fs::remove_dir_all(&f.root);
+    }
+    #[test]
+    fn lenient_resolve_existing_and_missing_tails() {
+        let f = fixture();
+        // Existing targets resolve strictly.
+        assert_eq!(
+            resolve_path_lenient(&f.ctx, Some("ga/shared")).unwrap(),
+            std::fs::canonicalize(f.ga.join("shared")).unwrap()
+        );
+        // A missing tail re-appends lexically under the canonical prefix.
+        let missing = format!("{}/shared/nope/deeper", f.ga.display());
+        assert_eq!(
+            resolve_path_lenient(&f.ctx, Some(&missing)).unwrap(),
+            f.ga.join("shared").join("nope").join("deeper")
+        );
+        // `..` as the missing leaf climbs one level from the leniently
+        // resolved prefix (the semantics the Lua recursion had).
+        let up = format!("{}/shared/nope/deeper/..", f.ga.display());
+        assert_eq!(
+            resolve_path_lenient(&f.ctx, Some(&up)).unwrap(),
+            f.ga.join("shared").join("nope")
+        );
+        // Non-absolute missing targets keep the strict error.
+        assert!(resolve_path_lenient(&f.ctx, Some("ga/nope")).is_err());
+        // Root resolves to itself.
+        assert_eq!(
+            resolve_path_lenient(&f.ctx, Some("/")).unwrap(),
+            PathBuf::from("/")
+        );
         let _ = std::fs::remove_dir_all(&f.root);
     }
 }

@@ -72,6 +72,7 @@ fn resolve_path(ctx: &Context, target: Option<&str>) -> WsResult<PathBuf> {
         &PathArgs {
             target: target.map(str::to_owned),
             pick: false,
+            lenient: false,
         },
     )? {
         Outcome::Text(s) => Ok(PathBuf::from(s)),

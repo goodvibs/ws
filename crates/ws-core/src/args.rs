@@ -61,6 +61,12 @@ pub struct PathArgs {
     pub target: Option<String>,
     #[arg(long, short = 'p', help = "Interactively pick a workspace", nu = false)]
     pub pick: bool,
+    #[arg(
+        long,
+        help = "Resolve allowing a missing tail under a canonical prefix (for close-after-delete)",
+        nu = false
+    )]
+    pub lenient: bool,
 }
 
 #[derive(WsArgs, Debug, Clone, PartialEq)]
