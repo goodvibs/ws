@@ -1,6 +1,8 @@
+use crate::git::GitRunner;
 use crate::paths;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// Environment keys adapters collect per call. Selection logic lives in
 /// this module; adapters only gather values (Nu from its engine, CLI from
@@ -21,7 +23,7 @@ pub const ENV_KEYS: &[&str] = &[
 /// (CLI from its process, Nu from the call's engine environment). The
 /// selection logic here never reads process globals; [`Context::from_process_env`]
 /// is the one documented process-reading edge.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Context {
     /// Caller working directory (absolute, logical spelling preserved).
     pub cwd: PathBuf,
@@ -30,6 +32,21 @@ pub struct Context {
     /// State root for lock files (`$XDG_STATE_HOME/ws` or `~/.local/state/ws`).
     pub state_dir: PathBuf,
     pub env: HashMap<String, String>,
+    /// Git execution seam: the real subprocess runner by default;
+    /// tests substitute a fake (see `with_git_runner`).
+    pub git_runner: Arc<dyn GitRunner>,
+}
+
+impl std::fmt::Debug for Context {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Context")
+            .field("cwd", &self.cwd)
+            .field("home", &self.home)
+            .field("config_path", &self.config_path)
+            .field("state_dir", &self.state_dir)
+            .field("env", &self.env)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Context {
@@ -50,7 +67,14 @@ impl Context {
             config_path,
             state_dir,
             env,
+            git_runner: Arc::new(crate::git::SubprocessGitRunner),
         }
+    }
+
+    /// Substitute the Git runner (tests inject failure deterministically).
+    pub fn with_git_runner(mut self, runner: Arc<dyn GitRunner>) -> Self {
+        self.git_runner = runner;
+        self
     }
 
     pub fn from_process_env() -> Self {

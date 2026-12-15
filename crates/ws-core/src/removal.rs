@@ -108,20 +108,8 @@ fn covered(path: &Path, roots: &[PathBuf]) -> bool {
 /// only inside planned child actions, and protecting tracked files that a
 /// child action would dirty. Returns whether the disposable manifest must
 /// be moved aside for Git's own final check.
-fn check_clean(dir: &Path, roots: &[PathBuf], disposable: bool) -> WsResult<bool> {
-    let read = |args: &[&str]| -> WsResult<String> {
-        let full: Vec<std::ffi::OsString> = args.iter().map(|s| s.into()).collect();
-        let out = git::run_git_raw(Some(dir), &full, true);
-        if !out.success() {
-            return Err(WsError::git_failed(format!(
-                "could not inspect Git state at ({}): {}",
-                dir.display(),
-                out.stderr_text()
-            )));
-        }
-        Ok(out.stdout_text())
-    };
-    let index = read(&["ls-files", "--stage", "-z"])?;
+fn check_clean(ctx: &Context, dir: &Path, roots: &[PathBuf], disposable: bool) -> WsResult<bool> {
+    let index = git::ls_files_stage(ctx, dir)?;
     for row in index.split('\0').filter(|r| !r.is_empty()) {
         let name = row.splitn(2, '\t').last().unwrap_or("");
         if row.starts_with("160000 ") {
@@ -137,16 +125,7 @@ fn check_clean(dir: &Path, roots: &[PathBuf], disposable: bool) -> WsResult<bool
             )));
         }
     }
-    let status = read(&[
-        "-c",
-        "core.fsmonitor=false",
-        "status",
-        "--porcelain=v1",
-        "-z",
-        "--no-renames",
-        "--untracked-files=all",
-        "--ignore-submodules=none",
-    ])?;
+    let status = git::status_porcelain_v1_z(ctx, dir)?;
     let mut move_manifest = false;
     for row in status.split('\0').filter(|r| !r.is_empty()) {
         if row == "?? .ws.toml" && disposable {
@@ -162,6 +141,7 @@ fn check_clean(dir: &Path, roots: &[PathBuf], disposable: bool) -> WsResult<bool
 }
 
 fn git_worktree_remove(
+    ctx: &Context,
     dir: &Path,
     common: &Path,
     dir_id: &paths::Identity,
@@ -187,15 +167,7 @@ fn git_worktree_remove(
         })?;
         hold = Some(hold_dir);
     }
-    let mut args: Vec<std::ffi::OsString> = vec!["worktree".into(), "remove".into()];
-    if force {
-        args.push("--force".into());
-    }
-    args.push("--".into());
-    args.push(dir.as_os_str().into());
-    let out = git::run_git_raw(Some(common), &args, false);
-    if !out.success() {
-        let failure = out.stderr_text();
+    if let Err(failure) = git::worktree_remove_cmd(ctx, common, dir, force) {
         if let Some(hold_dir) = &hold {
             let original_ok = paths::check_ancestors(dir).is_ok()
                 && paths::identity_of(dir).as_ref() == Some(dir_id)
@@ -298,7 +270,7 @@ fn collect_node(
         Kind::Symlink
     } else {
         let detected = git::detect_kind(key);
-        let k = git::effective_kind(key, detected)?;
+        let k = git::effective_kind(ctx, key, detected)?;
         if !git::dotgit_type_ok(key) {
             return Err(WsError::git_refused(format!(
                 "unexpected .git entry at ({})",
@@ -341,7 +313,7 @@ fn collect_node(
             crate::error::Details::Json(serde_json::json!({ "path": key.to_string_lossy(), "children": edges.len() })),
         ));
     }
-    let git = git::inspect_checkout(key, kind)?;
+    let git = git::inspect_checkout(ctx, key, kind)?;
     let node = Node {
         path: key.to_path_buf(),
         id,
@@ -554,7 +526,7 @@ fn revalidate(ctx: &Context, plan: &Plan, done: &[PathBuf]) -> WsResult<()> {
     Ok(())
 }
 
-fn check_action(node: &Node, done: &[PathBuf], force: bool) -> WsResult<bool> {
+fn check_action(ctx: &Context, node: &Node, done: &[PathBuf], force: bool) -> WsResult<bool> {
     if let Some(parent) = node.path.parent() {
         paths::writable_dir(parent)?;
     }
@@ -562,7 +534,7 @@ fn check_action(node: &Node, done: &[PathBuf], force: bool) -> WsResult<bool> {
         return Ok(false);
     }
     let detected = git::detect_kind(&node.path);
-    let now_kind = git::effective_kind(&node.path, detected)?;
+    let now_kind = git::effective_kind(ctx, &node.path, detected)?;
     if now_kind != node.kind || !git::dotgit_type_ok(&node.path) {
         return Err(WsError::stale(format!(
             "workspace kind changed: ({})",
@@ -570,7 +542,7 @@ fn check_action(node: &Node, done: &[PathBuf], force: bool) -> WsResult<bool> {
         )));
     }
     if let Some(stored) = &node.git {
-        let fresh = git::inspect_checkout(&node.path, node.kind)?.ok_or_else(|| {
+        let fresh = git::inspect_checkout(ctx, &node.path, node.kind)?.ok_or_else(|| {
             WsError::stale(format!(
                 "Git inspection vanished: ({})",
                 node.path.display()
@@ -604,7 +576,7 @@ fn check_action(node: &Node, done: &[PathBuf], force: bool) -> WsResult<bool> {
         }
     }
     if node.kind == Kind::Worktree && !force {
-        return check_clean(&node.path, &node.deps, node.disposable);
+        return check_clean(ctx, &node.path, &node.deps, node.disposable);
     }
     Ok(false)
 }
@@ -698,7 +670,7 @@ fn execute_plan(
             );
             WsError::partial_with_message(ctx_err, message, effects.clone(), pending, uncertain)
         };
-        let disposable = match check_action(node, &done, force) {
+        let disposable = match check_action(ctx, node, &done, force) {
             Ok(d) => d,
             Err(e) => return Err(fail(e, &effects)),
         };
@@ -712,7 +684,7 @@ fn execute_plan(
                     .as_ref()
                     .map(|g| g.common.clone())
                     .unwrap_or_default();
-                git_worktree_remove(&node.path, &common, &node.id, disposable, force)
+                git_worktree_remove(ctx, &node.path, &common, &node.id, disposable, force)
             }
             Kind::Symlink => std::fs::remove_file(&node.path).map_err(WsError::from),
             _ => std::fs::remove_dir_all(&node.path).map_err(WsError::from),
@@ -838,7 +810,7 @@ fn build_rm_plan(
     };
     revalidate(ctx, &plan, &[])?;
     for node in &plan.nodes {
-        check_action(node, &[], force)?;
+        check_action(ctx, node, &[], force)?;
     }
     Ok(plan)
 }
@@ -1133,7 +1105,7 @@ fn build_child_plan(
         }
         revalidate(ctx, &plan, &[])?;
         for node in &plan.nodes {
-            check_action(node, &[], force)?;
+            check_action(ctx, node, &[], force)?;
         }
         Ok(plan)
     } else {

@@ -1,12 +1,15 @@
 //! Running the installed Git with argv (never a shell) and parsing its
 //! machine-readable output.
 
+use crate::context::Context;
 use crate::error::{WsError, WsResult};
 use crate::paths;
 use crate::types::Kind;
+use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Clone)]
 pub struct GitOutput {
@@ -16,6 +19,13 @@ pub struct GitOutput {
 }
 
 impl GitOutput {
+    pub fn new(code: i32, stdout: &str, stderr: &str) -> Self {
+        GitOutput {
+            code: Some(code),
+            stdout: stdout.as_bytes().to_vec(),
+            stderr: stderr.as_bytes().to_vec(),
+        }
+    }
     pub fn success(&self) -> bool {
         self.code == Some(0)
     }
@@ -27,37 +37,81 @@ impl GitOutput {
     }
 }
 
-pub fn run_git_raw(dir: Option<&Path>, args: &[OsString], no_optional_locks: bool) -> GitOutput {
-    let mut cmd = Command::new("git");
-    if no_optional_locks {
-        cmd.arg("--no-optional-locks");
-    }
-    if let Some(d) = dir {
-        cmd.arg("-C").arg(d);
-    }
-    cmd.args(args);
-    cmd.env_remove("GIT_DIR").env_remove("GIT_WORK_TREE");
-    match cmd.output() {
-        Ok(o) => GitOutput {
-            code: o.status.code(),
-            stdout: o.stdout,
-            stderr: o.stderr,
-        },
-        Err(e) => GitOutput {
-            code: Some(127),
-            stdout: Vec::new(),
-            stderr: format!("could not run git: {e}").into_bytes(),
-        },
+/// The Git execution seam. Production uses [`SubprocessGitRunner`];
+/// tests inject [`FakeGitRunner`] through `Context::with_git_runner`.
+pub trait GitRunner: Send + Sync {
+    fn run(&self, dir: Option<&Path>, args: &[OsString], no_optional_locks: bool) -> GitOutput;
+}
+
+/// Runs the installed `git` binary with argv (never a shell).
+pub struct SubprocessGitRunner;
+
+impl GitRunner for SubprocessGitRunner {
+    fn run(&self, dir: Option<&Path>, args: &[OsString], no_optional_locks: bool) -> GitOutput {
+        let mut cmd = Command::new("git");
+        if no_optional_locks {
+            cmd.arg("--no-optional-locks");
+        }
+        if let Some(d) = dir {
+            cmd.arg("-C").arg(d);
+        }
+        cmd.args(args);
+        cmd.env_remove("GIT_DIR").env_remove("GIT_WORK_TREE");
+        match cmd.output() {
+            Ok(o) => GitOutput {
+                code: o.status.code(),
+                stdout: o.stdout,
+                stderr: o.stderr,
+            },
+            Err(e) => GitOutput {
+                code: Some(127),
+                stdout: Vec::new(),
+                stderr: format!("could not run git: {e}").into_bytes(),
+            },
+        }
     }
 }
 
-fn os(args: &[&str]) -> Vec<OsString> {
-    args.iter().map(OsString::from).collect()
+/// Deterministic runner for tests: returns queued outputs in order,
+/// then empty successes.
+pub struct FakeGitRunner {
+    outputs: Mutex<VecDeque<GitOutput>>,
+}
+
+impl FakeGitRunner {
+    pub fn new(outputs: Vec<GitOutput>) -> Self {
+        FakeGitRunner {
+            outputs: Mutex::new(outputs.into()),
+        }
+    }
+
+    pub fn succeeding() -> Self {
+        Self::new(Vec::new())
+    }
+
+    pub fn arc(outputs: Vec<GitOutput>) -> Arc<dyn GitRunner> {
+        Arc::new(Self::new(outputs))
+    }
+}
+
+impl GitRunner for FakeGitRunner {
+    fn run(&self, _dir: Option<&Path>, _args: &[OsString], _no_optional_locks: bool) -> GitOutput {
+        self.outputs
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| GitOutput::new(0, "", ""))
+    }
+}
+
+fn run(ctx: &Context, dir: Option<&Path>, args: &[&str], no_optional_locks: bool) -> GitOutput {
+    let owned: Vec<OsString> = args.iter().map(OsString::from).collect();
+    ctx.git_runner.run(dir, &owned, no_optional_locks)
 }
 
 /// Run git, requiring success; returns stdout with one trailing newline stripped.
-pub fn git_line(dir: &Path, args: &[&str]) -> WsResult<String> {
-    let out = run_git_raw(Some(dir), &os(args), false);
+pub fn git_line(ctx: &Context, dir: &Path, args: &[&str]) -> WsResult<String> {
+    let out = run(ctx, Some(dir), args, false);
     if !out.success() {
         let detail = out.stderr_text();
         return Err(WsError::git_failed(if detail.is_empty() {
@@ -76,14 +130,11 @@ pub fn git_line(dir: &Path, args: &[&str]) -> WsResult<String> {
     Ok(text.strip_suffix('\n').unwrap_or(&text).to_string())
 }
 
-pub fn git_ok(dir: &Path, args: &[&str]) -> bool {
-    run_git_raw(Some(dir), &os(args), false).success()
-}
-
-pub fn has_ref(dir: &Path, reference: &str) -> WsResult<bool> {
-    let out = run_git_raw(
+pub fn has_ref(ctx: &Context, dir: &Path, reference: &str) -> WsResult<bool> {
+    let out = run(
+        ctx,
         Some(dir),
-        &os(&["show-ref", "--verify", "--quiet", "--", reference]),
+        &["show-ref", "--verify", "--quiet", "--", reference],
         false,
     );
     match out.code {
@@ -93,8 +144,9 @@ pub fn has_ref(dir: &Path, reference: &str) -> WsResult<bool> {
     }
 }
 
-pub fn rev_parse_commit(dir: &Path, rev: &str) -> WsResult<String> {
+pub fn rev_parse_commit(ctx: &Context, dir: &Path, rev: &str) -> WsResult<String> {
     git_line(
+        ctx,
         dir,
         &[
             "rev-parse",
@@ -106,28 +158,28 @@ pub fn rev_parse_commit(dir: &Path, rev: &str) -> WsResult<String> {
 }
 
 /// Canonical absolute path for a repo-relative Git path expression.
-pub fn git_path(dir: &Path, expr: &str) -> WsResult<PathBuf> {
-    let s = git_line(dir, &["rev-parse", "--path-format=absolute", expr])?;
+pub fn git_path(ctx: &Context, dir: &Path, expr: &str) -> WsResult<PathBuf> {
+    let s = git_line(ctx, dir, &["rev-parse", "--path-format=absolute", expr])?;
     let p = PathBuf::from(s);
     Ok(std::fs::canonicalize(&p).unwrap_or(p))
 }
 
-pub fn is_inside_work_tree(dir: &Path) -> bool {
-    match git_line(dir, &["rev-parse", "--is-inside-work-tree"]) {
+pub fn is_inside_work_tree(ctx: &Context, dir: &Path) -> bool {
+    match git_line(ctx, dir, &["rev-parse", "--is-inside-work-tree"]) {
         Ok(v) => v == "true",
         Err(_) => false,
     }
 }
 
 /// The main checkout directory for any checkout inside the repository.
-pub fn resolve_main_repo(repo_dir: &Path) -> WsResult<PathBuf> {
-    if !is_inside_work_tree(repo_dir) {
+pub fn resolve_main_repo(ctx: &Context, repo_dir: &Path) -> WsResult<PathBuf> {
+    if !is_inside_work_tree(ctx, repo_dir) {
         return Err(WsError::git_refused(format!(
             "not a git repository worktree: {}",
             repo_dir.display()
         )));
     }
-    let common = git_path(repo_dir, "--git-common-dir")?;
+    let common = git_path(ctx, repo_dir, "--git-common-dir")?;
     if common.file_name().map(|n| n == ".git").unwrap_or(false) {
         let main = common
             .parent()
@@ -135,15 +187,15 @@ pub fn resolve_main_repo(repo_dir: &Path) -> WsResult<PathBuf> {
             .unwrap_or_else(|| PathBuf::from("/"));
         Ok(std::fs::canonicalize(&main).unwrap_or(main))
     } else {
-        let top = git_line(repo_dir, &["rev-parse", "--show-toplevel"])?;
+        let top = git_line(ctx, repo_dir, &["rev-parse", "--show-toplevel"])?;
         let p = PathBuf::from(top);
         Ok(std::fs::canonicalize(&p).unwrap_or(p))
     }
 }
 
 /// `origin` if present, else the only remote, else none.
-pub fn remote_name(dir: &Path) -> WsResult<Option<String>> {
-    let text = git_line(dir, &["remote"])?;
+pub fn remote_name(ctx: &Context, dir: &Path) -> WsResult<Option<String>> {
+    let text = git_line(ctx, dir, &["remote"])?;
     let remotes: Vec<&str> = text.lines().filter(|l| !l.is_empty()).collect();
     if remotes.contains(&"origin") {
         Ok(Some("origin".to_string()))
@@ -162,16 +214,23 @@ pub struct WorktreeRegistration {
     pub prunable: bool,
 }
 
-pub fn worktree_list(dir: &Path) -> WsResult<Vec<WorktreeRegistration>> {
-    let out = run_git_raw(
+pub fn worktree_list(ctx: &Context, dir: &Path) -> WsResult<Vec<WorktreeRegistration>> {
+    let out = run(
+        ctx,
         Some(dir),
-        &os(&["worktree", "list", "--porcelain", "-z"]),
+        &["worktree", "list", "--porcelain", "-z"],
         false,
     );
     if !out.success() {
         return Err(WsError::git_failed(out.stderr_text()));
     }
     let text = out.stdout_text();
+    parse_worktree_list(&text, dir)
+}
+
+/// Parse `git worktree list --porcelain -z` output (paths canonicalized
+/// when they exist on disk, as before).
+fn parse_worktree_list(text: &str, dir: &Path) -> WsResult<Vec<WorktreeRegistration>> {
     let mut result = Vec::new();
     for block in text.split("\0\0") {
         if block.is_empty() {
@@ -202,14 +261,15 @@ pub fn worktree_list(dir: &Path) -> WsResult<Vec<WorktreeRegistration>> {
 }
 
 /// Snapshot `branch.<branch>.{remote,merge,rebase}` local config values.
-pub fn tracking_snapshot(dir: &Path, branch: &str) -> Vec<(String, Vec<String>)> {
+pub fn tracking_snapshot(ctx: &Context, dir: &Path, branch: &str) -> Vec<(String, Vec<String>)> {
     ["remote", "merge", "rebase"]
         .iter()
         .map(|suffix| {
             let key = format!("branch.{branch}.{suffix}");
-            let out = run_git_raw(
+            let out = run(
+                ctx,
                 Some(dir),
-                &os(&["config", "--local", "--get-all", &key]),
+                &["config", "--local", "--get-all", &key],
                 false,
             );
             let values = if out.success() {
@@ -220,14 +280,6 @@ pub fn tracking_snapshot(dir: &Path, branch: &str) -> Vec<(String, Vec<String>)>
             (key, values)
         })
         .collect()
-}
-
-pub fn git_available() -> bool {
-    Command::new("git")
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
 }
 
 pub fn git_binary_path(env_path: Option<&std::ffi::OsStr>) -> Option<String> {
@@ -263,14 +315,14 @@ pub fn detect_kind(dir: &Path) -> Kind {
 /// Effective kind for removal: a plain directory that is itself a bare
 /// repository administrative directory counts as a repo; a non-bare
 /// administrative directory is refused outright.
-pub fn effective_kind(dir: &Path, kind: Kind) -> WsResult<Kind> {
+pub fn effective_kind(ctx: &Context, dir: &Path, kind: Kind) -> WsResult<Kind> {
     if kind != Kind::Default {
         return Ok(kind);
     }
     let is_file = |p: PathBuf| std::fs::metadata(p).map(|m| m.is_file()).unwrap_or(false);
     let is_dir = |p: PathBuf| std::fs::metadata(p).map(|m| m.is_dir()).unwrap_or(false);
     if is_file(dir.join("HEAD")) && is_dir(dir.join("objects")) && is_dir(dir.join("refs")) {
-        let bare = git_line(dir, &["rev-parse", "--is-bare-repository"])?;
+        let bare = git_line(ctx, dir, &["rev-parse", "--is-bare-repository"])?;
         if bare == "true" {
             return Ok(Kind::Repo);
         }
@@ -332,19 +384,23 @@ pub struct CheckoutInspection {
 /// Validate that `dir` is a registered checkout of the given kind:
 /// exact common/admin paths, exactly one registration, linked-worktree
 /// backlink soundness, and no locked/prunable registration.
-pub fn inspect_checkout(dir: &Path, kind: Kind) -> WsResult<Option<CheckoutInspection>> {
+pub fn inspect_checkout(
+    ctx: &Context,
+    dir: &Path,
+    kind: Kind,
+) -> WsResult<Option<CheckoutInspection>> {
     if !kind.is_checkout() {
         return Ok(None);
     }
-    let common = git_path(dir, "--git-common-dir")?;
-    let admin = git_path(dir, "--absolute-git-dir")?;
+    let common = git_path(ctx, dir, "--git-common-dir")?;
+    let admin = git_path(ctx, dir, "--absolute-git-dir")?;
     let bare = kind == Kind::Repo && common == dir;
     let top = if bare {
         dir.to_path_buf()
     } else {
-        git_path(dir, "--show-toplevel")?
+        git_path(ctx, dir, "--show-toplevel")?
     };
-    let members = worktree_list(&common)?;
+    let members = worktree_list(ctx, &common)?;
     let own: Vec<&WorktreeRegistration> = members.iter().filter(|m| m.path == dir).collect();
     if dir != top || own.len() != 1 {
         return Err(WsError::git_refused(format!(
@@ -399,6 +455,284 @@ pub fn inspect_checkout(dir: &Path, kind: Kind) -> WsResult<Option<CheckoutInspe
     }))
 }
 
+// ---------------------------------------------------------------------------
+// Typed operations: argv construction and output parsing live here so
+// callers state policy only.
+
+/// `git init -b main` in a freshly created workspace directory.
+pub fn init_repo(ctx: &Context, dir: &Path) -> WsResult<()> {
+    let out = run(ctx, Some(dir), &["init", "-b", "main"], false);
+    if !out.success() {
+        return Err(WsError::git_failed(format!(
+            "git init failed: {}",
+            out.stderr_text()
+        )));
+    }
+    Ok(())
+}
+
+/// True when Git itself accepts `branch` as a branch name (and echoes it).
+pub fn check_ref_format(ctx: &Context, dir: &Path, branch: &str) -> bool {
+    let out = run(
+        ctx,
+        Some(dir),
+        &["check-ref-format", "--branch", branch],
+        false,
+    );
+    out.success() && out.stdout_text().trim_end_matches('\n') == branch
+}
+
+/// True when `reference` currently exists as a symbolic ref.
+pub fn symbolic_ref_exists(ctx: &Context, dir: &Path, reference: &str) -> bool {
+    run(
+        ctx,
+        Some(dir),
+        &["symbolic-ref", "--quiet", reference],
+        false,
+    )
+    .success()
+}
+
+/// Create branch `branch` pointing at `oid`.
+pub fn create_branch(ctx: &Context, dir: &Path, branch: &str, oid: &str) -> WsResult<()> {
+    let out = run(ctx, Some(dir), &["branch", "--", branch, oid], false);
+    if !out.success() {
+        return Err(WsError::git_failed(out.stderr_text()));
+    }
+    Ok(())
+}
+
+/// Delete ref `reference` only if it still points at `oid` (the update is
+/// a compare-and-delete, so a moved ref is refused by Git itself).
+pub fn delete_ref(ctx: &Context, dir: &Path, reference: &str, oid: &str) -> WsResult<()> {
+    let out = run(
+        ctx,
+        Some(dir),
+        &["update-ref", "--no-deref", "-d", reference, oid],
+        false,
+    );
+    if !out.success() {
+        return Err(WsError::git_failed(out.stderr_text()));
+    }
+    Ok(())
+}
+
+/// `git worktree add -- <target> <branch>` from the main checkout.
+pub fn add_worktree(ctx: &Context, main: &Path, target: &Path, branch: &str) -> WsResult<()> {
+    let out = ctx.git_runner.run(
+        Some(main),
+        &[
+            "worktree".into(),
+            "add".into(),
+            "--".into(),
+            target.as_os_str().into(),
+            OsString::from(branch),
+        ],
+        false,
+    );
+    if !out.success() {
+        return Err(WsError::git_failed(out.stderr_text()));
+    }
+    Ok(())
+}
+
+/// `git worktree remove [--force] -- <dir>`; on failure the Git stderr.
+pub fn worktree_remove_cmd(
+    ctx: &Context,
+    common: &Path,
+    dir: &Path,
+    force: bool,
+) -> Result<(), String> {
+    let mut args: Vec<OsString> = vec!["worktree".into(), "remove".into()];
+    if force {
+        args.push("--force".into());
+    }
+    args.push("--".into());
+    args.push(dir.as_os_str().into());
+    let out = ctx.git_runner.run(Some(common), &args, false);
+    if out.success() {
+        Ok(())
+    } else {
+        Err(out.stderr_text())
+    }
+}
+
+/// Unset every local config value for `key` (result deliberately ignored,
+/// mirroring the tracking-restore cleanup path).
+pub fn config_unset_all(ctx: &Context, dir: &Path, key: &str) {
+    let _ = run(
+        ctx,
+        Some(dir),
+        &["config", "--local", "--unset-all", key],
+        false,
+    );
+}
+
+/// Append one local config value for `key`.
+pub fn config_add(ctx: &Context, dir: &Path, key: &str, value: &str) -> WsResult<()> {
+    let out = run(
+        ctx,
+        Some(dir),
+        &["config", "--local", "--add", key, value],
+        false,
+    );
+    if !out.success() {
+        return Err(WsError::git_failed(out.stderr_text()));
+    }
+    Ok(())
+}
+
+fn read_or_err(ctx: &Context, dir: &Path, args: &[&str]) -> WsResult<String> {
+    let out = run(ctx, Some(dir), args, true);
+    if !out.success() {
+        return Err(WsError::git_failed(format!(
+            "could not inspect Git state at ({}): {}",
+            dir.display(),
+            out.stderr_text()
+        )));
+    }
+    Ok(out.stdout_text())
+}
+
+/// `git ls-files --stage -z` output for the cleanliness gate.
+pub fn ls_files_stage(ctx: &Context, dir: &Path) -> WsResult<String> {
+    read_or_err(ctx, dir, &["ls-files", "--stage", "-z"])
+}
+
+/// NUL-separated porcelain v1 status for the cleanliness gate.
+pub fn status_porcelain_v1_z(ctx: &Context, dir: &Path) -> WsResult<String> {
+    read_or_err(
+        ctx,
+        dir,
+        &[
+            "-c",
+            "core.fsmonitor=false",
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--no-renames",
+            "--untracked-files=all",
+            "--ignore-submodules=none",
+        ],
+    )
+}
+
+/// Parsed `git status --porcelain=v2 --branch --ahead-behind` for one row.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StatusInfo {
+    pub branch: Option<String>,
+    pub dirty: Option<bool>,
+    pub changes: Option<i64>,
+    pub ahead: Option<i64>,
+    pub behind: Option<i64>,
+    pub error: Option<String>,
+}
+
+pub fn status_info(ctx: &Context, dir: &Path, kind: Kind) -> StatusInfo {
+    if !kind.is_checkout() {
+        return StatusInfo {
+            branch: None,
+            dirty: Some(false),
+            changes: Some(0),
+            ahead: Some(0),
+            behind: Some(0),
+            error: None,
+        };
+    }
+    let out = run(
+        ctx,
+        Some(dir),
+        &["status", "--porcelain=v2", "--branch", "--ahead-behind"],
+        true,
+    );
+    if !out.success() {
+        return StatusInfo {
+            branch: None,
+            dirty: None,
+            changes: None,
+            ahead: None,
+            behind: None,
+            error: Some(format!(
+                "git status failed at {} (exit {}): {}",
+                dir.display(),
+                out.code
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| "?".into()),
+                out.stderr_text()
+            )),
+        };
+    }
+    let (branch, ahead, behind, changes) = parse_status_porcelain(&out.stdout_text());
+    StatusInfo {
+        dirty: Some(changes > 0),
+        changes: Some(changes),
+        ahead: Some(ahead),
+        behind: Some(behind),
+        branch,
+        error: None,
+    }
+}
+
+fn parse_status_porcelain(text: &str) -> (Option<String>, i64, i64, i64) {
+    let mut branch = None;
+    let mut ahead: i64 = 0;
+    let mut behind: i64 = 0;
+    let mut changes: i64 = 0;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("# branch.head ") {
+            branch = Some(rest.trim().to_string());
+        } else if let Some(rest) = line.strip_prefix("# branch.ab ") {
+            let parts: Vec<&str> = rest.split(' ').collect();
+            if parts.len() >= 2 {
+                ahead = parts[0].trim_start_matches('+').parse().unwrap_or(0);
+                behind = parts[1].trim_start_matches('-').parse().unwrap_or(0);
+            }
+        } else if !line.starts_with('#') && !line.trim().is_empty() {
+            changes += 1;
+        }
+    }
+    (branch, ahead, behind, changes)
+}
+
+/// Doctor's per-directory Git health issue, if any. Reuses the same
+/// checkout facts as removal inspection (inside-work-tree, admin dir,
+/// worktree backlink) instead of re-deriving them.
+pub fn health_error(ctx: &Context, dir: &Path, kind: Kind) -> Option<String> {
+    let out = run(
+        ctx,
+        Some(dir),
+        &["rev-parse", "--is-inside-work-tree"],
+        true,
+    );
+    if !out.success() {
+        return Some(out.stderr_text());
+    }
+    if out.stdout_text().trim() != "true" {
+        return Some("not inside a work tree".to_string());
+    }
+    if kind != Kind::Worktree {
+        return None;
+    }
+    let admin = match git_path(ctx, dir, "--absolute-git-dir") {
+        Ok(p) => p,
+        Err(e) => return Some(e.message),
+    };
+    if !admin.join("commondir").exists() {
+        return None;
+    }
+    if !admin.join("gitdir").is_file() {
+        return Some("missing or invalid worktree backlink".to_string());
+    }
+    match verify_worktree_backlink(&admin, dir) {
+        Ok(()) => None,
+        Err(BacklinkProblem::Mismatch(text)) => {
+            Some(format!("worktree backlink points elsewhere: {text}"))
+        }
+        // Read failures after the is_file gate reported nothing before.
+        Err(_) => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -431,5 +765,60 @@ mod tests {
         for d in [&plain, &repo, &wt] {
             let _ = std::fs::remove_dir_all(d);
         }
+    }
+    #[test]
+    fn parse_worktree_list_reads_fields() {
+        let text = "worktree /a/b\0HEAD abc\0branch refs/heads/main\0\0worktree /c\0HEAD def\0locked some reason\0prunable gone\0\0";
+        let list = parse_worktree_list(text, Path::new("/a")).unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].path, PathBuf::from("/a/b"));
+        assert!(!list[0].locked && !list[0].prunable);
+        assert!(list[1].locked && list[1].prunable);
+    }
+
+    #[test]
+    fn parse_status_porcelain_reads_branch_and_counts() {
+        let text = "# branch.head main\n# branch.ab +2 -1\n1 .M N... 1 2 3 file.rs\n? new.txt\n";
+        assert_eq!(
+            parse_status_porcelain(text),
+            (Some("main".to_string()), 2, 1, 2)
+        );
+    }
+
+    #[test]
+    fn fake_runner_drives_typed_methods() {
+        let dir = temp_dir("fake");
+        let fake_ctx = |outputs: Vec<GitOutput>| {
+            Context::from_env_pairs(
+                dir.clone(),
+                [("HOME".to_string(), dir.to_string_lossy().into_owned())],
+            )
+            .with_git_runner(FakeGitRunner::arc(outputs))
+        };
+
+        let ctx = fake_ctx(vec![GitOutput::new(0, "", "")]);
+        assert!(has_ref(&ctx, &dir, "refs/heads/main").unwrap());
+
+        let ctx = fake_ctx(vec![GitOutput::new(1, "", "")]);
+        assert!(!has_ref(&ctx, &dir, "refs/heads/nope").unwrap());
+
+        let ctx = fake_ctx(vec![GitOutput::new(128, "", "fatal: bad ref")]);
+        assert!(has_ref(&ctx, &dir, "refs/heads/bad").is_err());
+
+        let ctx = fake_ctx(vec![GitOutput::new(
+            0,
+            "# branch.head feat\n# branch.ab +1 -0\n1 .M N... 1 2 3 f.rs\n",
+            "",
+        )]);
+        let info = status_info(&ctx, &dir, Kind::Repo);
+        assert_eq!(info.branch.as_deref(), Some("feat"));
+        assert_eq!(info.dirty, Some(true));
+        assert_eq!(info.error, None);
+
+        let ctx = fake_ctx(vec![GitOutput::new(128, "", "fatal: not a repo")]);
+        let info = status_info(&ctx, &dir, Kind::Repo);
+        assert!(info.error.unwrap().contains("git status failed"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

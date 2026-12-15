@@ -110,7 +110,9 @@ fn missing_directories(dest_lexical: &Path) -> WsResult<Vec<PathBuf>> {
     Ok(paths_out)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cleanup_partial(
+    ctx: &Context,
     main: &Path,
     reserved: &[Reserved],
     target: &Path,
@@ -119,7 +121,7 @@ fn cleanup_partial(
     before: &[(String, Vec<String>)],
     after: &[(String, Vec<String>)],
 ) -> WsResult<()> {
-    let registered = git::worktree_list(main)?;
+    let registered = git::worktree_list(ctx, main)?;
     if registered.iter().any(|w| w.path == target) {
         let own = reserved.iter().find(|r| r.path == target);
         let reg = registered.iter().find(|w| w.path == target).unwrap();
@@ -133,46 +135,20 @@ fn cleanup_partial(
                 target.display()
             )));
         }
-        let out = git::run_git_raw(
-            Some(main),
-            &[
-                "worktree".into(),
-                "remove".into(),
-                "--force".into(),
-                "--".into(),
-                target.as_os_str().into(),
-            ],
-            false,
-        );
-        if !out.success() {
-            return Err(WsError::git_failed(out.stderr_text()));
-        }
+        git::worktree_remove_cmd(ctx, main, target, true).map_err(WsError::git_failed)?;
     }
     if let Some(oid) = created_oid {
         let reference = format!("refs/heads/{branch}");
-        let in_use = git::worktree_list(main)?
+        let in_use = git::worktree_list(ctx, main)?
             .iter()
             .any(|w| w.fields.iter().any(|f| f == &format!("branch {reference}")));
         if in_use {
             return Err(WsError::io(format!("branch ({branch}) is in use; kept it")));
         }
-        let out = git::run_git_raw(
-            Some(main),
-            &[
-                "update-ref".into(),
-                "--no-deref".into(),
-                "-d".into(),
-                reference.into(),
-                oid.into(),
-            ],
-            false,
-        );
-        if !out.success() {
-            return Err(WsError::git_failed(out.stderr_text()));
-        }
+        git::delete_ref(ctx, main, &reference, oid)?;
         // Restore tracking keys this run changed (only if still as we left them).
         if !after.is_empty() {
-            let current = git::tracking_snapshot(main, branch);
+            let current = git::tracking_snapshot(ctx, main, branch);
             for (i, (key, old_values)) in before.iter().enumerate() {
                 let after_entry = &after[i];
                 if *old_values == after_entry.1 {
@@ -183,31 +159,9 @@ fn cleanup_partial(
                         "tracking configuration changed; kept ({key})"
                     )));
                 }
-                let _ = git::run_git_raw(
-                    Some(main),
-                    &[
-                        "config".into(),
-                        "--local".into(),
-                        "--unset-all".into(),
-                        key.into(),
-                    ],
-                    false,
-                );
+                git::config_unset_all(ctx, main, key);
                 for v in old_values {
-                    let r = git::run_git_raw(
-                        Some(main),
-                        &[
-                            "config".into(),
-                            "--local".into(),
-                            "--add".into(),
-                            key.into(),
-                            v.into(),
-                        ],
-                        false,
-                    );
-                    if !r.success() {
-                        return Err(WsError::git_failed(r.stderr_text()));
-                    }
+                    git::config_add(ctx, main, key, v)?;
                 }
             }
         }
@@ -250,39 +204,19 @@ pub fn worktree_add(ctx: &Context, args: &WorktreeAddArgs) -> WsResult<Outcome> 
 
     let (cfg, repo_sel) = resolve_target(ctx, args.repo.as_deref(), false)?;
     let repo_selected = repo_sel.canonical_required()?;
-    let main = git::resolve_main_repo(&repo_selected)?;
+    let main = git::resolve_main_repo(ctx, &repo_selected)?;
 
     // Validate the branch name with Git itself.
-    let check = git::run_git_raw(
-        Some(&main),
-        &[
-            "check-ref-format".into(),
-            "--branch".into(),
-            branch.clone().into(),
-        ],
-        false,
-    );
-    if !check.success() || check.stdout_text().trim_end_matches('\n') != branch {
+    if !git::check_ref_format(ctx, &main, &branch) {
         return Err(WsError::invalid_path(format!(
             "invalid git branch name: {branch}"
         )));
     }
 
-    let remote = git::remote_name(&main)?;
+    let remote = git::remote_name(ctx, &main)?;
     let local_ref = format!("refs/heads/{branch}");
-    let local = git::has_ref(&main, &local_ref)?;
-    if !local
-        && git::run_git_raw(
-            Some(&main),
-            &[
-                "symbolic-ref".into(),
-                "--quiet".into(),
-                local_ref.clone().into(),
-            ],
-            false,
-        )
-        .success()
-    {
+    let local = git::has_ref(ctx, &main, &local_ref)?;
+    if !local && git::symbolic_ref_exists(ctx, &main, &local_ref) {
         return Err(WsError::git_refused(format!(
             "refusing to overwrite an existing symbolic branch ref: ({branch})"
         )));
@@ -291,7 +225,7 @@ pub fn worktree_add(ctx: &Context, args: &WorktreeAddArgs) -> WsResult<Outcome> 
         .as_ref()
         .map(|r| format!("refs/remotes/{r}/{branch}"));
     let on_remote = match &remote_ref {
-        Some(r) => git::has_ref(&main, r)?,
+        Some(r) => git::has_ref(ctx, &main, r)?,
         None => false,
     };
     if args.base.is_some() && (local || on_remote) {
@@ -305,11 +239,15 @@ pub fn worktree_add(ctx: &Context, args: &WorktreeAddArgs) -> WsResult<Outcome> 
     let start_oid: Option<String> = if local {
         None
     } else if let Some(b) = &args.base {
-        Some(git::rev_parse_commit(&main, b)?)
+        Some(git::rev_parse_commit(ctx, &main, b)?)
     } else if on_remote {
-        Some(git::rev_parse_commit(&main, remote_ref.as_ref().unwrap())?)
+        Some(git::rev_parse_commit(
+            ctx,
+            &main,
+            remote_ref.as_ref().unwrap(),
+        )?)
     } else {
-        Some(git::rev_parse_commit(&repo_selected, "HEAD")?)
+        Some(git::rev_parse_commit(ctx, &repo_selected, "HEAD")?)
     };
 
     let main_name = paths::base_name(&main)?;
@@ -337,14 +275,17 @@ pub fn worktree_add(ctx: &Context, args: &WorktreeAddArgs) -> WsResult<Outcome> 
     };
     let dirs = missing_directories(&candidate_lexical)?;
     let target = dirs.last().cloned().unwrap();
-    let common = git::git_path(&main, "--git-common-dir")?;
+    let common = git::git_path(ctx, &main, "--git-common-dir")?;
     if paths::contains(&common, &target) {
         return Err(WsError::protected(format!(
             "refusing destination inside Git metadata: {}",
             target.display()
         )));
     }
-    if git::worktree_list(&main)?.iter().any(|w| w.path == target) {
+    if git::worktree_list(ctx, &main)?
+        .iter()
+        .any(|w| w.path == target)
+    {
         return Err(WsError::already_exists(format!(
             "worktree already registered: {}",
             target.display()
@@ -370,7 +311,7 @@ pub fn worktree_add(ctx: &Context, args: &WorktreeAddArgs) -> WsResult<Outcome> 
     let before = if local {
         Vec::new()
     } else {
-        git::tracking_snapshot(&main, &branch)
+        git::tracking_snapshot(ctx, &main, &branch)
     };
     let writer = crate::locking::acquire_writer(ctx)?;
     let mut reserved: Vec<Reserved> = Vec::new();
@@ -389,36 +330,11 @@ pub fn worktree_add(ctx: &Context, args: &WorktreeAddArgs) -> WsResult<Outcome> 
         }
         if !local {
             let oid = start_oid.clone().unwrap();
-            let out = git::run_git_raw(
-                Some(&main),
-                &[
-                    "branch".into(),
-                    "--".into(),
-                    branch.clone().into(),
-                    oid.clone().into(),
-                ],
-                false,
-            );
-            if !out.success() {
-                return Err(WsError::git_failed(out.stderr_text()));
-            }
+            git::create_branch(ctx, &main, &branch, &oid)?;
             created_oid = Some(oid);
-            after = git::tracking_snapshot(&main, &branch);
+            after = git::tracking_snapshot(ctx, &main, &branch);
         }
-        let out = git::run_git_raw(
-            Some(&main),
-            &[
-                "worktree".into(),
-                "add".into(),
-                "--".into(),
-                target.as_os_str().into(),
-                OsString::from(&branch),
-            ],
-            false,
-        );
-        if !out.success() {
-            return Err(WsError::git_failed(out.stderr_text()));
-        }
+        git::add_worktree(ctx, &main, &target, &branch)?;
         if reserved
             .last()
             .map(|r| r.id != dir_id(&target))
@@ -467,6 +383,7 @@ pub fn worktree_add(ctx: &Context, args: &WorktreeAddArgs) -> WsResult<Outcome> 
                     }
                 }
                 cleanup_partial(
+                    ctx,
                     &main,
                     &reserved,
                     &target,

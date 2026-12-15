@@ -106,17 +106,9 @@ pub fn create_workspace(ctx: &Context, args: &CreateArgs) -> WsResult<Outcome> {
     std::fs::create_dir_all(&target)
         .map_err(|e| WsError::io(format!("could not create {}: {e}", target.display())))?;
     if args.git {
-        let out = git::run_git_raw(
-            Some(&target),
-            &["init".into(), "-b".into(), "main".into()],
-            false,
-        );
-        if !out.success() {
+        if let Err(e) = git::init_repo(ctx, &target) {
             let _ = std::fs::remove_dir_all(&target);
-            return Err(WsError::git_failed(format!(
-                "git init failed: {}",
-                out.stderr_text()
-            )));
+            return Err(e);
         }
     }
     Ok(Outcome::Workspace(make_record(
@@ -154,87 +146,12 @@ pub fn child_add(ctx: &Context, args: &ChildAddArgs) -> WsResult<Outcome> {
 // ---------------------------------------------------------------------------
 // status
 
-struct GitStatus {
-    branch: Option<String>,
-    dirty: Option<bool>,
-    changes: Option<i64>,
-    ahead: Option<i64>,
-    behind: Option<i64>,
-    error: Option<String>,
-}
-
-fn git_status(dir: &Path, kind: Kind) -> GitStatus {
-    if !kind.is_checkout() {
-        return GitStatus {
-            branch: None,
-            dirty: Some(false),
-            changes: Some(0),
-            ahead: Some(0),
-            behind: Some(0),
-            error: None,
-        };
-    }
-    let out = git::run_git_raw(
-        Some(dir),
-        &[
-            "status".into(),
-            "--porcelain=v2".into(),
-            "--branch".into(),
-            "--ahead-behind".into(),
-        ],
-        true,
-    );
-    if !out.success() {
-        return GitStatus {
-            branch: None,
-            dirty: None,
-            changes: None,
-            ahead: None,
-            behind: None,
-            error: Some(format!(
-                "git status failed at {} (exit {}): {}",
-                dir.display(),
-                out.code
-                    .map(|c| c.to_string())
-                    .unwrap_or_else(|| "?".into()),
-                out.stderr_text()
-            )),
-        };
-    }
-    let text = out.stdout_text();
-    let mut branch = None;
-    let mut ahead: i64 = 0;
-    let mut behind: i64 = 0;
-    let mut changes: i64 = 0;
-    for line in text.lines() {
-        if let Some(rest) = line.strip_prefix("# branch.head ") {
-            branch = Some(rest.trim().to_string());
-        } else if let Some(rest) = line.strip_prefix("# branch.ab ") {
-            let parts: Vec<&str> = rest.split(' ').collect();
-            if parts.len() >= 2 {
-                ahead = parts[0].trim_start_matches('+').parse().unwrap_or(0);
-                behind = parts[1].trim_start_matches('-').parse().unwrap_or(0);
-            }
-        } else if !line.starts_with('#') && !line.trim().is_empty() {
-            changes += 1;
-        }
-    }
-    GitStatus {
-        dirty: Some(changes > 0),
-        changes: Some(changes),
-        ahead: Some(ahead),
-        behind: Some(behind),
-        branch,
-        error: None,
-    }
-}
-
-fn status_row(role: &str, rec: &Workspace, child: Option<&Child>) -> StatusRow {
+fn status_row(ctx: &Context, role: &str, rec: &Workspace, child: Option<&Child>) -> StatusRow {
     let (name, path, kind, owned, missing) = match child {
         Some(c) => (c.name.clone(), c.path.clone(), c.kind, c.owned, c.missing),
         None => (rec.name.clone(), rec.path.clone(), rec.kind, false, false),
     };
-    let gs = git_status(Path::new(&path), kind);
+    let gs = git::status_info(ctx, Path::new(&path), kind);
     StatusRow {
         role: role.to_string(),
         name,
@@ -254,10 +171,10 @@ fn status_row(role: &str, rec: &Workspace, child: Option<&Child>) -> StatusRow {
 pub fn workspace_status(ctx: &Context, args: &StatusArgs) -> WsResult<Outcome> {
     let (cfg, sel) = resolve_target(ctx, args.target.as_deref(), false)?;
     let rec = make_record(ctx, &cfg, &sel.entry, sel.group.clone(), true)?;
-    let mut rows = vec![status_row("self", &rec, None)];
+    let mut rows = vec![status_row(ctx, "self", &rec, None)];
     if let Some(children) = &rec.children {
         for c in children {
-            rows.push(status_row("child", &rec, Some(c)));
+            rows.push(status_row(ctx, "child", &rec, Some(c)));
         }
     }
     Ok(Outcome::Statuses(rows))
@@ -275,41 +192,6 @@ fn check(name: &str, target: String, ok: bool, message: String) -> Check {
     }
 }
 
-fn git_health_error(dir: &Path, kind: Kind) -> Option<String> {
-    let out = git::run_git_raw(
-        Some(dir),
-        &["rev-parse".into(), "--is-inside-work-tree".into()],
-        true,
-    );
-    if !out.success() {
-        return Some(out.stderr_text());
-    }
-    if out.stdout_text().trim() != "true" {
-        return Some("not inside a work tree".to_string());
-    }
-    if kind != Kind::Worktree {
-        return None;
-    }
-    let admin = match git::git_path(dir, "--absolute-git-dir") {
-        Ok(p) => p,
-        Err(e) => return Some(e.message),
-    };
-    if !admin.join("commondir").exists() {
-        return None;
-    }
-    if !admin.join("gitdir").is_file() {
-        return Some("missing or invalid worktree backlink".to_string());
-    }
-    match git::verify_worktree_backlink(&admin, dir) {
-        Ok(()) => None,
-        Err(git::BacklinkProblem::Mismatch(text)) => {
-            Some(format!("worktree backlink points elsewhere: {text}"))
-        }
-        // Read failures after the is_file gate reported nothing before.
-        Err(_) => None,
-    }
-}
-
 fn workspace_checks(roots: Vec<PathBuf>, has_git: bool, ctx: &Context) -> Vec<Check> {
     let mut checks = Vec::new();
     let mut pending: Vec<PathBuf> = roots;
@@ -324,7 +206,7 @@ fn workspace_checks(roots: Vec<PathBuf>, has_git: bool, ctx: &Context) -> Vec<Ch
             continue;
         }
         if has_git && kind.is_checkout() {
-            if let Some(issue) = git_health_error(&canonical, kind) {
+            if let Some(issue) = git::health_error(ctx, &canonical, kind) {
                 checks.push(check(
                     kind.as_str(),
                     canonical.to_string_lossy().into_owned(),
@@ -378,8 +260,10 @@ pub fn doctor(ctx: &Context, _args: &DoctorArgs) -> WsResult<Outcome> {
     } else {
         "config file not found (using empty defaults)".to_string()
     };
-    let has_git = git::git_available();
     let git_path_env = ctx.env.get("PATH").map(std::ffi::OsString::from);
+    // One PATH source (the call's collected env) decides both the
+    // availability check and the reported binary path.
+    let has_git = git::git_binary_path(git_path_env.as_deref()).is_some();
     let mut checks = vec![
         check(
             "config",
