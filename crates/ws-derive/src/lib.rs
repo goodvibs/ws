@@ -36,8 +36,8 @@ struct CmdAttr {
     nu: Option<String>,
     description: String,
     text: bool,
+    shell_owned: bool,
     note: Option<String>,
-    usage_override: Option<String>,
     arg_usage: Option<String>,
     nu_return: Option<String>,
     handler: Option<syn::Path>,
@@ -52,6 +52,7 @@ struct FieldAttr {
     completion: Option<String>,
     shape: Option<String>,
     missing: Option<String>,
+    group: Option<String>,
     nu: bool,
 }
 
@@ -66,6 +67,7 @@ impl Default for FieldAttr {
             completion: None,
             shape: None,
             missing: None,
+            group: None,
             nu: true,
         }
     }
@@ -81,8 +83,8 @@ fn parse_cmd_attr(input: &DeriveInput) -> syn::Result<CmdAttr> {
         nu: None,
         description: String::new(),
         text: false,
+        shell_owned: false,
         note: None,
-        usage_override: None,
         arg_usage: None,
         nu_return: None,
         handler: None,
@@ -97,7 +99,7 @@ fn parse_cmd_attr(input: &DeriveInput) -> syn::Result<CmdAttr> {
                 Some("nu") => a.nu = Some(lit_str(&meta)?),
                 Some("description") => a.description = lit_str(&meta)?,
                 Some("note") => a.note = Some(lit_str(&meta)?),
-                Some("usage_override") => a.usage_override = Some(lit_str(&meta)?),
+                Some("shell_owned") => a.shell_owned = true,
                 Some("arg_usage") => a.arg_usage = Some(lit_str(&meta)?),
                 Some("nu_return") => a.nu_return = Some(lit_str(&meta)?),
                 Some("output") => {
@@ -141,6 +143,7 @@ fn parse_field_attr(field: &syn::Field) -> syn::Result<FieldAttr> {
                 Some("completion") => a.completion = Some(lit_str(&meta)?),
                 Some("shape") => a.shape = Some(lit_str(&meta)?),
                 Some("missing") => a.missing = Some(lit_str(&meta)?),
+                Some("group") => a.group = Some(lit_str(&meta)?),
                 Some("nu") => a.nu = meta.value()?.parse::<LitBool>()?.value(),
                 _ => return Err(meta.error("unknown arg key")),
             }
@@ -268,6 +271,14 @@ fn expand(input: &DeriveInput) -> syn::Result<TokenStream2> {
             .map(|n| n.strip_prefix("ws-core-").unwrap_or(n).to_string())
     });
     let spec_name = spec_name.unwrap_or_default();
+    // Command-tree path segments: the CLI name split on spaces, or the
+    // derived single-segment name for Nu-only commands.
+    let path_segs: Vec<String> = if cmd.cli.is_some() {
+        cli_str.split(' ').map(str::to_string).collect()
+    } else {
+        vec![spec_name.clone()]
+    };
+    let path_const = quote!(pub const PATH: &[&str] = &[#(#path_segs),*];);
     let is_cli = cmd.cli.is_some();
     let is_json = is_cli && !cmd.text;
     let out_ident = if cmd.text { "Text" } else { "Any" };
@@ -309,12 +320,13 @@ fn expand(input: &DeriveInput) -> syn::Result<TokenStream2> {
             let short = opt_char(&f.attr.short);
             let takes = f.kind != FKind::Switch;
             let nu = f.attr.nu;
-            quote!(crate::command_spec::FlagSpec { long: #long, short: #short, takes_value: #takes, value_name: #vname, description: #help, nu: #nu })
+            let group = opt_str(&f.attr.group);
+            quote!(crate::command_spec::FlagSpec { long: #long, short: #short, takes_value: #takes, value_name: #vname, description: #help, group: #group, nu: #nu })
         })
         .collect();
     let desc = &cmd.description;
     let note_ts = opt_str(&cmd.note);
-    let usage_ts = opt_str(&cmd.usage_override);
+    let shell_owned = cmd.shell_owned;
     let spec_const = quote! {
         pub const SPEC: crate::command_spec::CommandSpec = crate::command_spec::CommandSpec {
             name: #spec_name,
@@ -322,7 +334,7 @@ fn expand(input: &DeriveInput) -> syn::Result<TokenStream2> {
         description: #desc,
         arg_usage: #arg_usage,
         note: #note_ts,
-        usage_flags_override: #usage_ts,
+        shell_owned: #shell_owned,
         output: crate::command_spec::OutputKind::#out_ident,
         cli: #is_cli,
         json: #is_json,
@@ -360,6 +372,7 @@ fn expand(input: &DeriveInput) -> syn::Result<TokenStream2> {
             cli_name: #cli_str,
             description: #desc,
             output: crate::command_spec::OutputKind::#out_ident,
+            shell_owned: #shell_owned,
             nu_return: #nu_return,
             positionals: &[#(#sig_pos),*],
             flags: &[#(#sig_flags),*],
@@ -470,6 +483,7 @@ fn expand(input: &DeriveInput) -> syn::Result<TokenStream2> {
     Ok(quote! {
         impl #struct_name {
             #spec_const
+            #path_const
             #sig_const
             #dispatch_fn
         }
@@ -529,6 +543,22 @@ mod tests {
         assert_eq!(shape_ident(&None).to_string(), "Str");
         assert_eq!(shape_ident(&Some("str".into())).to_string(), "Str");
         assert_eq!(shape_ident(&Some("path".into())).to_string(), "Path");
+    }
+
+    #[test]
+    fn cmd_attr_parses_shell_owned() {
+        let d =
+            input("#[ws_command(cli = \"path\", description = \"d\", shell_owned)] struct X {}");
+        assert!(parse_cmd_attr(&d).expect("parses").shell_owned);
+    }
+
+    #[test]
+    fn field_attr_parses_group() {
+        let f = only_field("#[arg(long, group = \"dest\")] pub dest: Option<String>");
+        assert_eq!(
+            parse_field_attr(&f).expect("parses").group.as_deref(),
+            Some("dest")
+        );
     }
 
     #[test]

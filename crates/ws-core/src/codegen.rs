@@ -8,13 +8,13 @@
 use crate::command_spec::{SigMeta, SigShape, SIGMETAS};
 
 /// The generated region of `nu/ws/mod.nu`: pass-through wrappers for every
-/// registered command except `path` (handwritten — it owns `--pick`) and
-/// `complete` (Nu-internal, no public wrapper).
+/// registered command except shell-owned ones (`path` — handwritten, it
+/// owns `--pick`) and `complete` (Nu-internal, no public wrapper).
 pub fn mod_nu_region() -> String {
     let mut out = String::new();
     for meta in SIGMETAS
         .iter()
-        .filter(|m| !m.cli_name.is_empty() && m.cli_name != "path")
+        .filter(|m| !m.cli_name.is_empty() && !m.shell_owned)
     {
         if !out.is_empty() {
             out.push('\n');

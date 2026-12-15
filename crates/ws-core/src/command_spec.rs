@@ -6,8 +6,9 @@
 //! generated `mod.nu` wrappers, and the Rex Lua argv table all derive
 //! from that one declaration (see `crate::codegen`).
 //!
-//! Remaining handwritten exceptions, by necessity: the `rex` inventory
-//! row (its handler lives in the binaries), the `path --pick` wrapper and
+//! Remaining handwritten exceptions, by necessity: `rex` dispatch
+//! (its handler lives in the binaries; its leaves are tree nodes over
+//! the derived `RexArgs` spec), the `path --pick` wrapper and
 //! the shell-owned `cd`/`exec`/picker in `mod.nu`, dynamic completion
 //! content (discovery-driven), and `rex` dispatch itself.
 
@@ -19,6 +20,9 @@ pub struct FlagSpec {
     /// Value placeholder for usage rendering (empty for switches).
     pub value_name: &'static str,
     pub description: &'static str,
+    /// Mutual-exclusion group key: flags sharing a group render as one
+    /// `[--a | --b]` alternation in usage (validation stays in handlers).
+    pub group: Option<&'static str>,
     /// Included in the Nushell plugin signature (CLI-only flags are false).
     pub nu: bool,
 }
@@ -49,9 +53,10 @@ pub struct CommandSpec {
     pub arg_usage: &'static str,
     /// Extra usage lines after this command's line, verbatim (with indent).
     pub note: Option<&'static str>,
-    /// Verbatim flags segment for usage when generated rendering is wrong
-    /// (worktree add's `--dest | --parent` alternation).
-    pub usage_flags_override: Option<&'static str>,
+    /// The shell/binary owns the invocation wrapper (path's `--pick`
+    /// terminal UI); excluded from generated shell surfaces by data,
+    /// not by name comparison.
+    pub shell_owned: bool,
     pub output: OutputKind,
     /// Has a CLI invocation (the Nu-only `complete` does not).
     pub cli: bool,
@@ -100,6 +105,7 @@ pub struct SigMeta {
     pub cli_name: &'static str,
     pub description: &'static str,
     pub output: OutputKind,
+    pub shell_owned: bool,
     /// Return-type annotation for generated `mod.nu` wrappers.
     pub nu_return: &'static str,
     pub positionals: &'static [SigPositional],
@@ -122,21 +128,35 @@ impl CommandSpec {
     }
 
     fn usage_flags(&self) -> String {
-        if let Some(over) = self.usage_flags_override {
-            return over.to_string();
+        fn one(f: &FlagSpec) -> String {
+            let short = f.short.map(|c| format!("/-{c}")).unwrap_or_default();
+            if f.takes_value {
+                format!("[--{}{} {}]", f.long, short, f.value_name)
+            } else {
+                format!("[--{}{}]", f.long, short)
+            }
         }
-        let mut parts: Vec<String> = self
-            .flags
-            .iter()
-            .map(|f| {
-                let short = f.short.map(|c| format!("/-{c}")).unwrap_or_default();
-                if f.takes_value {
-                    format!("[--{}{} {}]", f.long, short, f.value_name)
-                } else {
-                    format!("[--{}{}]", f.long, short)
+        let mut parts: Vec<String> = Vec::new();
+        let mut seen_groups: Vec<&str> = Vec::new();
+        for f in self.flags {
+            match f.group {
+                Some(g) => {
+                    if seen_groups.contains(&g) {
+                        continue;
+                    }
+                    seen_groups.push(g);
+                    let alts: Vec<String> = self
+                        .flags
+                        .iter()
+                        .filter(|x| x.group == Some(g))
+                        .map(one)
+                        .collect();
+                    let inner: Vec<&str> = alts.iter().map(|a| &a[1..a.len() - 1]).collect();
+                    parts.push(format!("[{}]", inner.join(" | ")));
                 }
-            })
-            .collect();
+                None => parts.push(one(f)),
+            }
+        }
         if self.json {
             parts.push("[--json]".to_string());
         }
@@ -208,6 +228,116 @@ macro_rules! collect_meta {
 pub const SIGMETAS: &[SigMeta] = command_types!(collect_meta);
 
 /// Look up a command by CLI name.
+/// One leaf of the command tree: hierarchy is data (the path), assembled
+/// once here from each args struct's derived `PATH`. Groups (`child`,
+/// `worktree`, `rex`) are prefixes, not rows — their children are the
+/// leaves below them.
+pub struct CommandNode {
+    pub path: &'static [&'static str],
+    pub spec: &'static CommandSpec,
+    /// Flag longs this leaf accepts; `None` = the spec's full flag set.
+    /// Only `rex` leaves need it (per-action flag sets over `RexArgs`).
+    pub flags: Option<&'static [&'static str]>,
+}
+
+const fn tree_leaf(path: &'static [&'static str], spec: &'static CommandSpec) -> CommandNode {
+    CommandNode {
+        path,
+        spec,
+        flags: None,
+    }
+}
+
+const fn tree_leaf_flags(
+    path: &'static [&'static str],
+    spec: &'static CommandSpec,
+    flags: &'static [&'static str],
+) -> CommandNode {
+    CommandNode {
+        path,
+        spec,
+        flags: Some(flags),
+    }
+}
+
+impl CommandNode {
+    /// Display name, e.g. `child add`.
+    pub fn display_name(&self) -> String {
+        self.path.join(" ")
+    }
+
+    /// Flag spec for parsing this leaf (node-filtered, plus `--json`).
+    pub fn parse_spec(&self) -> Vec<(&'static str, Option<char>, bool)> {
+        let mut spec: Vec<(&'static str, Option<char>, bool)> = self
+            .spec
+            .flags
+            .iter()
+            .filter(|f| self.flags.is_none_or(|allowed| allowed.contains(&f.long)))
+            .map(|f| (f.long, f.short, f.takes_value))
+            .collect();
+        if self.spec.json {
+            spec.push(("json", None, false));
+        }
+        spec
+    }
+}
+
+/// The CLI command tree: one node per CLI leaf, in display order.
+pub const COMMAND_TREE: &[CommandNode] = &[
+    tree_leaf(crate::args::ListArgs::PATH, &crate::args::ListArgs::SPEC),
+    tree_leaf(crate::args::InfoArgs::PATH, &crate::args::InfoArgs::SPEC),
+    tree_leaf(crate::args::PathArgs::PATH, &crate::args::PathArgs::SPEC),
+    tree_leaf(
+        crate::args::CreateArgs::PATH,
+        &crate::args::CreateArgs::SPEC,
+    ),
+    tree_leaf(
+        crate::args::ChildAddArgs::PATH,
+        &crate::args::ChildAddArgs::SPEC,
+    ),
+    tree_leaf(
+        crate::args::ChildRmArgs::PATH,
+        &crate::args::ChildRmArgs::SPEC,
+    ),
+    tree_leaf(
+        crate::args::WorktreeAddArgs::PATH,
+        &crate::args::WorktreeAddArgs::SPEC,
+    ),
+    tree_leaf(
+        crate::args::WorktreeRmArgs::PATH,
+        &crate::args::WorktreeRmArgs::SPEC,
+    ),
+    tree_leaf(crate::args::RmArgs::PATH, &crate::args::RmArgs::SPEC),
+    tree_leaf(
+        crate::args::StatusArgs::PATH,
+        &crate::args::StatusArgs::SPEC,
+    ),
+    tree_leaf(
+        crate::args::DoctorArgs::PATH,
+        &crate::args::DoctorArgs::SPEC,
+    ),
+    tree_leaf_flags(
+        &["rex", "setup"],
+        &crate::args::RexArgs::SPEC,
+        &["config", "force"],
+    ),
+    tree_leaf_flags(&["rex", "status"], &crate::args::RexArgs::SPEC, &["config"]),
+    tree_leaf_flags(&["rex", "unlink"], &crate::args::RexArgs::SPEC, &["config"]),
+];
+
+/// Tree nodes directly under `prefix` (empty prefix = top level).
+pub fn tree_children(prefix: &[&str]) -> Vec<&'static CommandNode> {
+    COMMAND_TREE
+        .iter()
+        .filter(|n| n.path.len() == prefix.len() + 1 && &n.path[..prefix.len()] == prefix)
+        .collect()
+}
+
+/// The tree node at exactly `path`, if any.
+pub fn tree_node(path: &[&str]) -> Option<&'static CommandNode> {
+    COMMAND_TREE.iter().find(|n| n.path == path)
+}
+
 pub fn find(name: &str) -> Option<&'static CommandSpec> {
     COMMANDS.iter().find(|c| c.name == name)
 }
@@ -335,6 +465,44 @@ pub fn suggest_command(input: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn command_tree_covers_every_cli_leaf_once() {
+        // Every CLI COMMANDS row is reachable exactly once; `rex`
+        // expands to its three per-action leaves.
+        for row in COMMANDS.iter().filter(|s| s.cli) {
+            let found: Vec<&CommandNode> = COMMAND_TREE
+                .iter()
+                .filter(|n| n.spec.name == row.name)
+                .collect();
+            if row.name == "rex" {
+                assert_eq!(found.len(), 3, "rex expands to three leaves");
+                let setup = tree_node(&["rex", "setup"]).expect("setup leaf");
+                assert!(setup.parse_spec().iter().any(|f| f.0 == "force"));
+                for leaf in ["status", "unlink"] {
+                    let node = tree_node(&["rex", leaf]).expect("rex leaf");
+                    assert!(
+                        !node.parse_spec().iter().any(|f| f.0 == "force"),
+                        "{leaf} must not offer --force"
+                    );
+                }
+            } else {
+                assert_eq!(found.len(), 1, "{}", row.name);
+                assert_eq!(found[0].display_name(), row.name);
+            }
+        }
+        // Derived PATHs agree with the flat names.
+        for node in COMMAND_TREE {
+            if node.spec.name != "rex" {
+                assert_eq!(node.path.join(" "), node.spec.name);
+            }
+        }
+        // Groups are prefixes with children; leaves are not groups.
+        assert_eq!(tree_children(&[]).len(), 7);
+        assert_eq!(tree_children(&["child"]).len(), 2);
+        assert_eq!(tree_children(&["rex"]).len(), 3);
+        assert!(tree_node(&["child"]).is_none());
+    }
 
     #[test]
     fn usage_text_matches_golden() {

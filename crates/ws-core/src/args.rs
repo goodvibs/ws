@@ -51,7 +51,7 @@ pub struct InfoArgs {
 }
 
 #[derive(WsArgs, Debug, Clone, PartialEq)]
-#[ws_command(cli = "path", nu = "ws-core-path", description = "Resolve a workspace target to its canonical path", output = Text, handler = crate::ops::resolve_path)]
+#[ws_command(cli = "path", nu = "ws-core-path", description = "Resolve a workspace target to its canonical path", output = Text, handler = crate::ops::resolve_path, shell_owned)]
 pub struct PathArgs {
     #[arg(
         positional,
@@ -147,8 +147,7 @@ pub struct ChildRmArgs {
 #[ws_command(
     cli = "worktree add",
     nu = "ws-core-worktree-add",
-    description = "Create a linked git worktree",
-    usage_override = "[--repo/-r REPO] [--base/-b REF] [--dest/-d PATH | --parent/-p PARENT] [--json]"
+    description = "Create a linked git worktree"
 , handler = crate::worktree::worktree_add)]
 pub struct WorktreeAddArgs {
     #[arg(positional, help = "Branch name to check out or create")]
@@ -172,14 +171,16 @@ pub struct WorktreeAddArgs {
         short = 'd',
         value_name = "PATH",
         help = "Explicit destination directory",
-        shape = "path"
+        shape = "path",
+        group = "dest"
     )]
     pub dest: Option<String>,
     #[arg(
         long,
         short = 'p',
         help = "Parent workspace to place worktree inside and register owned",
-        completion = "targets"
+        completion = "targets",
+        group = "dest"
     )]
     pub parent: Option<String>,
 }
