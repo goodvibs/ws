@@ -231,6 +231,9 @@ struct Plan {
     /// this snapshot, never a mid-removal reload: like node identity,
     /// manifest content, and git members, config is fixed when the plan is.
     cfg: Config,
+    /// Planned effects, computed once at build (after any authorizer
+    /// anchor rewiring) and shared by the preview and execution.
+    planned: Vec<Effect>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -443,7 +446,8 @@ fn order_nodes(nodes: &mut [Node], force: bool) -> WsResult<Vec<usize>> {
 }
 
 // ---------------------------------------------------------------------------
-// Revalidation (before the first action and before every action).
+// The pre-action gate: revalidation + per-action checks, ordered per phase
+// (before the first action and before every action).
 
 fn revalidate(ctx: &Context, plan: &Plan, done: &[PathBuf]) -> WsResult<()> {
     if let Some(auth) = &plan.authorizer {
@@ -574,6 +578,57 @@ fn check_action(ctx: &Context, node: &Node, done: &[PathBuf], force: bool) -> Ws
     Ok(false)
 }
 
+/// Which half of the pre-action gate runs first. The order differs by
+/// phase and is preserved deliberately: at plan build the whole plan
+/// is revalidated before any per-action check; at execution the
+/// imminent action is checked before the whole-plan revalidation.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum GateOrder {
+    RevalidateFirst,
+    CheckFirst,
+}
+
+/// The unified pre-action gate: per-action checks ([`check_action`])
+/// and whole-plan revalidation ([`revalidate`]) behind one ordering
+/// policy. `only` restricts the check half to one node (execution,
+/// where a later node's failure must not abort the pass before
+/// earlier actions run); `None` checks every node (build). Returns
+/// each node's disposable-manifest verdict from the check half,
+/// aligned with `plan.nodes`. The check half performs at most one
+/// fresh `inspect_checkout` per checked node per pass; the plan's
+/// stored build-time inspection is only the comparison baseline,
+/// never reused as current state.
+fn gate(
+    ctx: &Context,
+    plan: &Plan,
+    done: &[PathBuf],
+    force: bool,
+    order: GateOrder,
+    only: Option<usize>,
+) -> WsResult<Vec<bool>> {
+    let mut disposable = vec![false; plan.nodes.len()];
+    let check_half = |disposable: &mut Vec<bool>| -> WsResult<()> {
+        for (i, node) in plan.nodes.iter().enumerate() {
+            if only.is_some_and(|o| o != i) {
+                continue;
+            }
+            disposable[i] = check_action(ctx, node, done, force)?;
+        }
+        Ok(())
+    };
+    match order {
+        GateOrder::RevalidateFirst => {
+            revalidate(ctx, plan, done)?;
+            check_half(&mut disposable)?;
+        }
+        GateOrder::CheckFirst => {
+            check_half(&mut disposable)?;
+            revalidate(ctx, plan, done)?;
+        }
+    }
+    Ok(disposable)
+}
+
 fn node_effect(node: &Node) -> Effect {
     match node.kind {
         Kind::Worktree => Effect::new("remove_worktree", node.path.to_string_lossy().into_owned()),
@@ -609,7 +664,7 @@ fn planned_effects(plan: &Plan) -> Vec<Effect> {
 }
 
 fn preview_of(plan: &Plan) -> Preview {
-    let actions = planned_effects(plan);
+    let actions = plan.planned.clone();
     let consumes = actions.iter().any(|e| e.is_physical());
     Preview {
         target: plan.root_key.to_string_lossy().into_owned(),
@@ -639,10 +694,10 @@ fn execute_plan(
     plan: &Plan,
     force: bool,
 ) -> WsResult<Vec<Effect>> {
-    let planned = planned_effects(plan);
+    let planned = &plan.planned;
     let mut effects: Vec<Effect> = Vec::new();
     let mut done: Vec<PathBuf> = Vec::new();
-    for node in &plan.nodes {
+    for (idx, node) in plan.nodes.iter().enumerate() {
         let effect = node_effect(node);
         let this_pos = planned
             .iter()
@@ -663,13 +718,10 @@ fn execute_plan(
             );
             WsError::partial_with_message(ctx_err, message, effects.clone(), pending, uncertain)
         };
-        let disposable = match check_action(ctx, node, &done, force) {
-            Ok(d) => d,
+        let disposable = match gate(ctx, plan, &done, force, GateOrder::CheckFirst, Some(idx)) {
+            Ok(disposables) => disposables[idx],
             Err(e) => return Err(fail(e, &effects)),
         };
-        if let Err(e) = revalidate(ctx, plan, &done) {
-            return Err(fail(e, &effects));
-        }
         let op_result: WsResult<()> = match node.kind {
             Kind::Worktree => {
                 let common = node
@@ -792,7 +844,7 @@ fn build_rm_plan(
     }
     let order = order_nodes(&mut nodes, force)?;
     let ordered: Vec<Node> = order.iter().map(|&i| nodes[i].clone()).collect();
-    let plan = Plan {
+    let mut plan = Plan {
         cfg: cfg.clone(),
         root_key: root_key.clone(),
         root_kind,
@@ -800,11 +852,12 @@ fn build_rm_plan(
         authorizer: None,
         child_delete: false,
         child_before: None,
+        planned: Vec::new(),
     };
-    revalidate(ctx, &plan, &[])?;
-    for node in &plan.nodes {
-        check_action(ctx, node, &[], force)?;
-    }
+    // Planned effects are computed once, here, and shared by the
+    // preview and the execution pass.
+    plan.planned = planned_effects(&plan);
+    gate(ctx, &plan, &[], force, GateOrder::RevalidateFirst, None)?;
     Ok(plan)
 }
 
@@ -1053,7 +1106,7 @@ fn build_child_plan(
         selected: selected.entry.clone(),
     };
     if !delete {
-        return Ok(Plan {
+        let mut plan = Plan {
             cfg: cfg.clone(),
             root_key: selected.entry.entry.clone(),
             root_kind: child_before.kind,
@@ -1061,7 +1114,10 @@ fn build_child_plan(
             authorizer: Some(authorizer),
             child_delete: false,
             child_before: Some(child_before),
-        });
+            planned: Vec::new(),
+        };
+        plan.planned = planned_effects(&plan);
+        return Ok(plan);
     }
     if !child_before.owned {
         return Err(WsError::ownership(format!(
@@ -1085,6 +1141,7 @@ fn build_child_plan(
             authorizer: Some(authorizer),
             child_delete: true,
             child_before: Some(child_before),
+            planned: Vec::new(),
         };
         // The authorizer anchor for child deletion is the real parent path.
         let mut plan = plan;
@@ -1093,13 +1150,12 @@ fn build_child_plan(
             auth.parent_id =
                 paths::identity_of(&parent_canonical).unwrap_or(auth.parent_id.clone());
         }
-        revalidate(ctx, &plan, &[])?;
-        for node in &plan.nodes {
-            check_action(ctx, node, &[], force)?;
-        }
+        // Planned effects are computed once, after the anchor rewiring.
+        plan.planned = planned_effects(&plan);
+        gate(ctx, &plan, &[], force, GateOrder::RevalidateFirst, None)?;
         Ok(plan)
     } else {
-        Ok(Plan {
+        let mut plan = Plan {
             cfg: cfg.clone(),
             root_key: entry_key,
             root_kind: child_before.kind,
@@ -1112,7 +1168,10 @@ fn build_child_plan(
             }),
             child_delete: true,
             child_before: Some(child_before),
-        })
+            planned: Vec::new(),
+        };
+        plan.planned = planned_effects(&plan);
+        Ok(plan)
     }
 }
 
@@ -1139,5 +1198,154 @@ pub fn child_remove(ctx: &Context, args: &ChildRmArgs) -> WsResult<Outcome> {
                 effects,
             })))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    struct GateFixture {
+        root: PathBuf,
+        ctx: Context,
+        node_dir: PathBuf,
+    }
+
+    fn fixture() -> GateFixture {
+        let n = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let root =
+            std::env::temp_dir().join(format!("ws-removal-gate-test-{}-{n}", std::process::id()));
+        let home = root.join("home");
+        let cwd = root.join("cwd");
+        let node_dir = root.join("ws1");
+        for d in [&home, &cwd, &node_dir] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let root = std::fs::canonicalize(&root).unwrap();
+        let ctx = Context::from_env_pairs(
+            root.join("cwd"),
+            [(
+                "HOME".to_string(),
+                root.join("home").to_string_lossy().into_owned(),
+            )],
+        );
+        GateFixture {
+            root: root.clone(),
+            ctx,
+            node_dir: root.join("ws1"),
+        }
+    }
+
+    fn node_at(dir: &Path, kind: Kind, snapshot: manifest::Snapshot) -> Node {
+        Node {
+            path: dir.to_path_buf(),
+            id: paths::identity_of(dir).unwrap(),
+            kind,
+            snapshot,
+            edges: Vec::new(),
+            disposable: false,
+            git: None,
+            deps: Vec::new(),
+        }
+    }
+
+    fn plan_with(nodes: Vec<Node>) -> Plan {
+        Plan {
+            cfg: Config::default(),
+            root_key: nodes.first().map(|n| n.path.clone()).unwrap_or_default(),
+            root_kind: Kind::Default,
+            nodes,
+            authorizer: None,
+            child_delete: false,
+            child_before: None,
+            planned: Vec::new(),
+        }
+    }
+
+    fn clean_snapshot(dir: &Path) -> manifest::Snapshot {
+        manifest::Snapshot::from_data(dir, None)
+    }
+
+    /// Both gate halves would fail here — a kind mismatch (check half)
+    /// and a stale manifest snapshot (revalidation) — so the surfaced
+    /// error pins which half ran first in each phase's ordering.
+    #[test]
+    fn gate_order_decides_which_failure_surfaces_first() {
+        let f = fixture();
+        let snapshot = clean_snapshot(&f.node_dir);
+        // The manifest appears after the snapshot was taken: stale.
+        std::fs::write(f.node_dir.join(".ws.toml"), "[[children]]\npath = \"x\"\n").unwrap();
+        let plan = plan_with(vec![node_at(&f.node_dir, Kind::Repo, snapshot)]);
+        let err = gate(&f.ctx, &plan, &[], false, GateOrder::RevalidateFirst, None).unwrap_err();
+        assert!(
+            err.message.contains("manifest changed during removal"),
+            "{}",
+            err.message
+        );
+        let err = gate(&f.ctx, &plan, &[], false, GateOrder::CheckFirst, None).unwrap_err();
+        assert!(
+            err.message.contains("workspace kind changed"),
+            "{}",
+            err.message
+        );
+        let _ = std::fs::remove_dir_all(&f.root);
+    }
+
+    #[test]
+    fn gate_only_restricts_the_check_half() {
+        let f = fixture();
+        let other_dir = f.root.join("ws2");
+        std::fs::create_dir_all(&other_dir).unwrap();
+        let good = node_at(&f.node_dir, Kind::Default, clean_snapshot(&f.node_dir));
+        let bad = node_at(&other_dir, Kind::Repo, clean_snapshot(&other_dir));
+        let plan = plan_with(vec![good, bad]);
+        // Execution shape: checking only node 0 passes (revalidation
+        // still covers the whole plan and is clean here).
+        let disposables = gate(&f.ctx, &plan, &[], false, GateOrder::CheckFirst, Some(0)).unwrap();
+        assert_eq!(disposables, vec![false, false]);
+        // Checking everything surfaces node 1's kind mismatch in both orders.
+        for order in [GateOrder::CheckFirst, GateOrder::RevalidateFirst] {
+            let err = gate(&f.ctx, &plan, &[], false, order, None).unwrap_err();
+            assert!(
+                err.message.contains("workspace kind changed"),
+                "{order:?}: {}",
+                err.message
+            );
+        }
+        // Restricting to the bad node fails even in build order.
+        let err = gate(
+            &f.ctx,
+            &plan,
+            &[],
+            false,
+            GateOrder::RevalidateFirst,
+            Some(1),
+        )
+        .unwrap_err();
+        assert!(
+            err.message.contains("workspace kind changed"),
+            "{}",
+            err.message
+        );
+        let _ = std::fs::remove_dir_all(&f.root);
+    }
+
+    #[test]
+    fn planned_effects_are_stored_on_the_plan_and_reused_by_preview() {
+        let f = fixture();
+        let mut node = node_at(&f.node_dir, Kind::Default, clean_snapshot(&f.node_dir));
+        // An edge whose entry is not itself a plan node plans a detach
+        // alongside the node's own removal.
+        node.edges = vec![manifest::child_record(&f.node_dir, &f.ctx.home, "kid", false).unwrap()];
+        let mut plan = plan_with(vec![node]);
+        plan.planned = planned_effects(&plan);
+        let preview = preview_of(&plan);
+        assert_eq!(preview.actions, plan.planned);
+        assert_eq!(preview.actions.len(), 2);
+        assert!(preview.consumes_contents);
+        let _ = std::fs::remove_dir_all(&f.root);
     }
 }
