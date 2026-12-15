@@ -12,13 +12,7 @@
 //! the shell-owned `cd`/`exec`/picker in `mod.nu`, dynamic completion
 //! content (discovery-driven), and `rex` dispatch itself.
 
-/// Flag/positional rows are the bridge's generic fragment types,
-/// aliased under the registry's historical names.
-pub type FlagSpec = nu_bridge::CmdFlag;
-/// One positional argument.
-pub type PositionalSpec = nu_bridge::CmdPositional;
-
-use nu_bridge::OutputKind;
+use nu_bridge::{CmdFlag, CmdPositional, OutputKind};
 
 /// One command in the inventory.
 pub struct CommandSpec {
@@ -40,8 +34,8 @@ pub struct CommandSpec {
     pub cli: bool,
     /// Accepts `--json` on the CLI (everything except `path`).
     pub json: bool,
-    pub positionals: &'static [PositionalSpec],
-    pub flags: &'static [FlagSpec],
+    pub positionals: &'static [CmdPositional],
+    pub flags: &'static [CmdFlag],
 }
 
 /// Plugin command-name prefix: registration forms `ws-core-<slug>`
@@ -175,7 +169,7 @@ impl CommandSpec {
     }
 
     fn usage_flags(&self, allowed: Option<&[&str]>) -> String {
-        fn one(f: &FlagSpec) -> String {
+        fn one(f: &CmdFlag) -> String {
             let short = f.short.map(|c| format!("/-{c}")).unwrap_or_default();
             if f.takes_value {
                 format!("[--{}{} {}]", f.long, short, f.value_name)
@@ -183,7 +177,7 @@ impl CommandSpec {
                 format!("[--{}{}]", f.long, short)
             }
         }
-        let flags: Vec<&FlagSpec> = self
+        let flags: Vec<&CmdFlag> = self
             .flags
             .iter()
             .filter(|f| allowed.is_none_or(|a| a.contains(&f.long)))

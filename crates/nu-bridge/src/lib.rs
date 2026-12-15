@@ -33,7 +33,7 @@ pub mod plugin;
 pub mod sigmeta;
 pub mod source;
 
-pub use args::{HandleArgs, NuArgs, WsCommandMeta};
+pub use args::{HandleArgs, NuArgs};
 pub use error::Error;
 #[cfg(feature = "plugin")]
 pub use plugin::{build_signature, cmd, CompletionArg, GenericCmd, Hooks};

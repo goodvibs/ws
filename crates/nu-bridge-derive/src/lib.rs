@@ -475,6 +475,8 @@ fn expand(input: &DeriveInput) -> syn::Result<TokenStream2> {
 
     let args_impl = quote! {
         impl #bp::NuArgs for #struct_name {
+            const SIGMETA: #bp::SigMeta = #struct_name::SIGMETA;
+
             fn from_source<S: #bp::ArgSource>(
                 src: &S,
             ) -> Result<Self, #bp::Error> {
@@ -486,12 +488,6 @@ fn expand(input: &DeriveInput) -> syn::Result<TokenStream2> {
         }
     };
 
-    let meta_impl = quote! {
-        impl #bp::WsCommandMeta for #struct_name {
-            const SIGMETA: #bp::SigMeta = #struct_name::SIGMETA;
-        }
-    };
-
     Ok(quote! {
         impl #struct_name {
             #spec_const
@@ -499,7 +495,6 @@ fn expand(input: &DeriveInput) -> syn::Result<TokenStream2> {
             #sig_const
         }
         #args_impl
-        #meta_impl
     })
 }
 

@@ -8,6 +8,10 @@ use crate::source::{ArgSource, CallValues};
 /// the `NuArgs` derive from one field list; front doors reach it
 /// through [`ArgSource`], so the parsers cannot drift.
 pub trait NuArgs: Sized {
+    /// Generated signature metadata for this command, reached by
+    /// generic front-door code as `A::SIGMETA`.
+    const SIGMETA: SigMeta;
+
     fn from_source<S: ArgSource>(src: &S) -> Result<Self, Error>;
     fn from_values(values: &CallValues) -> Result<Self, Error> {
         Self::from_source(values)
@@ -21,10 +25,4 @@ pub trait HandleArgs<Ctx>: NuArgs {
     type Outcome;
     type Error;
     fn handle(&self, ctx: &Ctx) -> Result<Self::Outcome, Self::Error>;
-}
-
-/// Generated signature metadata for an argument struct, exposed through
-/// a trait so generic front-door code can reach it via `A::SIGMETA`.
-pub trait WsCommandMeta {
-    const SIGMETA: SigMeta;
 }

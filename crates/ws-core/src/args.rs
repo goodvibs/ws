@@ -366,7 +366,8 @@ pub fn dispatch(
 mod tests {
     use super::*;
     use crate::command_spec::{COMMANDS, SIGMETAS};
-    use crate::parse::{parse_args, CallValue, CallValues, NuArgs, ParseExt, Parsed};
+    use crate::parse::{parse_args, ParseExt, Parsed};
+    use nu_bridge::{CallValue, CallValues, NuArgs};
     use std::collections::HashSet;
 
     fn cli(name: &str, argv: &[&str]) -> Parsed {

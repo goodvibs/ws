@@ -1,4 +1,3 @@
-#![allow(deprecated)]
 //! Native Nushell plugin for `ws`. Each command converts Nu arguments and
 //! the call's engine environment into the same typed requests the CLI uses,
 //! returns domain values natively (never via JSON round-trips of success

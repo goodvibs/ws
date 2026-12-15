@@ -14,11 +14,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::error::{WsError, WsResult};
 use crate::types::Kind;
-/// Bridge types re-exported for the front doors' convenience (Stage 1 of
-/// the nu-bridge extraction; consumers migrate to `nu_bridge::` paths).
-pub use nu_bridge::{
-    ArgSource, CallValue, CallValues, FromText, HandleArgs, NuArgs, WsCommandMeta,
-};
+use nu_bridge::{ArgSource, FromText, NuArgs};
 
 /// Output of tokenizing CLI argv against a flag spec:
 /// `(long name, short char, takes_value)` tuples.

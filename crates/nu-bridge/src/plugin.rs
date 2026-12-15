@@ -4,7 +4,7 @@
 //! context, mapping errors, rendering outcomes, providing completions —
 //! is supplied explicitly through [`Hooks`].
 
-use crate::args::{HandleArgs, NuArgs, WsCommandMeta};
+use crate::args::{HandleArgs, NuArgs};
 use crate::error::Error;
 use crate::sigmeta::{OutputKind, SigMeta, SigShape};
 use crate::source::{CallValue, CallValues};
@@ -97,7 +97,7 @@ pub fn cmd<A, Ctx, E, Out, P>(
     prefix: &str,
 ) -> Box<dyn PluginCommand<Plugin = P>>
 where
-    A: NuArgs + HandleArgs<Ctx, Outcome = Out, Error = E> + WsCommandMeta + 'static + Sync,
+    A: NuArgs + HandleArgs<Ctx, Outcome = Out, Error = E> + 'static + Sync,
     Ctx: 'static,
     E: From<Error> + 'static,
     Out: 'static,
@@ -111,10 +111,9 @@ where
     })
 }
 
-#[allow(deprecated)]
 impl<A, Ctx, E, Out, P> SimplePluginCommand for GenericCmd<A, Ctx, E, Out, P>
 where
-    A: NuArgs + HandleArgs<Ctx, Outcome = Out, Error = E> + WsCommandMeta + 'static + Sync,
+    A: NuArgs + HandleArgs<Ctx, Outcome = Out, Error = E> + 'static + Sync,
     Ctx: 'static,
     E: From<Error> + 'static,
     Out: 'static,
@@ -148,6 +147,10 @@ where
         (self.hooks.render)(&outcome, call.head)
     }
 
+    #[allow(
+        deprecated,
+        reason = "nu 0.117 dynamic-completion hook forwards the deprecated ExperimentalMarker; no replacement API yet"
+    )]
     fn get_dynamic_completion(
         &self,
         _plugin: &P,
