@@ -181,17 +181,11 @@ fn cli_parser_edge_cases() {
 #[test]
 fn cli_help_surface() {
     let fx = Fixture::new();
-    // Top-level help still works.
-    let out = fx.run(&["--help"]);
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(String::from_utf8_lossy(&out.stdout).contains("ws list"));
-
-    // Per-command help: exit 0, help text on stdout.
+    // Help wiring smoke: every shape exits 0 with text on stdout. The
+    // text itself is pinned byte-for-byte by command_spec unit goldens;
+    // this only proves the binary routes argv there.
     for args in [
+        &["--help"][..],
         &["list", "--help"][..],
         &["list", "-h"][..],
         &["help", "list"][..],
@@ -199,6 +193,7 @@ fn cli_help_surface() {
         &["help", "worktree", "add"][..],
         &["child", "--help"][..],
         &["rex", "--help"][..],
+        &["rex", "setup", "--help"][..],
         &["rm", "--help"][..],
     ] {
         let out = fx.run(args);
@@ -209,15 +204,6 @@ fn cli_help_surface() {
         );
         assert!(!out.stdout.is_empty(), "{args:?}");
     }
-
-    let out = fx.run(&["worktree", "add", "--help"]);
-    let text = String::from_utf8_lossy(&out.stdout).into_owned();
-    assert!(text.contains("ws worktree add"), "{text}");
-    assert!(text.contains("--repo"), "{text}");
-
-    // rm help spells out the required target.
-    let out = fx.run(&["rm", "--help"]);
-    assert!(String::from_utf8_lossy(&out.stdout).contains("required; name it explicitly"));
 
     // Unknown command suggests the closest match, exit 2.
     let out = fx.run(&["lst"]);

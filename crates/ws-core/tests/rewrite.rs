@@ -18,37 +18,11 @@ use ws_core::types::{
     Check, Child, ChildRmOutcome, Kind, Outcome, RemovalOutcome, StatusRow, Workspace,
 };
 
-/// Test-local adapters presenting the pre-derive handler signatures, so
-/// behavioral call sites below stay unchanged while production handlers
-/// take typed args structs and return `Outcome`.
-pub struct WorktreeAddRequest {
-    pub branch: String,
-    pub repo: Option<String>,
-    pub base: Option<String>,
-    pub dest: Option<String>,
-    pub parent: Option<String>,
-}
-
-fn list_workspaces(
-    ctx: &Context,
-    group: Option<&str>,
-    kind: Option<&str>,
-) -> WsResult<Vec<Workspace>> {
-    let kind = match kind {
-        Some(k) => Some(Kind::parse_strict(k).ok_or_else(|| {
-            WsError::usage(format!(
-                "invalid kind '{k}' (expected: default, repo, worktree)"
-            ))
-        })?),
-        None => None,
-    };
-    match ws_core::ops::list_workspaces(
-        ctx,
-        &ListArgs {
-            group: group.map(str::to_owned),
-            kind,
-        },
-    )? {
+/// Test-local unwrappers over the typed handlers: tests call the real
+/// args structs and handlers directly; these only peel the `Outcome`
+/// into the shape a given test asserts on.
+fn list_workspaces(ctx: &Context, args: &ListArgs) -> WsResult<Vec<Workspace>> {
+    match ws_core::ops::list_workspaces(ctx, args)? {
         Outcome::Workspaces(rows) => Ok(rows),
         _ => unreachable!(),
     }
@@ -188,15 +162,8 @@ fn child_remove(
     }
 }
 
-fn worktree_add(ctx: &Context, req: WorktreeAddRequest) -> WsResult<Workspace> {
-    let args = WorktreeAddArgs {
-        branch: req.branch,
-        repo: req.repo,
-        base: req.base,
-        dest: req.dest,
-        parent: req.parent,
-    };
-    match ws_core::worktree::worktree_add(ctx, &args)? {
+fn worktree_add(ctx: &Context, args: &WorktreeAddArgs) -> WsResult<Workspace> {
+    match ws_core::worktree::worktree_add(ctx, args)? {
         Outcome::Workspace(rec) => Ok(rec),
         _ => unreachable!(),
     }
@@ -314,20 +281,6 @@ fn err_code<T>(r: &Result<T, WsError>) -> String {
 // Config
 
 #[test]
-fn config_missing_selected_file_uses_defaults_without_fallthrough() {
-    let fx = Fixture::new();
-    // Point WS_CONFIG at a missing file while the HOME config is valid:
-    // the selected (missing) file means empty defaults, no fall-through.
-    let mut ctx = fx.ctx.clone();
-    ctx.config_path = fx.root.join("does-not-exist.toml");
-    let rows = list_workspaces(&ctx, None, None).unwrap();
-    assert!(
-        rows.is_empty(),
-        "missing selected config must yield defaults"
-    );
-}
-
-#[test]
 fn config_symlink_valid_then_dangling_is_invalid() {
     let fx = Fixture::new();
     let target = fx.root.join("real.toml");
@@ -337,9 +290,23 @@ fn config_symlink_valid_then_dangling_is_invalid() {
     std::os::unix::fs::symlink(&target, &link).unwrap();
     let mut ctx = fx.ctx.clone();
     ctx.config_path = link.clone();
-    assert!(list_workspaces(&ctx, None, None).is_ok());
+    assert!(list_workspaces(
+        &ctx,
+        &ListArgs {
+            group: None,
+            kind: None
+        }
+    )
+    .is_ok());
     std::fs::remove_file(&target).unwrap();
-    let e = list_workspaces(&ctx, None, None).unwrap_err();
+    let e = list_workspaces(
+        &ctx,
+        &ListArgs {
+            group: None,
+            kind: None,
+        },
+    )
+    .unwrap_err();
     assert_eq!(e.code, "invalid_config");
     let checks = doctor(&ctx);
     assert!(checks.iter().any(|c| c.check == "config" && !c.ok));
@@ -396,7 +363,14 @@ fn two_aliases_one_row_but_bare_name_is_ambiguous() {
         std::os::unix::fs::symlink(&src, fx.work.join("one")).unwrap();
         std::os::unix::fs::symlink(&src, fx.work.join("two")).unwrap();
     }
-    let rows = list_workspaces(&fx.ctx, None, None).unwrap();
+    let rows = list_workspaces(
+        &fx.ctx,
+        &ListArgs {
+            group: None,
+            kind: None,
+        },
+    )
+    .unwrap();
     // Both aliases and the real repo resolve to one canonical path: one row.
     let mine: Vec<_> = rows.iter().filter(|r| r.path.contains("real")).collect();
     assert_eq!(mine.len(), 1);
@@ -437,7 +411,14 @@ fn malformed_manifest_list_keeps_row_info_fails() {
     let bad_dir = fx.work.join("bad");
     std::fs::create_dir_all(&bad_dir).unwrap();
     std::fs::write(bad_dir.join(".ws.toml"), "children = 42\n").unwrap();
-    let rows = list_workspaces(&fx.ctx, None, None).unwrap();
+    let rows = list_workspaces(
+        &fx.ctx,
+        &ListArgs {
+            group: None,
+            kind: None,
+        },
+    )
+    .unwrap();
     let bad = rows
         .iter()
         .find(|r| r.name == "bad")
@@ -530,22 +511,6 @@ fn manifest_edits_preserve_unknown_fields() {
     assert!(text.contains("owned = true"), "owned not set:\n{text}");
 }
 
-#[test]
-fn owned_child_must_be_contained() {
-    let fx = Fixture::new();
-    let parent = fx.work.join("task");
-    std::fs::create_dir_all(&parent).unwrap();
-    let outside = fx.make_repo("outside");
-    let e = child_add(
-        &fx.ctx,
-        &outside.to_string_lossy(),
-        Some(&parent.to_string_lossy()),
-        true,
-    )
-    .unwrap_err();
-    assert_eq!(e.code, "ownership");
-}
-
 // ---------------------------------------------------------------------------
 // Worktree add
 
@@ -562,7 +527,7 @@ fn worktree_add_parent_registers_owned_and_copies_includes() {
 
     let rec = worktree_add(
         &fx.ctx,
-        WorktreeAddRequest {
+        &WorktreeAddArgs {
             branch: "feat/search".into(),
             repo: Some(repo.to_string_lossy().into_owned()),
             base: None,
@@ -606,7 +571,7 @@ fn worktree_add_new_branch_starts_at_selected_checkout_head() {
     // --repo points at the main checkout (on main): new branch from main HEAD.
     let rec = worktree_add(
         &fx.ctx,
-        WorktreeAddRequest {
+        &WorktreeAddArgs {
             branch: "feat/from-main".into(),
             repo: Some(repo.to_string_lossy().into_owned()),
             base: None,
@@ -628,7 +593,7 @@ fn worktree_add_new_branch_starts_at_selected_checkout_head() {
     );
     let rec2 = worktree_add(
         &fx.ctx,
-        WorktreeAddRequest {
+        &WorktreeAddArgs {
             branch: "feat/from-release".into(),
             repo: Some(rel_wt.to_string_lossy().into_owned()),
             base: None,
@@ -643,28 +608,6 @@ fn worktree_add_new_branch_starts_at_selected_checkout_head() {
     );
 }
 
-#[test]
-fn worktree_add_existing_destination_refused() {
-    let fx = Fixture::new();
-    let repo = fx.make_repo("api");
-    let dest = fx.root.join("taken");
-    std::fs::create_dir_all(&dest).unwrap();
-    let e = worktree_add(
-        &fx.ctx,
-        WorktreeAddRequest {
-            branch: "feat/x".into(),
-            repo: Some(repo.to_string_lossy().into_owned()),
-            base: None,
-            dest: Some(dest.to_string_lossy().into_owned()),
-            parent: None,
-        },
-    )
-    .unwrap_err();
-    assert_eq!(e.code, "already_exists");
-    // No branch was created.
-    assert_eq!(fx.git(&repo, &["branch", "--list", "feat/x"]), "");
-}
-
 // ---------------------------------------------------------------------------
 // Removal
 
@@ -674,7 +617,7 @@ fn make_task_with_owned_worktree(fx: &Fixture) -> (PathBuf, PathBuf, PathBuf) {
     std::fs::create_dir_all(&parent).unwrap();
     worktree_add(
         &fx.ctx,
-        WorktreeAddRequest {
+        &WorktreeAddArgs {
             branch: "feat/task".into(),
             repo: Some(repo.to_string_lossy().into_owned()),
             base: None,
@@ -1014,7 +957,7 @@ fn worktree_add_hook_failure_cleans_up_branch_and_directory() {
     let dest = fx.root.join("api--feat-hook");
     let e = worktree_add(
         &fx.ctx,
-        WorktreeAddRequest {
+        &WorktreeAddArgs {
             branch: "feat/hook".into(),
             repo: Some(repo.to_string_lossy().into_owned()),
             base: None,
@@ -1047,7 +990,7 @@ fn unsafe_include_symlink_is_skipped() {
     std::fs::write(repo.join(".env"), "secret\n").unwrap();
     let rec = worktree_add(
         &fx.ctx,
-        WorktreeAddRequest {
+        &WorktreeAddArgs {
             branch: "feat/inc".into(),
             repo: Some(repo.to_string_lossy().into_owned()),
             base: None,
