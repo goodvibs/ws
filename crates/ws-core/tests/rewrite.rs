@@ -18,9 +18,9 @@ use ws_core::types::{
     Check, Child, ChildRmOutcome, Kind, Outcome, RemovalOutcome, StatusRow, Workspace,
 };
 
-/// Test-local unwrappers over the typed handlers: tests call the real
-/// args structs and handlers directly; these only peel the `Outcome`
-/// into the shape a given test asserts on.
+/// Test-local unwrappers over the typed handlers: each takes the
+/// command's real args struct and only peels the `Outcome` into the
+/// shape a given test asserts on.
 fn list_workspaces(ctx: &Context, args: &ListArgs) -> WsResult<Vec<Workspace>> {
     match ws_core::ops::list_workspaces(ctx, args)? {
         Outcome::Workspaces(rows) => Ok(rows),
@@ -28,135 +28,64 @@ fn list_workspaces(ctx: &Context, args: &ListArgs) -> WsResult<Vec<Workspace>> {
     }
 }
 
-fn info(ctx: &Context, target: Option<&str>) -> WsResult<Workspace> {
-    match ws_core::ops::info(
-        ctx,
-        &InfoArgs {
-            target: target.map(str::to_owned),
-        },
-    )? {
+fn info(ctx: &Context, args: &InfoArgs) -> WsResult<Workspace> {
+    match ws_core::ops::info(ctx, args)? {
         Outcome::Workspace(rec) => Ok(rec),
         _ => unreachable!(),
     }
 }
 
-fn resolve_path(ctx: &Context, target: Option<&str>) -> WsResult<PathBuf> {
-    match ws_core::ops::resolve_path(
-        ctx,
-        &PathArgs {
-            target: target.map(str::to_owned),
-            pick: false,
-            lenient: false,
-        },
-    )? {
+fn resolve_path(ctx: &Context, args: &PathArgs) -> WsResult<PathBuf> {
+    match ws_core::ops::resolve_path(ctx, args)? {
         Outcome::Text(s) => Ok(PathBuf::from(s)),
         _ => unreachable!(),
     }
 }
 
-fn create_workspace(
-    ctx: &Context,
-    name_or_path: &str,
-    group: Option<&str>,
-    git_init: bool,
-) -> WsResult<Workspace> {
-    let args = CreateArgs {
-        name_or_path: name_or_path.to_owned(),
-        group: group.map(str::to_owned),
-        git: git_init,
-    };
-    match ws_core::ops::create_workspace(ctx, &args)? {
+fn create_workspace(ctx: &Context, args: &CreateArgs) -> WsResult<Workspace> {
+    match ws_core::ops::create_workspace(ctx, args)? {
         Outcome::Workspace(rec) => Ok(rec),
         _ => unreachable!(),
     }
 }
 
-fn child_add(ctx: &Context, target: &str, parent: Option<&str>, owned: bool) -> WsResult<Child> {
-    let args = ChildAddArgs {
-        target: target.to_owned(),
-        parent: parent.map(str::to_owned),
-        owned,
-    };
-    match ws_core::ops::child_add(ctx, &args)? {
+fn child_add(ctx: &Context, args: &ChildAddArgs) -> WsResult<Child> {
+    match ws_core::ops::child_add(ctx, args)? {
         Outcome::Child(child) => Ok(child),
         _ => unreachable!(),
     }
 }
 
-fn workspace_status(ctx: &Context, target: Option<&str>) -> WsResult<Vec<StatusRow>> {
-    match ws_core::ops::workspace_status(
-        ctx,
-        &StatusArgs {
-            target: target.map(str::to_owned),
-        },
-    )? {
+fn workspace_status(ctx: &Context, args: &StatusArgs) -> WsResult<Vec<StatusRow>> {
+    match ws_core::ops::workspace_status(ctx, args)? {
         Outcome::Statuses(rows) => Ok(rows),
         _ => unreachable!(),
     }
 }
 
-fn doctor(ctx: &Context) -> Vec<Check> {
-    match ws_core::ops::doctor(ctx, &DoctorArgs {}).unwrap() {
+fn doctor(ctx: &Context, args: &DoctorArgs) -> Vec<Check> {
+    match ws_core::ops::doctor(ctx, args).unwrap() {
         Outcome::Checks(checks) => checks,
         _ => unreachable!(),
     }
 }
 
-fn remove_workspace(
-    ctx: &Context,
-    target: Option<&str>,
-    recursive: bool,
-    force: bool,
-    dry_run: bool,
-) -> WsResult<RemovalOutcome> {
-    let target = target
-        .map(str::to_owned)
-        .unwrap_or_else(|| ctx.cwd.to_string_lossy().into_owned());
-    let args = RmArgs {
-        target: Some(target),
-        recursive,
-        force,
-        dry_run,
-    };
-    match ws_core::removal::remove_workspace(ctx, &args)? {
+fn remove_workspace(ctx: &Context, args: &RmArgs) -> WsResult<RemovalOutcome> {
+    match ws_core::removal::remove_workspace(ctx, args)? {
         Outcome::Removal(outcome) => Ok(outcome),
         _ => unreachable!(),
     }
 }
 
-fn worktree_remove(
-    ctx: &Context,
-    target: Option<&str>,
-    force: bool,
-    dry_run: bool,
-) -> WsResult<RemovalOutcome> {
-    let args = WorktreeRmArgs {
-        target: target.map(str::to_owned),
-        force,
-        dry_run,
-    };
-    match ws_core::removal::worktree_remove(ctx, &args)? {
+fn worktree_remove(ctx: &Context, args: &WorktreeRmArgs) -> WsResult<RemovalOutcome> {
+    match ws_core::removal::worktree_remove(ctx, args)? {
         Outcome::Removal(outcome) => Ok(outcome),
         _ => unreachable!(),
     }
 }
 
-fn child_remove(
-    ctx: &Context,
-    parent_target: Option<&str>,
-    reference: &str,
-    delete: bool,
-    force: bool,
-    dry_run: bool,
-) -> WsResult<ChildRmOutcome> {
-    let args = ChildRmArgs {
-        target: reference.to_owned(),
-        parent: parent_target.map(str::to_owned),
-        delete,
-        force,
-        dry_run,
-    };
-    match ws_core::removal::child_remove(ctx, &args)? {
+fn child_remove(ctx: &Context, args: &ChildRmArgs) -> WsResult<ChildRmOutcome> {
+    match ws_core::removal::child_remove(ctx, args)? {
         Outcome::ChildRm(outcome) => Ok(outcome),
         _ => unreachable!(),
     }
@@ -308,7 +237,7 @@ fn config_symlink_valid_then_dangling_is_invalid() {
     )
     .unwrap_err();
     assert_eq!(e.code, "invalid_config");
-    let checks = doctor(&ctx);
+    let checks = doctor(&ctx, &DoctorArgs {});
     assert!(checks.iter().any(|c| c.check == "config" && !c.ok));
 }
 
@@ -322,7 +251,13 @@ fn alias_record_and_unlink_preview_leave_target_alone() {
     let alias = fx.work.join("editor");
     #[cfg(unix)]
     std::os::unix::fs::symlink(&src, &alias).unwrap();
-    let rec = info(&fx.ctx, Some("work/editor")).unwrap();
+    let rec = info(
+        &fx.ctx,
+        &InfoArgs {
+            target: Some("work/editor".into()),
+        },
+    )
+    .unwrap();
     assert_eq!(rec.name, "editor");
     assert_eq!(rec.entry, alias.to_string_lossy());
     assert_eq!(
@@ -331,7 +266,16 @@ fn alias_record_and_unlink_preview_leave_target_alone() {
     );
     assert_eq!(rec.group.as_deref(), Some("work"));
 
-    let outcome = remove_workspace(&fx.ctx, Some("work/editor"), false, false, true).unwrap();
+    let outcome = remove_workspace(
+        &fx.ctx,
+        &RmArgs {
+            target: Some("work/editor".into()),
+            recursive: false,
+            force: false,
+            dry_run: true,
+        },
+    )
+    .unwrap();
     match outcome {
         RemovalOutcome::Preview(p) => {
             assert_eq!(p.actions.len(), 1);
@@ -341,7 +285,16 @@ fn alias_record_and_unlink_preview_leave_target_alone() {
         }
         _ => panic!("expected preview"),
     }
-    let outcome = remove_workspace(&fx.ctx, Some("work/editor"), false, false, false).unwrap();
+    let outcome = remove_workspace(
+        &fx.ctx,
+        &RmArgs {
+            target: Some("work/editor".into()),
+            recursive: false,
+            force: false,
+            dry_run: false,
+        },
+    )
+    .unwrap();
     match outcome {
         RemovalOutcome::Done(r) => {
             assert_eq!(r.kind, Kind::Symlink);
@@ -382,22 +335,80 @@ fn two_aliases_one_row_but_bare_name_is_ambiguous() {
         std::os::unix::fs::symlink(&src, fx.work.join("dup2")).unwrap();
         // rename trick: make bare name 'dup' match two entries in two groups is
         // covered by origin; here qualified names must resolve distinctly.
-        let a = resolve_path(&fx.ctx, Some("work/dup")).unwrap();
-        let b = resolve_path(&fx.ctx, Some("work/dup2")).unwrap();
+        let a = resolve_path(
+            &fx.ctx,
+            &PathArgs {
+                target: Some("work/dup".into()),
+                pick: false,
+                lenient: false,
+            },
+        )
+        .unwrap();
+        let b = resolve_path(
+            &fx.ctx,
+            &PathArgs {
+                target: Some("work/dup2".into()),
+                pick: false,
+                lenient: false,
+            },
+        )
+        .unwrap();
         assert_eq!(a, b);
-        assert_eq!(info(&fx.ctx, Some("work/dup")).unwrap().name, "dup");
+        assert_eq!(
+            info(
+                &fx.ctx,
+                &InfoArgs {
+                    target: Some("work/dup".into()),
+                },
+            )
+            .unwrap()
+            .name,
+            "dup"
+        );
     }
 }
 
 #[test]
 fn create_duplicate_and_bad_group_name_fail() {
     let fx = Fixture::new();
-    create_workspace(&fx.ctx, "proj", Some("work"), false).unwrap();
-    let e = create_workspace(&fx.ctx, "proj", Some("work"), false).unwrap_err();
+    create_workspace(
+        &fx.ctx,
+        &CreateArgs {
+            name_or_path: "proj".into(),
+            group: Some("work".into()),
+            git: false,
+        },
+    )
+    .unwrap();
+    let e = create_workspace(
+        &fx.ctx,
+        &CreateArgs {
+            name_or_path: "proj".into(),
+            group: Some("work".into()),
+            git: false,
+        },
+    )
+    .unwrap_err();
     assert_eq!(e.code, "already_exists");
-    let e = create_workspace(&fx.ctx, "a/b", Some("work"), false).unwrap_err();
+    let e = create_workspace(
+        &fx.ctx,
+        &CreateArgs {
+            name_or_path: "a/b".into(),
+            group: Some("work".into()),
+            git: false,
+        },
+    )
+    .unwrap_err();
     assert_eq!(e.code, "invalid_path");
-    let e = create_workspace(&fx.ctx, "x", Some("nope"), false).unwrap_err();
+    let e = create_workspace(
+        &fx.ctx,
+        &CreateArgs {
+            name_or_path: "x".into(),
+            group: Some("nope".into()),
+            git: false,
+        },
+    )
+    .unwrap_err();
     assert_eq!(e.code, "not_found");
 }
 
@@ -429,7 +440,13 @@ fn malformed_manifest_list_keeps_row_info_fails() {
         rows.iter().any(|r| r.name == "good"),
         "sibling stays visible"
     );
-    let e = info(&fx.ctx, Some("work/bad")).unwrap_err();
+    let e = info(
+        &fx.ctx,
+        &InfoArgs {
+            target: Some("work/bad".into()),
+        },
+    )
+    .unwrap_err();
     assert_eq!(e.code, "invalid_manifest");
     let _ = good;
 }
@@ -445,9 +462,11 @@ fn child_add_owned_reference_and_readd_updates() {
 
     let c = child_add(
         &fx.ctx,
-        &inner.to_string_lossy(),
-        Some(&parent.to_string_lossy()),
-        true,
+        &ChildAddArgs {
+            target: inner.to_string_lossy().into_owned(),
+            parent: Some(parent.to_string_lossy().into_owned()),
+            owned: true,
+        },
     )
     .unwrap();
     assert!(c.owned);
@@ -458,9 +477,11 @@ fn child_add_owned_reference_and_readd_updates() {
     // Re-adding as a reference updates ownership without duplicating.
     let c2 = child_add(
         &fx.ctx,
-        &inner.to_string_lossy(),
-        Some(&parent.to_string_lossy()),
-        false,
+        &ChildAddArgs {
+            target: inner.to_string_lossy().into_owned(),
+            parent: Some(parent.to_string_lossy().into_owned()),
+            owned: false,
+        },
     )
     .unwrap();
     assert!(!c2.owned);
@@ -474,14 +495,22 @@ fn child_add_owned_reference_and_readd_updates() {
     // External reference stores the absolute spelling.
     let c3 = child_add(
         &fx.ctx,
-        &ext.to_string_lossy(),
-        Some(&parent.to_string_lossy()),
-        false,
+        &ChildAddArgs {
+            target: ext.to_string_lossy().into_owned(),
+            parent: Some(parent.to_string_lossy().into_owned()),
+            owned: false,
+        },
     )
     .unwrap();
     assert_eq!(c3.raw_path, ext.to_string_lossy());
 
-    let rec = info(&fx.ctx, Some(&parent.to_string_lossy())).unwrap();
+    let rec = info(
+        &fx.ctx,
+        &InfoArgs {
+            target: Some(parent.to_string_lossy().into_owned()),
+        },
+    )
+    .unwrap();
     assert_eq!(rec.children.unwrap().len(), 2);
 }
 
@@ -499,9 +528,11 @@ fn manifest_edits_preserve_unknown_fields() {
     std::fs::create_dir_all(&x).unwrap();
     child_add(
         &fx.ctx,
-        &x.to_string_lossy(),
-        Some(&parent.to_string_lossy()),
-        true,
+        &ChildAddArgs {
+            target: x.to_string_lossy().into_owned(),
+            parent: Some(parent.to_string_lossy().into_owned()),
+            owned: true,
+        },
     )
     .unwrap();
     let text = fx.manifest_text(&parent);
@@ -634,11 +665,29 @@ fn make_task_with_owned_worktree(fx: &Fixture) -> (PathBuf, PathBuf, PathBuf) {
 fn removal_requires_recursive_and_preview_orders_children_first() {
     let fx = Fixture::new();
     let (repo, parent, wt) = make_task_with_owned_worktree(&fx);
-    let e = remove_workspace(&fx.ctx, Some("work/task"), false, false, false).unwrap_err();
+    let e = remove_workspace(
+        &fx.ctx,
+        &RmArgs {
+            target: Some("work/task".into()),
+            recursive: false,
+            force: false,
+            dry_run: false,
+        },
+    )
+    .unwrap_err();
     assert_eq!(e.code, "ownership");
     assert!(wt.exists());
 
-    let outcome = remove_workspace(&fx.ctx, Some("work/task"), true, false, true).unwrap();
+    let outcome = remove_workspace(
+        &fx.ctx,
+        &RmArgs {
+            target: Some("work/task".into()),
+            recursive: true,
+            force: false,
+            dry_run: true,
+        },
+    )
+    .unwrap();
     match outcome {
         RemovalOutcome::Preview(p) => {
             assert_eq!(p.actions.len(), 2);
@@ -650,7 +699,16 @@ fn removal_requires_recursive_and_preview_orders_children_first() {
     }
     assert!(parent.exists(), "dry-run must not mutate");
 
-    let outcome = remove_workspace(&fx.ctx, Some("work/task"), true, false, false).unwrap();
+    let outcome = remove_workspace(
+        &fx.ctx,
+        &RmArgs {
+            target: Some("work/task".into()),
+            recursive: true,
+            force: false,
+            dry_run: false,
+        },
+    )
+    .unwrap();
     match outcome {
         RemovalOutcome::Done(r) => {
             assert!(r.removed);
@@ -678,12 +736,29 @@ fn removal_retry_replans_replacement_at_owned_path() {
     let (repo, parent, wt) = make_task_with_owned_worktree(&fx);
     // Remove only the child worktree via worktree rm, then recreate a plain
     // directory at the owned path (simulating a recreated replacement).
-    worktree_remove(&fx.ctx, Some(&wt.to_string_lossy()), false, false).unwrap();
+    worktree_remove(
+        &fx.ctx,
+        &WorktreeRmArgs {
+            target: Some(wt.to_string_lossy().into_owned()),
+            force: false,
+            dry_run: false,
+        },
+    )
+    .unwrap();
     std::fs::create_dir_all(&wt).unwrap();
     std::fs::write(wt.join("new.txt"), "replacement\n").unwrap();
     // Fresh recursive removal plans from current disk state: the registered
     // owned path is removed again, no receipt consulted.
-    let outcome = remove_workspace(&fx.ctx, Some("work/task"), true, false, false).unwrap();
+    let outcome = remove_workspace(
+        &fx.ctx,
+        &RmArgs {
+            target: Some("work/task".into()),
+            recursive: true,
+            force: false,
+            dry_run: false,
+        },
+    )
+    .unwrap();
     assert!(matches!(outcome, RemovalOutcome::Done(_)));
     assert!(!parent.exists());
     assert!(repo.exists());
@@ -692,7 +767,16 @@ fn removal_retry_replans_replacement_at_owned_path() {
 #[test]
 fn removal_missing_root_is_not_found() {
     let fx = Fixture::new();
-    let e = remove_workspace(&fx.ctx, Some("work/ghost"), false, false, false).unwrap_err();
+    let e = remove_workspace(
+        &fx.ctx,
+        &RmArgs {
+            target: Some("work/ghost".into()),
+            recursive: false,
+            force: false,
+            dry_run: false,
+        },
+    )
+    .unwrap_err();
     assert_eq!(e.code, "not_found");
 }
 
@@ -702,7 +786,16 @@ fn removal_unregistered_clone_is_ordinary_content() {
     let parent = fx.work.join("task");
     std::fs::create_dir_all(parent.join("scratch")).unwrap();
     // An unregistered, unpinned nested clone: consumed with the parent.
-    let outcome = remove_workspace(&fx.ctx, Some("work/task"), true, false, true).unwrap();
+    let outcome = remove_workspace(
+        &fx.ctx,
+        &RmArgs {
+            target: Some("work/task".into()),
+            recursive: true,
+            force: false,
+            dry_run: true,
+        },
+    )
+    .unwrap();
     match outcome {
         RemovalOutcome::Preview(p) => {
             assert!(p.consumes_contents);
@@ -711,7 +804,16 @@ fn removal_unregistered_clone_is_ordinary_content() {
         }
         _ => panic!("expected preview"),
     }
-    remove_workspace(&fx.ctx, Some("work/task"), true, false, false).unwrap();
+    remove_workspace(
+        &fx.ctx,
+        &RmArgs {
+            target: Some("work/task".into()),
+            recursive: true,
+            force: false,
+            dry_run: false,
+        },
+    )
+    .unwrap();
     assert!(!parent.exists());
 }
 
@@ -719,12 +821,29 @@ fn removal_unregistered_clone_is_ordinary_content() {
 fn removal_protected_roots_refused() {
     let fx = Fixture::new();
     for target in ["/", &fx.home.to_string_lossy(), &fx.work.to_string_lossy()] {
-        let e = remove_workspace(&fx.ctx, Some(target), true, true, false).unwrap_err();
+        let e = remove_workspace(
+            &fx.ctx,
+            &RmArgs {
+                target: Some(target.into()),
+                recursive: true,
+                force: true,
+                dry_run: false,
+            },
+        )
+        .unwrap_err();
         assert_eq!(e.code, "protected", "target {target}");
     }
     // cwd or its ancestor: ctx cwd is fx.case; removing fx.root contains it.
-    let e =
-        remove_workspace(&fx.ctx, Some(&fx.root.to_string_lossy()), true, true, false).unwrap_err();
+    let e = remove_workspace(
+        &fx.ctx,
+        &RmArgs {
+            target: Some(fx.root.to_string_lossy().into_owned()),
+            recursive: true,
+            force: true,
+            dry_run: false,
+        },
+    )
+    .unwrap_err();
     assert_eq!(e.code, "protected");
 }
 
@@ -733,10 +852,26 @@ fn dirty_worktree_needs_force_and_branch_survives() {
     let fx = Fixture::new();
     let (repo, _parent, wt) = make_task_with_owned_worktree(&fx);
     std::fs::write(wt.join("file.txt"), "dirty\n").unwrap();
-    let e = worktree_remove(&fx.ctx, Some(&wt.to_string_lossy()), false, false).unwrap_err();
+    let e = worktree_remove(
+        &fx.ctx,
+        &WorktreeRmArgs {
+            target: Some(wt.to_string_lossy().into_owned()),
+            force: false,
+            dry_run: false,
+        },
+    )
+    .unwrap_err();
     assert_eq!(e.code, "git_refused");
     assert!(wt.exists());
-    worktree_remove(&fx.ctx, Some(&wt.to_string_lossy()), true, false).unwrap();
+    worktree_remove(
+        &fx.ctx,
+        &WorktreeRmArgs {
+            target: Some(wt.to_string_lossy().into_owned()),
+            force: true,
+            dry_run: false,
+        },
+    )
+    .unwrap();
     assert!(!wt.exists());
     assert_eq!(
         fx.git(&repo, &["branch", "--list", "feat/task"]),
@@ -749,8 +884,16 @@ fn main_repo_removal_rules() {
     let fx = Fixture::new();
     let repo = fx.make_repo("api");
     // Without --force: refused.
-    let e =
-        remove_workspace(&fx.ctx, Some(&repo.to_string_lossy()), false, false, false).unwrap_err();
+    let e = remove_workspace(
+        &fx.ctx,
+        &RmArgs {
+            target: Some(repo.to_string_lossy().into_owned()),
+            recursive: false,
+            force: false,
+            dry_run: false,
+        },
+    )
+    .unwrap_err();
     assert_eq!(e.code, "git_refused");
     // Linked worktree outside the plan: refused even with --force.
     let wt = fx.root.join("linked");
@@ -765,8 +908,16 @@ fn main_repo_removal_rules() {
             "feat/linked",
         ],
     );
-    let e =
-        remove_workspace(&fx.ctx, Some(&repo.to_string_lossy()), false, true, false).unwrap_err();
+    let e = remove_workspace(
+        &fx.ctx,
+        &RmArgs {
+            target: Some(repo.to_string_lossy().into_owned()),
+            recursive: false,
+            force: true,
+            dry_run: false,
+        },
+    )
+    .unwrap_err();
     assert_eq!(e.code, "git_refused");
     assert!(repo.exists());
 }
@@ -778,11 +929,13 @@ fn child_rm_detach_then_delete_owned() {
     // Plain detach leaves the directory.
     let outcome = child_remove(
         &fx.ctx,
-        Some(&parent.to_string_lossy()),
-        "api",
-        false,
-        false,
-        false,
+        &ChildRmArgs {
+            target: "api".into(),
+            parent: Some(parent.to_string_lossy().into_owned()),
+            delete: false,
+            force: false,
+            dry_run: false,
+        },
     )
     .unwrap();
     match outcome {
@@ -798,18 +951,22 @@ fn child_rm_detach_then_delete_owned() {
     // Re-register owned, then delete.
     child_add(
         &fx.ctx,
-        &wt.to_string_lossy(),
-        Some(&parent.to_string_lossy()),
-        true,
+        &ChildAddArgs {
+            target: wt.to_string_lossy().into_owned(),
+            parent: Some(parent.to_string_lossy().into_owned()),
+            owned: true,
+        },
     )
     .unwrap();
     let outcome = child_remove(
         &fx.ctx,
-        Some(&parent.to_string_lossy()),
-        "api",
-        true,
-        false,
-        false,
+        &ChildRmArgs {
+            target: "api".into(),
+            parent: Some(parent.to_string_lossy().into_owned()),
+            delete: true,
+            force: false,
+            dry_run: false,
+        },
     )
     .unwrap();
     match outcome {
@@ -833,19 +990,23 @@ fn child_rm_delete_missing_owned_detaches_without_delete() {
     std::fs::create_dir_all(&inner).unwrap();
     child_add(
         &fx.ctx,
-        &inner.to_string_lossy(),
-        Some(&parent.to_string_lossy()),
-        true,
+        &ChildAddArgs {
+            target: inner.to_string_lossy().into_owned(),
+            parent: Some(parent.to_string_lossy().into_owned()),
+            owned: true,
+        },
     )
     .unwrap();
     std::fs::remove_dir_all(&inner).unwrap();
     let outcome = child_remove(
         &fx.ctx,
-        Some(&parent.to_string_lossy()),
-        "gone",
-        true,
-        false,
-        false,
+        &ChildRmArgs {
+            target: "gone".into(),
+            parent: Some(parent.to_string_lossy().into_owned()),
+            delete: true,
+            force: false,
+            dry_run: false,
+        },
     )
     .unwrap();
     match outcome {
@@ -867,15 +1028,26 @@ fn symlink_ancestor_refused() {
     // Removing a path *through* the alias is refused...
     std::fs::create_dir_all(repo.join("sub")).unwrap();
     let through = format!("{}/sub", target.display());
-    let e2 = remove_workspace(&fx.ctx, Some(&through), false, false, false).unwrap_err();
+    let e2 = remove_workspace(
+        &fx.ctx,
+        &RmArgs {
+            target: Some(through),
+            recursive: false,
+            force: false,
+            dry_run: false,
+        },
+    )
+    .unwrap_err();
     assert_eq!(e2.code, "protected");
     // ...while naming the alias itself unlinks only the alias.
     let outcome = remove_workspace(
         &fx.ctx,
-        Some(&target.to_string_lossy()),
-        false,
-        false,
-        false,
+        &RmArgs {
+            target: Some(target.to_string_lossy().into_owned()),
+            recursive: false,
+            force: false,
+            dry_run: false,
+        },
     )
     .unwrap();
     assert!(matches!(outcome, RemovalOutcome::Done(_)));
@@ -891,13 +1063,25 @@ fn status_plain_dirty_and_git_failure() {
     let fx = Fixture::new();
     let plain = fx.work.join("plain");
     std::fs::create_dir_all(&plain).unwrap();
-    let rows = workspace_status(&fx.ctx, Some(&plain.to_string_lossy())).unwrap();
+    let rows = workspace_status(
+        &fx.ctx,
+        &StatusArgs {
+            target: Some(plain.to_string_lossy().into_owned()),
+        },
+    )
+    .unwrap();
     assert_eq!(rows[0].dirty, Some(false));
     assert_eq!(rows[0].branch, None);
 
     let repo = fx.make_repo("api");
     std::fs::write(repo.join("file.txt"), "changed\n").unwrap();
-    let rows = workspace_status(&fx.ctx, Some(&repo.to_string_lossy())).unwrap();
+    let rows = workspace_status(
+        &fx.ctx,
+        &StatusArgs {
+            target: Some(repo.to_string_lossy().into_owned()),
+        },
+    )
+    .unwrap();
     assert_eq!(rows[0].dirty, Some(true));
     assert!(rows[0].changes.unwrap() >= 1);
     assert_eq!(rows[0].branch.as_deref(), Some("main"));
@@ -906,7 +1090,13 @@ fn status_plain_dirty_and_git_failure() {
     let broken = fx.work.join("broken");
     std::fs::create_dir_all(&broken).unwrap();
     std::fs::write(broken.join(".git"), "garbage\n").unwrap();
-    let rows = workspace_status(&fx.ctx, Some(&broken.to_string_lossy())).unwrap();
+    let rows = workspace_status(
+        &fx.ctx,
+        &StatusArgs {
+            target: Some(broken.to_string_lossy().into_owned()),
+        },
+    )
+    .unwrap();
     assert_eq!(rows[0].kind, Kind::Worktree);
     assert!(
         rows[0].error.is_some(),
@@ -923,7 +1113,7 @@ fn doctor_reports_invalid_config_but_runs() {
     let bad_cfg = fx.root.join("bad.toml");
     std::fs::write(&bad_cfg, "groups = 5\n").unwrap();
     ctx.config_path = bad_cfg;
-    let checks = doctor(&ctx);
+    let checks = doctor(&ctx, &DoctorArgs {});
     assert!(checks.iter().any(|c| c.check == "config" && !c.ok));
     assert!(checks.iter().any(|c| c.check == "binary"));
 }
@@ -1024,11 +1214,13 @@ fn legacy_external_owned_detaches_but_never_deletes() {
     // Delete is refused: ownership is invalid for an external path.
     let e = child_remove(
         &fx.ctx,
-        Some(&parent.to_string_lossy()),
-        "ext",
-        true,
-        false,
-        false,
+        &ChildRmArgs {
+            target: "ext".into(),
+            parent: Some(parent.to_string_lossy().into_owned()),
+            delete: true,
+            force: false,
+            dry_run: false,
+        },
     )
     .unwrap_err();
     assert_eq!(e.code, "ownership");
@@ -1036,11 +1228,13 @@ fn legacy_external_owned_detaches_but_never_deletes() {
     // Plain detach works without touching the directory.
     let outcome = child_remove(
         &fx.ctx,
-        Some(&parent.to_string_lossy()),
-        "ext",
-        false,
-        false,
-        false,
+        &ChildRmArgs {
+            target: "ext".into(),
+            parent: Some(parent.to_string_lossy().into_owned()),
+            delete: false,
+            force: false,
+            dry_run: false,
+        },
     )
     .unwrap();
     match outcome {
@@ -1062,11 +1256,13 @@ fn child_delete_partial_when_detach_fails_then_retry_detaches() {
     std::fs::write(&locks, "not a directory").unwrap();
     let e = child_remove(
         &fx.ctx,
-        Some(&parent.to_string_lossy()),
-        "api",
-        true,
-        false,
-        false,
+        &ChildRmArgs {
+            target: "api".into(),
+            parent: Some(parent.to_string_lossy().into_owned()),
+            delete: true,
+            force: false,
+            dry_run: false,
+        },
     )
     .unwrap_err();
     assert_eq!(e.code, "partial", "error: {e}");
@@ -1090,11 +1286,13 @@ fn child_delete_partial_when_detach_fails_then_retry_detaches() {
     std::fs::remove_file(&locks).unwrap();
     let outcome = child_remove(
         &fx.ctx,
-        Some(&parent.to_string_lossy()),
-        "api",
-        true,
-        false,
-        false,
+        &ChildRmArgs {
+            target: "api".into(),
+            parent: Some(parent.to_string_lossy().into_owned()),
+            delete: true,
+            force: false,
+            dry_run: false,
+        },
     )
     .unwrap();
     match outcome {
@@ -1113,13 +1311,21 @@ fn status_missing_child_is_marked() {
     std::fs::create_dir_all(&inner).unwrap();
     child_add(
         &fx.ctx,
-        &inner.to_string_lossy(),
-        Some(&parent.to_string_lossy()),
-        false,
+        &ChildAddArgs {
+            target: inner.to_string_lossy().into_owned(),
+            parent: Some(parent.to_string_lossy().into_owned()),
+            owned: false,
+        },
     )
     .unwrap();
     std::fs::remove_dir_all(&inner).unwrap();
-    let rows = workspace_status(&fx.ctx, Some(&parent.to_string_lossy())).unwrap();
+    let rows = workspace_status(
+        &fx.ctx,
+        &StatusArgs {
+            target: Some(parent.to_string_lossy().into_owned()),
+        },
+    )
+    .unwrap();
     let child = rows.iter().find(|r| r.role == "child").unwrap();
     assert!(child.missing);
     assert_eq!(child.kind, Kind::Missing);
@@ -1156,6 +1362,11 @@ fn writer_lock_blocks_until_released() {
 #[test]
 fn err_code_helper_sanity() {
     let fx = Fixture::new();
-    let e = info(&fx.ctx, Some("work/ghost"));
+    let e = info(
+        &fx.ctx,
+        &InfoArgs {
+            target: Some("work/ghost".into()),
+        },
+    );
     assert_eq!(err_code(&e), "not_found");
 }
