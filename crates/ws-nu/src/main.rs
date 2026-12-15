@@ -14,6 +14,8 @@ use ws_core::discovery;
 use ws_core::error::WsError;
 use ws_core::types::{ChildRmOutcome, Outcome, RemovalOutcome, Workspace};
 
+mod value_ser;
+
 struct WsPlugin;
 
 impl Plugin for WsPlugin {
@@ -90,35 +92,6 @@ fn labeled(e: WsError) -> LabeledError {
     }
 }
 
-fn json_to_value(v: &serde_json::Value, span: Span) -> Value {
-    match v {
-        serde_json::Value::Null => Value::nothing(span),
-        serde_json::Value::Bool(b) => Value::bool(*b, span),
-        serde_json::Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                Value::int(i, span)
-            } else if let Some(u) = n.as_u64() {
-                Value::int(i64::try_from(u).unwrap_or(i64::MAX), span)
-            } else if let Some(f) = n.as_f64() {
-                Value::float(f, span)
-            } else {
-                Value::nothing(span)
-            }
-        }
-        serde_json::Value::String(s) => Value::string(s.clone(), span),
-        serde_json::Value::Array(items) => {
-            Value::list(items.iter().map(|i| json_to_value(i, span)).collect(), span)
-        }
-        serde_json::Value::Object(map) => {
-            let mut rec = Record::new();
-            for (k, val) in map {
-                rec.push(k.clone(), json_to_value(val, span));
-            }
-            Value::record(rec, span)
-        }
-    }
-}
-
 /// Typed conversion for `Workspace` by iterating the core display
 /// table: `modified` becomes a native Nu datetime from the core
 /// datetime type (the one hand-written conversion seam); children keep
@@ -157,9 +130,8 @@ fn workspaces_value(rows: &[Workspace], span: Span) -> Value {
 }
 
 fn to_value<T: serde::Serialize>(v: &T, span: Span) -> Result<Value, LabeledError> {
-    let json = serde_json::to_value(v)
-        .map_err(|e| LabeledError::new(format!("could not serialize result: {e}")))?;
-    Ok(json_to_value(&json, span))
+    value_ser::to_value(v, span)
+        .map_err(|e| LabeledError::new(format!("could not serialize result: {e}")))
 }
 
 fn suggestions(items: Vec<String>, span: Span) -> Vec<DynamicSuggestion> {
