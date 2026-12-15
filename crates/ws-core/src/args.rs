@@ -444,4 +444,68 @@ mod tests {
         let metas: HashSet<&str> = SIGMETAS.iter().map(|m| m.name).collect();
         assert_eq!(nu_names, metas);
     }
+    /// Negative corpus for the Nushell surface: the shared validation
+    /// path rejects bad calls with the same diagnostics as the CLI.
+    #[test]
+    fn from_values_rejects_bad_calls() {
+        // Extra positionals.
+        let e = InfoArgs::from_values(&values(&["a", "b"], &[])).unwrap_err();
+        assert_eq!(e.message, "expected at most one target");
+        let e = DoctorArgs::from_values(&values(&["x"], &[])).unwrap_err();
+        assert_eq!(
+            e.message,
+            "expected arguments, got 1 positional argument(s)"
+        );
+        // Missing required positionals.
+        let e = CreateArgs::from_values(&values(&[], &[])).unwrap_err();
+        assert_eq!(
+            e.message,
+            "expected NAME_OR_PATH, got 0 positional argument(s)"
+        );
+        let e = CompleteArgs::from_values(&values(&[], &[])).unwrap_err();
+        assert_eq!(e.message, "expected KIND, got 0 positional argument(s)");
+        // The per-command custom missing message applies on this surface too.
+        let e = RmArgs::from_values(&values(&[], &[])).unwrap_err();
+        assert_eq!(e.message, "rm requires a target; name it explicitly");
+        // Present-but-non-text: supplied for arity, missing for text.
+        let present = CallValues {
+            positionals: vec![Some(CallValue::Present)],
+            named: vec![],
+        };
+        let e = CreateArgs::from_values(&present).unwrap_err();
+        assert_eq!(
+            e.message,
+            "expected NAME_OR_PATH, got 1 positional argument(s)"
+        );
+        assert_eq!(InfoArgs::from_values(&present).unwrap().target, None);
+        // Bool scalars coerce to text in core, not in the adapter.
+        let bools = CallValues {
+            positionals: vec![Some(CallValue::Bool(true))],
+            named: vec![],
+        };
+        assert_eq!(
+            CreateArgs::from_values(&bools).unwrap().name_or_path,
+            "true"
+        );
+        // Present optional flag reads as not given; Bool(false) switch is off.
+        let a =
+            ListArgs::from_values(&values(&[], &[("group", Some(CallValue::Present))])).unwrap();
+        assert_eq!(a.group, None);
+        let a = CreateArgs::from_values(&values(&["x"], &[("git", Some(CallValue::Bool(false)))]))
+            .unwrap();
+        assert!(!a.git);
+        // Typed conversion failures surface identically.
+        let e = ListArgs::from_values(&values(&[], &[("kind", text("bogus"))])).unwrap_err();
+        assert!(e.message.contains("invalid kind 'bogus'"), "{}", e.message);
+        // CLI parity: same diagnostics through the tokenizer.
+        let e = CreateArgs::from_parsed(&cli("create", &[])).unwrap_err();
+        assert_eq!(
+            e.message,
+            "expected NAME_OR_PATH, got 0 positional argument(s)"
+        );
+        let e = InfoArgs::from_parsed(&cli("info", &["a", "b"])).unwrap_err();
+        assert_eq!(e.message, "expected at most one target");
+        let e = RmArgs::from_parsed(&cli("rm", &[])).unwrap_err();
+        assert_eq!(e.message, "rm requires a target; name it explicitly");
+    }
 }

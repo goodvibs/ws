@@ -102,7 +102,15 @@ fn parse_cmd_attr(input: &DeriveInput) -> syn::Result<CmdAttr> {
                 Some("nu_return") => a.nu_return = Some(lit_str(&meta)?),
                 Some("output") => {
                     let v: Ident = meta.value()?.parse()?;
-                    a.text = v == "Text";
+                    match v.to_string().as_str() {
+                        "Text" => a.text = true,
+                        "Any" => a.text = false,
+                        other => {
+                            return Err(meta.error(format!(
+                                "unknown output kind `{other}` (expected Text or Any)"
+                            )))
+                        }
+                    }
                 }
                 Some("handler") => {
                     a.handler = Some(meta.value()?.parse::<syn::Path>()?);
@@ -142,7 +150,7 @@ fn parse_field_attr(field: &syn::Field) -> syn::Result<FieldAttr> {
     Ok(a)
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum FKind {
     Switch,
     Optional,
@@ -237,6 +245,18 @@ fn expand(input: &DeriveInput) -> syn::Result<TokenStream2> {
     }
     let positionals: Vec<&FInfo> = fields.iter().filter(|f| f.attr.positional).collect();
     let flags: Vec<&FInfo> = fields.iter().filter(|f| !f.attr.positional).collect();
+    // An unrecognized shape previously fell through to `Str` silently;
+    // refuse it so a typo cannot quietly drop path completion.
+    for f in &fields {
+        if let Some(shape) = &f.attr.shape {
+            if shape != "path" && shape != "str" {
+                return Err(syn::Error::new_spanned(
+                    &f.name,
+                    format!("unknown shape `{shape}` (expected `path` or `str`)"),
+                ));
+            }
+        }
+    }
 
     let cli_str = cmd.cli.clone().unwrap_or_default();
     let nu_str = cmd.nu.clone().unwrap_or_default();
@@ -346,44 +366,40 @@ fn expand(input: &DeriveInput) -> syn::Result<TokenStream2> {
         };
     };
 
-    // ---- from_parsed ----
-    let mut pre_parsed = TokenStream2::new();
-    let n_pos = positionals.len();
-    if n_pos == 0 {
-        pre_parsed.extend(quote!(p.exactly(0, "arguments")?;));
-    } else if n_pos == 1 {
+    // ---- from_source: the one parser both front doors share ----
+    // Arity policy is expressed once as PosArity data; field extraction
+    // goes through the core helpers. The CLI (Parsed) and Nushell
+    // (CallValues) sources reach this identical code via ArgSource.
+    let arity_ts = if positionals.is_empty() {
+        quote!(crate::parse::check_arity(
+            src.positional_count(),
+            crate::parse::PosArity::Exact0,
+        )?;)
+    } else if positionals.len() == 1 {
         let only = positionals[0];
         if only.kind == FKind::Required {
             let label = &only.label;
-            if let Some(missing) = &only.attr.missing {
-                pre_parsed.extend(quote! {
-                    if p.positionals.is_empty() {
-                        return Err(crate::error::WsError::usage(#missing));
-                    }
-                    p.exactly(1, #label)?;
-                });
-            } else {
-                let label = &only.label;
-                pre_parsed.extend(quote!(p.exactly(1, #label)?;));
-            }
+            let missing = opt_str(&only.attr.missing);
+            quote!(crate::parse::check_arity(
+                src.positional_count(),
+                crate::parse::PosArity::OneRequired { label: #label, missing: #missing },
+            )?;)
         } else {
             let fname = &only.name_str;
-            pre_parsed.extend(quote!(p.at_most_one(#fname)?;));
+            quote!(crate::parse::check_arity(
+                src.positional_count(),
+                crate::parse::PosArity::OneOptional { what: #fname },
+            )?;)
         }
     } else {
-        pre_parsed.extend(quote! {
-            if p.positionals.len() > #n_pos {
-                return Err(crate::error::WsError::usage(format!(
-                    "expected at most {} positional argument(s), got {}",
-                    #n_pos,
-                    p.positionals.len()
-                )));
-            }
-        });
-    }
+        let n_pos = positionals.len();
+        quote!(crate::parse::check_arity(
+            src.positional_count(),
+            crate::parse::PosArity::AtMost(#n_pos),
+        )?;)
+    };
 
-    let mut parsed_inits: Vec<TokenStream2> = Vec::new();
-    let mut values_inits: Vec<TokenStream2> = Vec::new();
+    let mut inits: Vec<TokenStream2> = Vec::new();
     let mut pos_idx = 0usize;
     for f in &fields {
         let fname = &f.name;
@@ -392,87 +408,33 @@ fn expand(input: &DeriveInput) -> syn::Result<TokenStream2> {
             let i = pos_idx;
             pos_idx += 1;
             if f.kind == FKind::Required {
-                let missing_msg = f.attr.missing.clone().unwrap_or_else(|| {
-                    format!("expected {}, got {{}} positional argument(s)", f.label)
-                });
-                let has_placeholder = missing_msg.contains("{}");
-                let parsed_expr = if has_placeholder {
-                    quote! {
-                        match p.positionals.get(#i) {
-                            Some(v) => crate::parse::FromText::from_text(v)?,
-                            None => return Err(crate::error::WsError::usage(format!(#missing_msg, p.positionals.len()))),
-                        }
-                    }
-                } else {
-                    quote! {
-                        match p.positionals.get(#i) {
-                            Some(v) => crate::parse::FromText::from_text(v)?,
-                            None => return Err(crate::error::WsError::usage(#missing_msg)),
-                        }
-                    }
-                };
-                parsed_inits.push(quote!(#fname: #parsed_expr));
-                let fname_str = &f.name_str;
-                values_inits.push(quote! {
-                    #fname: match values.positional_text(#i) {
-                        Some(v) => crate::parse::FromText::from_text(&v)?,
-                        None => return Err(crate::error::WsError::usage(format!("missing required argument: {}", #fname_str))),
-                    }
-                });
+                let label = &f.label;
+                let missing = opt_str(&f.attr.missing);
+                inits.push(quote!(#fname: crate::parse::req_positional(
+                    src.positional_text(#i),
+                    src.positional_count(),
+                    #label,
+                    #missing,
+                )?));
             } else {
-                parsed_inits.push(quote! {
-                    #fname: match p.positionals.get(#i) {
-                        Some(v) => Some(crate::parse::FromText::from_text(v)?),
-                        None => None,
-                    }
-                });
-                values_inits.push(quote! {
-                    #fname: match values.positional_text(#i) {
-                        Some(v) => Some(crate::parse::FromText::from_text(&v)?),
-                        None => None,
-                    }
-                });
+                inits.push(quote!(#fname: crate::parse::opt_value(src.positional_text(#i))?));
             }
         } else if f.kind == FKind::Switch {
-            parsed_inits.push(quote!(#fname: p.has(#long)));
-            values_inits.push(quote!(#fname: values.named_switch(#long)));
+            inits.push(quote!(#fname: src.flag_switch(#long)));
         } else if f.kind == FKind::Optional {
-            parsed_inits.push(quote! {
-                #fname: match p.get(#long) {
-                    Some(v) => Some(crate::parse::FromText::from_text(v)?),
-                    None => None,
-                }
-            });
-            values_inits.push(quote! {
-                #fname: match values.named_text(#long) {
-                    Some(v) => Some(crate::parse::FromText::from_text(&v)?),
-                    None => None,
-                }
-            });
+            inits.push(quote!(#fname: crate::parse::opt_value(src.flag_text(#long))?));
         } else {
-            parsed_inits.push(quote! {
-                #fname: match p.get(#long) {
-                    Some(v) => crate::parse::FromText::from_text(v)?,
-                    None => return Err(crate::error::WsError::usage(format!("missing required option: --{}", #long))),
-                }
-            });
-            values_inits.push(quote! {
-                #fname: match values.named_text(#long) {
-                    Some(v) => crate::parse::FromText::from_text(&v)?,
-                    None => return Err(crate::error::WsError::usage(format!("missing required option: --{}", #long))),
-                }
-            });
+            inits.push(quote!(#fname: crate::parse::req_flag(src.flag_text(#long), #long)?));
         }
     }
 
     let args_impl = quote! {
         impl crate::parse::WsArgs for #struct_name {
-            fn from_parsed(p: &crate::parse::Parsed) -> crate::error::WsResult<Self> {
-                #pre_parsed
-                Ok(Self { #(#parsed_inits),* })
-            }
-            fn from_values(values: &crate::parse::CallValues) -> crate::error::WsResult<Self> {
-                Ok(Self { #(#values_inits),* })
+            fn from_source<S: crate::parse::ArgSource>(
+                src: &S,
+            ) -> crate::error::WsResult<Self> {
+                #arity_ts
+                Ok(Self { #(#inits),* })
             }
         }
     };
@@ -515,4 +477,142 @@ fn expand(input: &DeriveInput) -> syn::Result<TokenStream2> {
         #meta_impl
         #handle_impl
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn input(src: &str) -> DeriveInput {
+        syn::parse_str(src).expect("test input parses")
+    }
+
+    fn ty(src: &str) -> Type {
+        syn::parse_str(src).expect("type parses")
+    }
+
+    fn only_field(src: &str) -> syn::Field {
+        let d = input(&format!("struct S {{ {src} }}"));
+        let syn::Data::Struct(data) = d.data else {
+            panic!("struct expected");
+        };
+        let syn::Fields::Named(named) = data.fields else {
+            panic!("named fields expected");
+        };
+        named.named.into_iter().next().expect("one field")
+    }
+
+    #[test]
+    fn classify_bool_as_switch() {
+        assert_eq!(classify(&ty("bool")), FKind::Switch);
+    }
+
+    #[test]
+    fn classify_option_as_optional() {
+        assert_eq!(classify(&ty("Option<String>")), FKind::Optional);
+        assert_eq!(classify(&ty("Option<Kind>")), FKind::Optional);
+        assert_eq!(
+            classify(&ty("std::option::Option<String>")),
+            FKind::Optional
+        );
+    }
+
+    #[test]
+    fn classify_everything_else_as_required() {
+        assert_eq!(classify(&ty("String")), FKind::Required);
+        assert_eq!(classify(&ty("Kind")), FKind::Required);
+        assert_eq!(classify(&ty("Vec<String>")), FKind::Required);
+    }
+
+    #[test]
+    fn shape_defaults_to_str_and_path_is_path() {
+        assert_eq!(shape_ident(&None).to_string(), "Str");
+        assert_eq!(shape_ident(&Some("str".into())).to_string(), "Str");
+        assert_eq!(shape_ident(&Some("path".into())).to_string(), "Path");
+    }
+
+    #[test]
+    fn unknown_shape_is_a_derive_error() {
+        let d = input(
+            r#"#[ws_command(cli = "x", description = "d")]
+               struct X { #[arg(positional, shape = "paths")] pub a: String }"#,
+        );
+        let e = expand(&d).expect_err("bogus shape must fail");
+        assert!(e.to_string().contains("unknown shape `paths`"), "{e}");
+    }
+
+    #[test]
+    fn known_shapes_expand() {
+        for shape in ["path", "str"] {
+            let d = input(&format!(
+                r#"#[ws_command(cli = "x", description = "d")]
+                   struct X {{ #[arg(positional, shape = "{shape}")] pub a: String }}"#
+            ));
+            assert!(expand(&d).is_ok(), "shape {shape}");
+        }
+    }
+
+    #[test]
+    fn output_kind_is_validated() {
+        let text = parse_cmd_attr(&input(
+            r#"#[ws_command(cli = "x", description = "d", output = Text)]
+               struct X {}"#,
+        ))
+        .unwrap();
+        assert!(text.text);
+        let any = parse_cmd_attr(&input(
+            r#"#[ws_command(cli = "x", description = "d", output = Any)]
+               struct X {}"#,
+        ))
+        .unwrap();
+        assert!(!any.text);
+        let plain = parse_cmd_attr(&input(
+            r#"#[ws_command(cli = "x", description = "d")] struct X {}"#,
+        ))
+        .unwrap();
+        assert!(!plain.text);
+        let e = parse_cmd_attr(&input(
+            r#"#[ws_command(cli = "x", description = "d", output = Bogus)]
+               struct X {}"#,
+        ))
+        .err()
+        .expect("misspelled output kind must fail");
+        assert!(e.to_string().contains("unknown output kind `Bogus`"), "{e}");
+    }
+
+    #[test]
+    fn unknown_ws_command_key_is_an_error() {
+        let e = parse_cmd_attr(&input(
+            r#"#[ws_command(cli = "x", desciption = "d")] struct X {}"#,
+        ))
+        .err()
+        .expect("misspelled key must fail");
+        assert!(e.to_string().contains("unknown ws_command key"), "{e}");
+    }
+
+    #[test]
+    fn field_attr_parses_all_keys() {
+        let f = only_field(
+            "#[arg(long, short = 'g', value_name = \"GRP\", help = \"the group\", \
+             completion = \"groups\", missing = \"need it\", nu = false)] \
+             pub group: Option<String>",
+        );
+        let a = parse_field_attr(&f).unwrap();
+        assert!(a.long && !a.positional);
+        assert_eq!(a.short, Some('g'));
+        assert_eq!(a.value_name.as_deref(), Some("GRP"));
+        assert_eq!(a.help, "the group");
+        assert_eq!(a.completion.as_deref(), Some("groups"));
+        assert_eq!(a.missing.as_deref(), Some("need it"));
+        assert!(!a.nu);
+    }
+
+    #[test]
+    fn unknown_arg_key_is_an_error() {
+        let f = only_field("#[arg(longg)] pub group: Option<String>");
+        let e = parse_field_attr(&f)
+            .err()
+            .expect("misspelled key must fail");
+        assert!(e.to_string().contains("unknown arg key"), "{e}");
+    }
 }
