@@ -218,6 +218,17 @@ fn cli_help_surface() {
     let out = fx.run(&["help", "frobnicate"]);
     assert_eq!(out.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&out.stderr).contains("unknown help topic: frobnicate"));
+
+    // --version / -V print the package version, exit 0.
+    for flag in ["--version", "-V"] {
+        let out = fx.run(&[flag]);
+        assert_eq!(out.status.code(), Some(0), "{flag}");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            env!("CARGO_PKG_VERSION"),
+            "{flag}"
+        );
+    }
 }
 
 #[test]

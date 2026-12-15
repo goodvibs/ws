@@ -4,6 +4,328 @@
 
 use nu_bridge::CmdFlag;
 use ws_core::command_spec::{tree_children, tree_node, CommandNode, CommandSpec, COMMAND_TREE};
+use ws_core::error::WsError;
+use ws_core::types::{
+    ChildRmOutcome, FieldValue, Outcome, Preview, RemovalOutcome, WORKSPACE_FIELDS,
+};
+
+/// Aligned column table: widths sized to the widest cell (header
+/// included), two-space gutters, last column unpadded.
+pub fn table(headers: &[&str], rows: &[Vec<String>]) -> String {
+    let mut widths: Vec<usize> = headers.iter().map(|h| h.chars().count()).collect();
+    for row in rows {
+        for (i, cell) in row.iter().enumerate() {
+            widths[i] = widths[i].max(cell.chars().count());
+        }
+    }
+    let render_row = |cells: &[String]| {
+        cells
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                if i + 1 == cells.len() {
+                    c.clone()
+                } else {
+                    format!("{:<width$}", c, width = widths[i])
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("  ")
+    };
+    let header_row: Vec<String> = headers.iter().map(|h| h.to_string()).collect();
+    let mut lines = vec![render_row(&header_row)];
+    lines.extend(rows.iter().map(|r| render_row(r)));
+    lines.join("\n")
+}
+
+/// `label: value` lines with labels padded to the widest label.
+pub fn fields(pairs: &[(&str, String)]) -> String {
+    let width = pairs
+        .iter()
+        .map(|(label, _)| label.chars().count())
+        .max()
+        .unwrap_or(0);
+    pairs
+        .iter()
+        .map(|(label, value)| format!("{label:<width$}: {value}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Plain lines, joined.
+pub fn items(lines: &[String]) -> String {
+    lines.join("\n")
+}
+
+/// A titled block: `title:` followed by the body indented two spaces.
+pub fn section(title: &str, body: &str) -> String {
+    let indented = body
+        .lines()
+        .map(|l| format!("  {l}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!("{title}:\n{indented}")
+}
+
+/// Numbered steps, each with indented command lines.
+pub fn steps(steps: &[(&str, &[&str])]) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    for (i, (head, cmds)) in steps.iter().enumerate() {
+        lines.push(format!("  {}. {}", i + 1, head));
+        for cmd in *cmds {
+            lines.push(format!("       {cmd}"));
+        }
+    }
+    lines.join("\n")
+}
+
+/// One diagnostic: `error: <message>` plus an optional hint line.
+pub fn error(e: &WsError, hint: Option<&str>) -> String {
+    let mut out = format!("error: {}", e.message);
+    if let Some(hint) = hint {
+        out.push_str(&format!("\nhint: {hint}"));
+    }
+    out
+}
+
+fn preview(p: &Preview) -> String {
+    let mut chunks = vec![format!("dry-run: {}", p.target)];
+    if !p.actions.is_empty() {
+        let lines: Vec<String> = p
+            .actions
+            .iter()
+            .map(|a| format!("{} {}", a.kind, a.path))
+            .collect();
+        chunks.push(items(&lines));
+    }
+    if p.consumes_contents {
+        chunks.push("(consumes directory contents)".to_string());
+    }
+    chunks.join("\n")
+}
+
+/// Human text for one erased handler outcome.
+pub fn outcome(outcome: &Outcome) -> String {
+    match outcome {
+        Outcome::Workspaces(rows) => {
+            // Column choice is CLI presentation; cell values come
+            // from the single core field table.
+            let cell = |r: &ws_core::types::Workspace, name: &str| match r.field_value(name) {
+                FieldValue::Text(s) => s,
+                _ => "-".to_string(),
+            };
+            let cells: Vec<Vec<String>> = rows
+                .iter()
+                .map(|r| {
+                    vec![
+                        cell(r, "name"),
+                        cell(r, "group"),
+                        cell(r, "kind"),
+                        cell(r, "path"),
+                    ]
+                })
+                .collect();
+            table(&["NAME", "GROUP", "KIND", "PATH"], &cells)
+        }
+        Outcome::Workspace(rec) => {
+            let manifest_error = rec.field_value("manifest_error");
+            let mut chunks: Vec<String> = Vec::new();
+            let mut flat: Vec<(&'static str, String)> = Vec::new();
+            for f in WORKSPACE_FIELDS {
+                match (f.get)(rec) {
+                    FieldValue::Text(s) => {
+                        if f.name != "manifest_error" {
+                            flat.push((f.name, s));
+                        }
+                    }
+                    FieldValue::Nothing => {
+                        if f.name == "group" {
+                            flat.push(("group", "-".to_string()));
+                        }
+                    }
+                    FieldValue::DateTime(Some(m)) => {
+                        flat.push(("modified", ws_core::paths::format_rfc3339(m)));
+                    }
+                    FieldValue::DateTime(None) => {}
+                    FieldValue::Children(Some(children)) => {
+                        if children.is_empty() {
+                            flat.push(("children", "(none)".to_string()));
+                        } else {
+                            if !flat.is_empty() {
+                                chunks.push(fields(&flat));
+                                flat.clear();
+                            }
+                            let lines: Vec<String> = children
+                                .iter()
+                                .map(|c| {
+                                    format!(
+                                        "- {} ({}{}) {}",
+                                        c.name,
+                                        c.kind,
+                                        if c.owned { ", owned" } else { "" },
+                                        c.path
+                                    )
+                                })
+                                .collect();
+                            chunks.push(section("children", &items(&lines)));
+                        }
+                    }
+                    // Malformed manifest: the diagnostic rides in
+                    // place of the children block.
+                    FieldValue::Children(None) => {
+                        if let FieldValue::Text(e) = &manifest_error {
+                            flat.push(("manifest_error", e.clone()));
+                        }
+                    }
+                }
+            }
+            if !flat.is_empty() {
+                chunks.push(fields(&flat));
+            }
+            chunks.join("\n")
+        }
+        Outcome::Child(child) => child.path.clone(),
+        Outcome::Text(text) => text.clone(),
+        Outcome::Statuses(rows) => {
+            let cells: Vec<Vec<String>> = rows
+                .iter()
+                .map(|r| {
+                    let dirty = match r.dirty {
+                        Some(true) => "dirty",
+                        Some(false) => "clean",
+                        None => "unknown",
+                    };
+                    vec![
+                        r.role.clone(),
+                        r.name.clone(),
+                        r.kind.as_str().to_string(),
+                        dirty.to_string(),
+                        if r.missing {
+                            format!("{} (missing)", r.path)
+                        } else {
+                            r.path.clone()
+                        },
+                    ]
+                })
+                .collect();
+            let mut chunks = vec![table(&["ROLE", "NAME", "KIND", "STATE", "PATH"], &cells)];
+            let errors: Vec<String> = rows
+                .iter()
+                .filter_map(|r| r.error.as_ref().map(|e| format!("  error: {e}")))
+                .collect();
+            if !errors.is_empty() {
+                chunks.push(items(&errors));
+            }
+            chunks.join("\n")
+        }
+        Outcome::Checks(checks) => {
+            let cells: Vec<Vec<String>> = checks
+                .iter()
+                .map(|c| {
+                    vec![
+                        c.check.clone(),
+                        c.target.clone(),
+                        if c.ok { "ok" } else { "FAIL" }.to_string(),
+                        c.message.clone(),
+                    ]
+                })
+                .collect();
+            table(&["CHECK", "TARGET", "STATUS", "MESSAGE"], &cells)
+        }
+        Outcome::Removal(outcome) => match outcome {
+            RemovalOutcome::Preview(p) => preview(p),
+            RemovalOutcome::Done(r) => {
+                if r.effects.is_empty() {
+                    format!("removed {}", r.path)
+                } else {
+                    let lines: Vec<String> = r
+                        .effects
+                        .iter()
+                        .map(|e| format!("{} {}", e.kind, e.path))
+                        .collect();
+                    items(&lines)
+                }
+            }
+        },
+        Outcome::ChildRm(outcome) => match outcome {
+            ChildRmOutcome::Preview(p) => preview(p),
+            ChildRmOutcome::Done(r) => fields(&[
+                ("path", r.child.path.clone()),
+                ("deleted", r.deleted.to_string()),
+            ]),
+        },
+        Outcome::Completions(_) => String::new(),
+    }
+}
+
+/// Human text for one `ws rex` lifecycle outcome.
+pub fn rex(outcome: &crate::rex_install::RexOutcome) -> String {
+    use crate::rex_install::RexOutcome;
+    match outcome {
+        RexOutcome::Setup {
+            already_linked,
+            link,
+            module,
+            entry_file,
+        } => {
+            let head = if *already_linked {
+                format!("Already linked: {} -> {}", link.display(), module.display())
+            } else {
+                format!("Linked: {} -> {}", link.display(), module.display())
+            };
+            let add_line = format!("Add this line to {}:", entry_file.display());
+            format!(
+                "{head}\n\nNext steps (ws rex setup does not modify {}):\n{}",
+                entry_file.display(),
+                steps(&[
+                    (add_line.as_str(), &["require(\"ws_rex\").setup()"][..]),
+                    (
+                        "Verify and reload Rex:",
+                        &["rex config check", "rex config reload"][..],
+                    ),
+                ])
+            )
+        }
+        RexOutcome::Status {
+            link,
+            module,
+            entry_file,
+            ws_bin,
+            store_bin,
+            ..
+        } => fields(&[
+            ("Module source", module.display().to_string()),
+            ("Rex entry file", entry_file.display().to_string()),
+            (
+                "Module link",
+                format!("{} -> {}", link.display(), module.display()),
+            ),
+            (
+                "WS_BIN",
+                ws_bin.as_deref().unwrap_or("not configured").to_string(),
+            ),
+            (
+                "STORE_BIN",
+                store_bin.as_deref().unwrap_or("not configured").to_string(),
+            ),
+        ]),
+        RexOutcome::Unlink {
+            removed,
+            link,
+            entry_file,
+        } => {
+            if *removed {
+                format!(
+                    "Removed symlink: {}\nNote: remove any require(\"ws_rex\") calls from {} manually.",
+                    link.display(),
+                    entry_file.display()
+                )
+            } else {
+                format!("No symlink at {}", link.display())
+            }
+        }
+    }
+}
 
 /// Indent for note continuation lines under a usage line.
 const NOTE_INDENT: &str = "    ";
@@ -243,5 +565,85 @@ USAGE:
         assert!(setup.contains("--force"), "{setup}");
         let status = help_for_path(&["rex", "status"]).unwrap();
         assert!(!status.contains("--force  "), "{status}");
+    }
+
+    #[test]
+    fn table_sizes_to_content() {
+        assert_eq!(
+            table(
+                &["A", "BB"],
+                &[
+                    vec!["x".to_string(), "yy".to_string()],
+                    vec!["zzz".to_string(), "w".to_string()]
+                ]
+            ),
+            "A    BB\nx    yy\nzzz  w"
+        );
+    }
+
+    #[test]
+    fn fields_pad_labels_to_widest() {
+        assert_eq!(
+            fields(&[("a", "1".to_string()), ("long", "2".to_string())]),
+            "a   : 1\nlong: 2"
+        );
+    }
+
+    #[test]
+    fn checks_render_as_table() {
+        let outcome = Outcome::Checks(vec![ws_core::types::Check {
+            check: "config".to_string(),
+            target: "t".to_string(),
+            ok: true,
+            message: "m".to_string(),
+        }]);
+        assert_eq!(
+            super::outcome(&outcome),
+            "CHECK   TARGET  STATUS  MESSAGE\nconfig  t       ok      m"
+        );
+    }
+
+    #[test]
+    fn status_missing_keeps_path() {
+        let row = ws_core::types::StatusRow {
+            role: "self".to_string(),
+            name: "w".to_string(),
+            path: "/gone".to_string(),
+            kind: ws_core::types::Kind::Repo,
+            owned: false,
+            missing: true,
+            branch: None,
+            dirty: None,
+            changes: None,
+            ahead: None,
+            behind: None,
+            error: None,
+        };
+        let text = super::outcome(&Outcome::Statuses(vec![row]));
+        assert!(text.contains("/gone (missing)"), "{text}");
+        assert!(text.contains("unknown"), "{text}");
+    }
+
+    #[test]
+    fn preview_renders_dry_run_block() {
+        let p = Preview {
+            target: "work/x".to_string(),
+            actions: vec![ws_core::types::Effect::new("remove_dir", "/p".to_string())],
+            consumes_contents: true,
+        };
+        assert_eq!(
+            super::outcome(&Outcome::Removal(RemovalOutcome::Preview(p))),
+            "dry-run: work/x\nremove_dir /p\n(consumes directory contents)"
+        );
+    }
+
+    #[test]
+    fn error_renders_with_hint() {
+        let e = WsError::usage("unknown command: lst");
+        assert_eq!(
+            super::error(&e, Some("did you mean 'list'?")),
+            "error: unknown command: lst\nhint: did you mean 'list'?"
+        );
+        assert_eq!(super::error(&e, None), "error: unknown command: lst");
     }
 }

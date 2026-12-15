@@ -11,46 +11,17 @@ mod rex_install;
 use ws_core::context::Context;
 use ws_core::error::{WsError, WsResult};
 use ws_core::parse::{parse_args, ParseExt};
-use ws_core::types::{ChildRmOutcome, FieldValue, Outcome, RemovalOutcome};
+use ws_core::types::{ChildRmOutcome, Outcome, RemovalOutcome};
+
+/// CLI failure channel: the diagnostic, whether `--json` was
+/// requested (JSON diagnostic on stderr), and an optional human hint
+/// rendered by the formatter (never part of the JSON payload).
+type CliResult<T> = Result<T, (WsError, bool, Option<String>)>;
 
 fn print_json<T: serde::Serialize>(value: &T) {
     let mut s = serde_json::to_string(value).unwrap_or_else(|_| "null".to_string());
     s.push('\n');
     print!("{s}");
-}
-
-fn print_preview(p: &ws_core::types::Preview, dry_label: bool) {
-    if dry_label {
-        println!("dry-run: {}", p.target);
-    }
-    for a in &p.actions {
-        println!("{} {}", a.kind, a.path);
-    }
-    if p.consumes_contents {
-        println!("(consumes directory contents)");
-    }
-}
-
-fn print_removal(outcome: &RemovalOutcome) {
-    match outcome {
-        RemovalOutcome::Preview(p) => print_preview(p, true),
-        RemovalOutcome::Done(r) => {
-            for e in &r.effects {
-                println!("{} {}", e.kind, e.path);
-            }
-            if r.effects.is_empty() {
-                println!("removed {}", r.path);
-            }
-        }
-    }
-}
-
-fn emit_json_or<T: serde::Serialize>(value: T, json: bool, human: impl FnOnce(&T)) {
-    if json {
-        print_json(&value);
-    } else {
-        human(&value);
-    }
 }
 
 fn pick_interactive(ctx: &Context) -> WsResult<String> {
@@ -116,8 +87,7 @@ fn pick_interactive(ctx: &Context) -> WsResult<String> {
     )))
 }
 
-fn run_help_topic(args: &[String], json_requested: bool) -> Result<i32, (WsError, bool)> {
-    let err = |e: WsError| (e, json_requested);
+fn run_help_topic(args: &[String], json_requested: bool) -> CliResult<i32> {
     if args.is_empty() {
         println!("{}", format::usage());
         return Ok(0);
@@ -133,13 +103,15 @@ fn run_help_topic(args: &[String], json_requested: bool) -> Result<i32, (WsError
     }
     if path.is_empty() {
         let topic = &args[0];
-        let suggestion = ws_core::command_spec::suggest_command(topic)
-            .map(|s| format!("\ndid you mean '{s}'?\n"))
-            .unwrap_or_default();
-        return Err(err(WsError::usage(format!(
-            "unknown help topic: {topic}\n{suggestion}\n{}",
-            format::usage()
-        ))));
+        let hint = match ws_core::command_spec::suggest_command(topic) {
+            Some(s) => format!("did you mean '{s}'? Run 'ws help' for usage."),
+            None => "Run 'ws help' for usage.".to_string(),
+        };
+        return Err((
+            WsError::usage(format!("unknown help topic: {topic}")),
+            json_requested,
+            Some(hint),
+        ));
     }
     println!(
         "{}",
@@ -148,13 +120,17 @@ fn run_help_topic(args: &[String], json_requested: bool) -> Result<i32, (WsError
     Ok(0)
 }
 
-fn run() -> Result<i32, (WsError, bool)> {
+fn run() -> CliResult<i32> {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let json_requested = argv.iter().any(|a| a == "--json");
     let ctx = Context::from_process_env();
-    let err = |e: WsError| (e, json_requested);
+    let err = |e: WsError| (e, json_requested, None);
     if argv.is_empty() || matches!(argv[0].as_str(), "-h" | "--help") {
         println!("{}", format::usage());
+        return Ok(0);
+    }
+    if matches!(argv[0].as_str(), "-V" | "--version") {
+        println!("{}", env!("CARGO_PKG_VERSION"));
         return Ok(0);
     }
     if argv[0] == "help" {
@@ -187,13 +163,15 @@ fn run() -> Result<i32, (WsError, bool)> {
             .collect();
         if let Some(unknown) = &res.unknown {
             if res.path.is_empty() {
-                let suggestion = ws_core::command_spec::suggest_command(unknown)
-                    .map(|s| format!("\ndid you mean '{s}'?\n"))
-                    .unwrap_or_default();
-                return Err(err(WsError::usage(format!(
-                    "unknown command: {unknown}\n{suggestion}\n{}",
-                    format::usage()
-                ))));
+                let hint = match ws_core::command_spec::suggest_command(unknown) {
+                    Some(s) => format!("did you mean '{s}'? Run 'ws help' for usage."),
+                    None => "Run 'ws help' for usage.".to_string(),
+                };
+                return Err((
+                    WsError::usage(format!("unknown command: {unknown}")),
+                    json_requested,
+                    Some(hint),
+                ));
             }
             if group == "rex" {
                 return Err(err(
@@ -221,13 +199,15 @@ fn run() -> Result<i32, (WsError, bool)> {
     }
     let name = node.spec.cli_name;
     let Some(entry) = ws_core::args::DISPATCH.iter().find(|d| d.name == name) else {
-        let suggestion = ws_core::command_spec::suggest_command(name)
-            .map(|s| format!("\ndid you mean '{s}'?\n"))
-            .unwrap_or_default();
-        return Err(err(WsError::usage(format!(
-            "unknown command: {name}\n{suggestion}\n{}",
-            format::usage()
-        ))));
+        let hint = match ws_core::command_spec::suggest_command(name) {
+            Some(s) => format!("did you mean '{s}'? Run 'ws help' for usage."),
+            None => "Run 'ws help' for usage.".to_string(),
+        };
+        return Err((
+            WsError::usage(format!("unknown command: {name}")),
+            json_requested,
+            Some(hint),
+        ));
     };
     let p = map_err!(ws_core::parse::parse_args(res.rest, &node.parse_spec()));
     // `path --pick` is terminal UI owned by this binary, not the core
@@ -251,150 +231,24 @@ fn run() -> Result<i32, (WsError, bool)> {
 }
 
 /// Render one erased handler outcome: one JSON value with `--json`,
-/// otherwise the command's human-readable text form.
+/// otherwise the formatter's human-readable text form.
 fn render(outcome: &Outcome, json: bool) {
-    match outcome {
-        Outcome::Workspaces(rows) => {
-            if json {
-                print_json(rows);
-            } else {
-                // Column choice/widths are CLI presentation; cell values
-                // come from the single core field table.
-                let cell = |r: &ws_core::types::Workspace, name: &str| match r.field_value(name) {
-                    FieldValue::Text(s) => s,
-                    _ => "-".to_string(),
-                };
-                println!("{:<20} {:<12} {:<10} PATH", "NAME", "GROUP", "KIND");
-                for r in rows {
-                    println!(
-                        "{:<20} {:<12} {:<10} {}",
-                        cell(r, "name"),
-                        cell(r, "group"),
-                        cell(r, "kind"),
-                        cell(r, "path")
-                    );
-                }
-            }
+    if json {
+        match outcome {
+            Outcome::Workspaces(rows) => print_json(rows),
+            Outcome::Workspace(rec) => print_json(rec),
+            Outcome::Child(child) => print_json(child),
+            Outcome::Statuses(rows) => print_json(rows),
+            Outcome::Checks(checks) => print_json(checks),
+            Outcome::Removal(RemovalOutcome::Preview(pr)) => print_json(pr),
+            Outcome::Removal(RemovalOutcome::Done(r)) => print_json(r),
+            Outcome::ChildRm(ChildRmOutcome::Preview(pr)) => print_json(pr),
+            Outcome::ChildRm(ChildRmOutcome::Done(r)) => print_json(r),
+            Outcome::Text(text) => println!("{text}"),
+            Outcome::Completions(_) => {}
         }
-        Outcome::Workspace(rec) => {
-            if json {
-                print_json(rec);
-            } else {
-                let manifest_error = rec.field_value("manifest_error");
-                for f in ws_core::types::WORKSPACE_FIELDS {
-                    match (f.get)(rec) {
-                        FieldValue::Text(s) => {
-                            if f.name != "manifest_error" {
-                                println!("{}: {}", f.name, s);
-                            }
-                        }
-                        FieldValue::Nothing => {
-                            if f.name == "group" {
-                                println!("group: -");
-                            }
-                        }
-                        FieldValue::DateTime(Some(m)) => {
-                            println!("modified: {}", ws_core::paths::format_rfc3339(m));
-                        }
-                        FieldValue::DateTime(None) => {}
-                        FieldValue::Children(Some(children)) => {
-                            if children.is_empty() {
-                                println!("children: (none)");
-                            } else {
-                                println!("children:");
-                                for c in &children {
-                                    println!(
-                                        "  - {} ({}{}) {}",
-                                        c.name,
-                                        c.kind,
-                                        if c.owned { ", owned" } else { "" },
-                                        c.path
-                                    );
-                                }
-                            }
-                        }
-                        // Malformed manifest: the diagnostic rides in
-                        // place of the children block.
-                        FieldValue::Children(None) => {
-                            if let FieldValue::Text(e) = &manifest_error {
-                                println!("manifest_error: {e}");
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        Outcome::Child(child) => {
-            emit_json_or(child.clone(), json, |c| println!("{}", c.path));
-        }
-        Outcome::Text(text) => println!("{text}"),
-        Outcome::Statuses(rows) => {
-            if json {
-                print_json(rows);
-            } else {
-                for r in rows {
-                    let dirty = match r.dirty {
-                        Some(true) => "dirty",
-                        Some(false) => "clean",
-                        None => "unknown",
-                    };
-                    println!(
-                        "{} {} {} {} {}",
-                        r.role,
-                        r.name,
-                        r.kind,
-                        dirty,
-                        if r.missing { "(missing)" } else { &r.path }
-                    );
-                    if let Some(e) = &r.error {
-                        println!("  error: {e}");
-                    }
-                }
-            }
-        }
-        Outcome::Checks(checks) => {
-            if json {
-                print_json(checks);
-            } else {
-                for c in checks {
-                    println!(
-                        "{} {} {}: {}",
-                        if c.ok { "ok" } else { "FAIL" },
-                        c.check,
-                        c.target,
-                        c.message
-                    );
-                }
-            }
-        }
-        Outcome::Removal(outcome) => {
-            if json {
-                match outcome {
-                    RemovalOutcome::Preview(pr) => print_json(pr),
-                    RemovalOutcome::Done(r) => print_json(r),
-                }
-            } else {
-                print_removal(outcome);
-            }
-        }
-        Outcome::ChildRm(outcome) => {
-            if json {
-                match outcome {
-                    ChildRmOutcome::Preview(pr) => print_json(pr),
-                    ChildRmOutcome::Done(r) => print_json(r),
-                }
-            } else {
-                match outcome {
-                    ChildRmOutcome::Preview(pr) => print_preview(pr, true),
-                    ChildRmOutcome::Done(r) => {
-                        println!("{}", r.child.path);
-                        println!("deleted: {}", r.deleted);
-                    }
-                }
-            }
-        }
-        // Nushell-only command; never reached through the CLI table.
-        Outcome::Completions(_) => {}
+    } else if !matches!(outcome, Outcome::Completions(_)) {
+        println!("{}", format::outcome(outcome));
     }
 }
 
@@ -407,8 +261,8 @@ fn rex_run(
     node: &ws_core::command_spec::CommandNode,
     rest: &[String],
     json_requested: bool,
-) -> Result<i32, (WsError, bool)> {
-    let err = |e: WsError| (e, json_requested);
+) -> CliResult<i32> {
+    let err = |e: WsError| (e, json_requested, None);
     let action = rex_install::RexAction::from_token(Some(node.path[1]))
         .expect("tree leaf segment is a rex action");
     // Per-leaf flag sets reject `--force` outside setup at parse time;
@@ -434,7 +288,7 @@ fn rex_run(
     use rex_install::RexOutcome;
     match &outcome {
         RexOutcome::Setup {
-            already_linked,
+            already_linked: _,
             link,
             module,
             entry_file,
@@ -447,20 +301,7 @@ fn rex_run(
                     "entry_file": entry_file.to_string_lossy(),
                 }));
             } else {
-                if *already_linked {
-                    println!("Already linked: {} -> {}", link.display(), module.display());
-                } else {
-                    println!("Linked: {} -> {}", link.display(), module.display());
-                }
-                println!(
-                    "\nNext steps (ws rex setup does not modify {}):",
-                    entry_file.display()
-                );
-                println!("  1. Add this line to {}:", entry_file.display());
-                println!("       require(\"ws_rex\").setup()");
-                println!("  2. Verify and reload Rex:");
-                println!("       rex config check");
-                println!("       rex config reload");
+                println!("{}", format::rex(&outcome));
             }
         }
         RexOutcome::Status {
@@ -484,17 +325,7 @@ fn rex_run(
                     "store_ok": store_ok,
                 }));
             } else {
-                println!("Module source:  {}", module.display());
-                println!("Rex entry file: {}", entry_file.display());
-                println!("Module link:    {} -> {}", link.display(), module.display());
-                println!(
-                    "WS_BIN:         {}",
-                    ws_bin.as_deref().unwrap_or("not configured")
-                );
-                println!(
-                    "STORE_BIN:      {}",
-                    store_bin.as_deref().unwrap_or("not configured")
-                );
+                println!("{}", format::rex(&outcome));
             }
             if !ws_ok || !store_ok {
                 return Err(err(WsError::io(
@@ -505,7 +336,7 @@ fn rex_run(
         RexOutcome::Unlink {
             removed,
             link,
-            entry_file,
+            entry_file: _,
         } => {
             if json {
                 print_json(&serde_json::json!({
@@ -513,14 +344,8 @@ fn rex_run(
                     "link": link.to_string_lossy(),
                     "removed": removed,
                 }));
-            } else if *removed {
-                println!("Removed symlink: {}", link.display());
-                println!(
-                    "Note: remove any require(\"ws_rex\") calls from {} manually.",
-                    entry_file.display()
-                );
             } else {
-                println!("No symlink at {}", link.display());
+                println!("{}", format::rex(&outcome));
             }
         }
     }
@@ -530,14 +355,14 @@ fn rex_run(
 fn main() -> ExitCode {
     match run() {
         Ok(code) => ExitCode::from(code as u8),
-        Err((e, json)) => {
+        Err((e, json, hint)) => {
             if json {
                 eprintln!(
                     "{}",
                     serde_json::to_string(&e.to_json()).unwrap_or_default()
                 );
             } else {
-                eprintln!("{}", e.message);
+                eprintln!("{}", format::error(&e, hint.as_deref()));
             }
             ExitCode::from(if e.is_usage() { 2 } else { 1 })
         }
