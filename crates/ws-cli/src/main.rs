@@ -223,7 +223,7 @@ fn run() -> Result<i32, (WsError, bool)> {
     if node.path[0] == "rex" {
         return rex_run(&ctx, node, res.rest, json_requested);
     }
-    let name = node.spec.name;
+    let name = node.spec.cli_name;
     let Some(entry) = ws_core::args::DISPATCH.iter().find(|d| d.name == name) else {
         let suggestion = ws_core::command_spec::suggest_command(name)
             .map(|s| format!("\ndid you mean '{s}'?\n"))

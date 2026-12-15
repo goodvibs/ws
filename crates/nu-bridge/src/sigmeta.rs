@@ -104,8 +104,13 @@ pub struct CmdSpec {
     pub description: &'static str,
     pub output: OutputKind,
     /// Positional placeholder for usage text, derived from the
-    /// positionals by the derive.
+    /// positionals by the derive (overridable per command).
     pub arg_usage: &'static str,
+    /// Extra usage lines after this command's line, verbatim (with indent).
+    pub note: Option<&'static str>,
+    /// The host shell/binary owns the invocation wrapper (e.g. an
+    /// interactive picker); excluded from generated shell surfaces.
+    pub shell_owned: bool,
     pub positionals: &'static [CmdPositional],
     pub flags: &'static [CmdFlag],
 }

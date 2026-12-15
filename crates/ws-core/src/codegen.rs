@@ -13,7 +13,7 @@ use nu_bridge::{SigMeta, SigShape};
 fn is_shell_owned(meta: &SigMeta) -> bool {
     COMMANDS
         .iter()
-        .find(|s| s.name == meta.cli_name)
+        .find(|s| s.cli_name == meta.cli_name)
         .is_some_and(|s| s.shell_owned)
 }
 

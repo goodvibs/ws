@@ -44,7 +44,7 @@ pub struct InfoArgs {
 }
 
 #[derive(NuArgs, Debug, Clone, PartialEq)]
-#[nu_command(name = "path", description = "Resolve a workspace target to its canonical path", output = Text)]
+#[nu_command(name = "path", description = "Resolve a workspace target to its canonical path", output = Text, shell_owned = true)]
 pub struct PathArgs {
     #[arg(
         positional,
@@ -188,7 +188,9 @@ pub struct WorktreeRmArgs {
 #[derive(NuArgs, Debug, Clone, PartialEq)]
 #[nu_command(
     name = "rm",
-    description = "Remove a workspace with child and repository guardrails"
+    description = "Remove a workspace with child and repository guardrails",
+    note = "      Removing a workspace consumes its ordinary contents, including\n      unregistered directories inside it; registered children are checked.",
+    arg_usage = "TARGET"
 )]
 pub struct RmArgs {
     #[arg(
@@ -255,7 +257,8 @@ pub struct CompleteArgs {
 #[nu_command(
     name = "rex",
     nu = false,
-    description = "Manage the optional Rex integration link"
+    description = "Manage the optional Rex integration link",
+    note = "      --force is only accepted by 'setup'."
 )]
 pub struct RexArgs {
     #[arg(long, value_name = "PATH", help = "Rex entry file path")]
@@ -340,7 +343,7 @@ pub struct CommandDispatch {
 macro_rules! collect_dispatch {
     ($($ty:path),+ $(,)?) => {
         &[$(CommandDispatch {
-            name: <$ty>::SPEC.name,
+            name: <$ty>::SPEC.cli_name,
             run: <$ty>::dispatch,
         }),*]
     };
@@ -371,7 +374,14 @@ mod tests {
     use std::collections::HashSet;
 
     fn cli(name: &str, argv: &[&str]) -> Parsed {
-        let spec = crate::command_spec::find(name).unwrap().parse_spec();
+        // Keyed by slug, not CLI name: `complete` is Nu-only (no CLI
+        // name) but still belongs in the parser-agreement corpus.
+        let slug = name.replace(' ', "-");
+        let spec = COMMANDS
+            .iter()
+            .find(|c| c.slug == slug)
+            .unwrap()
+            .parse_spec();
         let argv: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
         parse_args(&argv, &spec).unwrap()
     }
@@ -525,31 +535,25 @@ mod tests {
     fn registry_surfaces_agree() {
         let cli_names: HashSet<&str> = COMMANDS
             .iter()
-            .filter(|c| c.cli && c.name != "rex")
-            .map(|c| c.name)
+            .filter(|c| c.cli && c.slug != "rex")
+            .map(|c| c.cli_name)
             .collect();
         let dispatched: HashSet<&str> = DISPATCH
             .iter()
             .map(|d| d.name)
-            .filter(|n| crate::command_spec::find(n).is_some_and(|c| c.cli && c.name != "rex"))
+            .filter(|n| crate::command_spec::find(n).is_some_and(|c| c.cli && c.slug != "rex"))
             .collect();
         assert_eq!(cli_names, dispatched);
 
-        let nu_names: HashSet<&str> = COMMANDS
+        let command_slugs: HashSet<&str> = COMMANDS
             .iter()
-            .filter(|c| !c.nu_name.is_empty())
-            .map(|c| c.nu_name)
+            .filter(|c| c.slug != "rex")
+            .map(|c| c.slug)
             .collect();
-        // SIGMETAS carry canonical slugs; the registered plugin names
-        // are the ws prefix applied to them.
-        let metas: HashSet<String> = SIGMETAS
-            .iter()
-            .map(|m| format!("{}{}", crate::command_spec::PLUGIN_PREFIX, m.name))
-            .collect();
-        assert_eq!(nu_names.len(), metas.len());
-        for n in &nu_names {
-            assert!(metas.contains(*n), "{n} has no signature metadata");
-        }
+        // SIGMETAS carry canonical slugs; every registered command
+        // except rex (CLI-only lifecycle) has signature metadata.
+        let metas: HashSet<&str> = SIGMETAS.iter().map(|m| m.name).collect();
+        assert_eq!(command_slugs, metas);
     }
     /// Negative corpus for the Nushell surface: the shared validation
     /// path rejects bad calls with the same diagnostics as the CLI.

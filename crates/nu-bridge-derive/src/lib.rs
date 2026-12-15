@@ -68,6 +68,9 @@ struct CmdAttr {
     nu: bool,
     description: String,
     output: OutKind,
+    note: Option<String>,
+    shell_owned: bool,
+    arg_usage: Option<String>,
 }
 
 struct FieldAttr {
@@ -109,6 +112,9 @@ fn parse_cmd_attr(input: &DeriveInput) -> syn::Result<CmdAttr> {
         nu: true,
         description: String::new(),
         output: OutKind::Any,
+        note: None,
+        shell_owned: false,
+        arg_usage: None,
     };
     for attr in &input.attrs {
         if !attr.path().is_ident("nu_command") {
@@ -120,6 +126,9 @@ fn parse_cmd_attr(input: &DeriveInput) -> syn::Result<CmdAttr> {
                 Some("cli") => a.cli = meta.value()?.parse::<LitBool>()?.value(),
                 Some("nu") => a.nu = meta.value()?.parse::<LitBool>()?.value(),
                 Some("description") => a.description = lit_str(&meta)?,
+                Some("note") => a.note = Some(lit_str(&meta)?),
+                Some("arg_usage") => a.arg_usage = Some(lit_str(&meta)?),
+                Some("shell_owned") => a.shell_owned = meta.value()?.parse::<LitBool>()?.value(),
                 Some("output") => {
                     let v: Ident = meta.value()?.parse()?;
                     match v.to_string().as_str() {
@@ -302,17 +311,19 @@ fn expand(input: &DeriveInput) -> syn::Result<TokenStream2> {
     );
 
     // ---- BRIDGE_SPEC: the generic command-spec fragment ----
-    let arg_usage = positionals
-        .iter()
-        .map(|p| {
-            if p.kind == FKind::Required {
-                p.label.clone()
-            } else {
-                format!("[{}]", p.label)
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ");
+    let arg_usage = cmd.arg_usage.clone().unwrap_or_else(|| {
+        positionals
+            .iter()
+            .map(|p| {
+                if p.kind == FKind::Required {
+                    p.label.clone()
+                } else {
+                    format!("[{}]", p.label)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    });
     let spec_pos: Vec<TokenStream2> = positionals
         .iter()
         .map(|p| {
@@ -333,6 +344,8 @@ fn expand(input: &DeriveInput) -> syn::Result<TokenStream2> {
         })
         .collect();
     let desc = &cmd.description;
+    let note_ts = opt_str(&cmd.note);
+    let shell_owned = cmd.shell_owned;
     let spec_const = quote! {
         pub const BRIDGE_SPEC: #bp::CmdSpec = #bp::CmdSpec {
             name: #canonical,
@@ -342,6 +355,8 @@ fn expand(input: &DeriveInput) -> syn::Result<TokenStream2> {
             description: #desc,
             output: #bp::OutputKind::#out_ident,
             arg_usage: #arg_usage,
+            note: #note_ts,
+            shell_owned: #shell_owned,
             positionals: &[#(#spec_pos),*],
             flags: &[#(#spec_flags),*],
         };
@@ -571,6 +586,17 @@ mod tests {
             parse_field_attr(&f).expect("parses").group.as_deref(),
             Some("dest")
         );
+    }
+
+    #[test]
+    fn cmd_attr_parses_note_shell_owned_arg_usage() {
+        let d = input(
+            "#[nu_command(name = \"rm\", description = \"d\", note = \"n\", shell_owned = true, arg_usage = \"TARGET\")] struct X {}",
+        );
+        let a = parse_cmd_attr(&d).expect("parses");
+        assert_eq!(a.note.as_deref(), Some("n"));
+        assert!(a.shell_owned);
+        assert_eq!(a.arg_usage.as_deref(), Some("TARGET"));
     }
 
     #[test]

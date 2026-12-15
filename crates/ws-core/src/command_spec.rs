@@ -16,10 +16,12 @@ use nu_bridge::{CmdFlag, CmdPositional, OutputKind};
 
 /// One command in the inventory.
 pub struct CommandSpec {
-    /// CLI command name, e.g. `list` or `child add`.
-    pub name: &'static str,
-    /// Plugin command name, e.g. `ws-core-list` (empty for CLI-only).
-    pub nu_name: &'static str,
+    /// Canonical slug, `-` separating path segments, e.g. `list` or
+    /// `child-add` (the bridge fragment's name).
+    pub slug: &'static str,
+    /// CLI command name, e.g. `list` or `child add` (empty for the
+    /// Nu-only `complete`).
+    pub cli_name: &'static str,
     pub description: &'static str,
     /// Positional placeholder for usage text, e.g. `[TARGET]` (empty if none).
     pub arg_usage: &'static str,
@@ -44,92 +46,17 @@ pub struct CommandSpec {
 pub const PLUGIN_PREFIX: &str = "ws-core-";
 
 /// Assemble one inventory row from a command's bridge fragment,
-/// applying the retained `ws` policies: the `ws-core-` plugin-name
-/// prefix, `--json` on every CLI command except `path`, and `path`'s
-/// shell ownership.
-/// Const string equality (`str` matching is not const-stable).
-const fn eq_str(a: &str, b: &str) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let (a, b) = (a.as_bytes(), b.as_bytes());
-    let mut i = 0;
-    while i < a.len() {
-        if a[i] != b[i] {
-            return false;
-        }
-        i += 1;
-    }
-    true
-}
-
-/// Full plugin name for a fragment: the prefixed slug from the table
-/// below (`""` when the slug is unknown — the registry tests fail
-/// loudly on a missing row). Const fn cannot `format!`, hence the
-/// table; `PLUGIN_PREFIX` states the same rule non-const.
-const fn ws_plugin_name(spec: &nu_bridge::CmdSpec) -> &'static str {
-    if eq_str(spec.name, "list") {
-        "ws-core-list"
-    } else if eq_str(spec.name, "info") {
-        "ws-core-info"
-    } else if eq_str(spec.name, "path") {
-        "ws-core-path"
-    } else if eq_str(spec.name, "create") {
-        "ws-core-create"
-    } else if eq_str(spec.name, "child-add") {
-        "ws-core-child-add"
-    } else if eq_str(spec.name, "child-rm") {
-        "ws-core-child-rm"
-    } else if eq_str(spec.name, "worktree-add") {
-        "ws-core-worktree-add"
-    } else if eq_str(spec.name, "worktree-rm") {
-        "ws-core-worktree-rm"
-    } else if eq_str(spec.name, "rm") {
-        "ws-core-rm"
-    } else if eq_str(spec.name, "status") {
-        "ws-core-status"
-    } else if eq_str(spec.name, "doctor") {
-        "ws-core-doctor"
-    } else if eq_str(spec.name, "complete") {
-        "ws-core-complete"
-    } else {
-        ""
-    }
-}
-
-/// Extra usage lines for a command, verbatim. Usage prose is ws
-/// policy, not bridge data: it lives here in the ws overlay rather
-/// than in the generic derive.
-const fn ws_note(name: &str) -> Option<&'static str> {
-    if eq_str(name, "rm") {
-        Some("      Removing a workspace consumes its ordinary contents, including\n      unregistered directories inside it; registered children are checked.")
-    } else if eq_str(name, "rex") {
-        Some("      --force is only accepted by 'setup'.")
-    } else {
-        None
-    }
-}
-
+/// applying the one retained `ws` policy: `--json` on every CLI
+/// command except `path` (the `Text`-output one). Everything else
+/// (note, shell ownership, arg usage) is derive data on the fragment.
 pub const fn ws_spec(spec: &nu_bridge::CmdSpec) -> CommandSpec {
     CommandSpec {
-        // CLI-less commands keep their slug as the row name (the
-        // historical inventory shape; `cli` separates presence).
-        name: match spec.cli {
-            true => spec.cli_name,
-            false => spec.name,
-        },
-        nu_name: ws_plugin_name(spec),
+        slug: spec.name,
+        cli_name: spec.cli_name,
         description: spec.description,
-        // `rm`'s target is parser-optional (the handler rejects a
-        // missing one with its own diagnostic), but the usage line
-        // still spells it as required.
-        arg_usage: if eq_str(spec.name, "rm") {
-            "TARGET"
-        } else {
-            spec.arg_usage
-        },
-        note: ws_note(spec.name),
-        shell_owned: eq_str(spec.name, "path"),
+        arg_usage: spec.arg_usage,
+        note: spec.note,
+        shell_owned: spec.shell_owned,
         output: spec.output,
         cli: spec.cli,
         json: match spec.output {
@@ -320,7 +247,7 @@ impl CommandNode {
             let last = COMMAND_TREE
                 .iter()
                 .rev()
-                .find(|n| n.spec.name == self.spec.name)
+                .find(|n| n.spec.slug == self.spec.slug)
                 .expect("self is in the tree");
             if last.path == self.path {
                 line.push('\n');
@@ -490,14 +417,7 @@ pub fn help_topic_for(argv: &[String]) -> Option<Vec<String>> {
 }
 
 pub fn find(name: &str) -> Option<&'static CommandSpec> {
-    COMMANDS.iter().find(|c| c.name == name)
-}
-
-/// Look up a command by plugin (`ws-core-*`) name.
-pub fn find_nu(nu_name: &str) -> Option<&'static CommandSpec> {
-    COMMANDS
-        .iter()
-        .find(|c| c.nu_name == nu_name && !c.nu_name.is_empty())
+    COMMANDS.iter().find(|c| c.cli_name == name)
 }
 
 /// The full CLI usage text, generated from the inventory.
@@ -575,7 +495,7 @@ pub fn help_text_for_path(path: &[&str]) -> Option<String> {
     let joined = path.join(" ");
     let shared_desc = if children
         .iter()
-        .all(|c| c.spec.name == children[0].spec.name)
+        .all(|c| c.spec.slug == children[0].spec.slug)
     {
         children[0].spec.description
     } else {
@@ -651,9 +571,9 @@ mod tests {
         for row in COMMANDS.iter().filter(|s| s.cli) {
             let found: Vec<&CommandNode> = COMMAND_TREE
                 .iter()
-                .filter(|n| n.spec.name == row.name)
+                .filter(|n| n.spec.slug == row.slug)
                 .collect();
-            if row.name == "rex" {
+            if row.slug == "rex" {
                 assert_eq!(found.len(), 3, "rex expands to three leaves");
                 let setup = tree_node(&["rex", "setup"]).expect("setup leaf");
                 assert!(setup.parse_spec().iter().any(|f| f.0 == "force"));
@@ -665,14 +585,15 @@ mod tests {
                     );
                 }
             } else {
-                assert_eq!(found.len(), 1, "{}", row.name);
-                assert_eq!(found[0].display_name(), row.name);
+                assert_eq!(found.len(), 1, "{}", row.slug);
+                assert_eq!(found[0].display_name(), row.cli_name);
             }
         }
         // Derived PATHs agree with the flat names.
         for node in COMMAND_TREE {
-            if node.spec.name != "rex" {
-                assert_eq!(node.path.join(" "), node.spec.name);
+            if node.spec.slug != "rex" {
+                assert_eq!(node.path.join("-"), node.spec.slug);
+                assert_eq!(node.path.join(" "), node.spec.cli_name);
             }
         }
         // Groups are prefixes with children; leaves are not groups.
@@ -713,15 +634,12 @@ USAGE:
     fn every_command_has_a_unique_name() {
         for (i, c) in COMMANDS.iter().enumerate() {
             assert!(
-                COMMANDS[..i].iter().all(|o| o.name != c.name),
-                "duplicate command name {}",
-                c.name
+                COMMANDS[..i].iter().all(|o| o.slug != c.slug),
+                "duplicate command slug {}",
+                c.slug
             );
             if c.cli {
-                assert!(find(c.name).is_some());
-            }
-            if !c.nu_name.is_empty() {
-                assert!(find_nu(c.nu_name).is_some());
+                assert!(find(c.cli_name).is_some());
             }
         }
     }
@@ -745,7 +663,7 @@ USAGE:
         let child = help_text("child").unwrap();
         assert!(child.contains("ws child add") && child.contains("ws child rm"));
         for c in COMMANDS.iter().filter(|c| c.cli) {
-            assert!(help_text(c.name).is_some(), "help for {}", c.name);
+            assert!(help_text(c.cli_name).is_some(), "help for {}", c.cli_name);
         }
         assert!(help_text("frobnicate").is_none());
         // rm spells out the target and the consumption note. The
