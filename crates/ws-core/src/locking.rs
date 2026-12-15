@@ -15,12 +15,14 @@ use crate::error::{WsError, WsResult};
 use std::path::Path;
 
 pub struct FileLock {
-    file: std::fs::File,
+    // Held only for the lock's lifetime: dropping it (close) releases.
+    _file: std::fs::File,
 }
 
 impl FileLock {
     /// Blocking exclusive acquire; creates parent directories and the lock
-    /// file as needed. A failed `flock` is reported as `busy`.
+    /// file as needed. A failed lock is reported as `busy`. The lock is
+    /// released when the [`FileLock`] (and its file) is dropped.
     pub fn acquire(path: &Path) -> WsResult<FileLock> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
@@ -29,31 +31,9 @@ impl FileLock {
             .create(true)
             .append(true)
             .open(path)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::io::AsRawFd;
-            let r = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
-            if r != 0 {
-                return Err(WsError::busy(format!(
-                    "cannot lock {}: {}",
-                    path.display(),
-                    std::io::Error::last_os_error()
-                )));
-            }
-        }
-        Ok(FileLock { file })
-    }
-}
-
-impl Drop for FileLock {
-    fn drop(&mut self) {
-        #[cfg(unix)]
-        {
-            use std::os::unix::io::AsRawFd;
-            unsafe {
-                libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
-            }
-        }
+        file.lock()
+            .map_err(|e| WsError::busy(format!("cannot lock {}: {e}", path.display())))?;
+        Ok(FileLock { _file: file })
     }
 }
 
@@ -61,6 +41,18 @@ impl Drop for FileLock {
 /// any error acquiring it aborts the mutation.
 pub fn writer_lock(ctx: &Context) -> WsResult<FileLock> {
     FileLock::acquire(&ctx.state_dir.join("writer.lock"))
+}
+
+/// Exclusive advisory lock for one manifest (released by the OS on process
+/// death). The lock file lives in the state directory, never in the repo;
+/// its name is a hash of the manifest path so distinct manifests never
+/// contend. The caller computes the manifest path.
+pub fn manifest_lock(ctx: &Context, manifest_path: &Path) -> WsResult<FileLock> {
+    let name = format!(
+        "manifest-{}.lock",
+        crate::paths::fnv1a_hex(&manifest_path.to_string_lossy())
+    );
+    FileLock::acquire(&ctx.state_dir.join("locks").join(name))
 }
 
 /// Proof that the caller holds the writer lock. Manifest mutation

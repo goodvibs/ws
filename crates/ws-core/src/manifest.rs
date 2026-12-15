@@ -587,17 +587,6 @@ fn doc_remove_entry(doc: &mut DocumentMut, idx: usize) {
     }
 }
 
-/// Exclusive advisory lock for one manifest (released by the OS on process
-/// death). The lock file lives in the state directory, never in the repo.
-fn manifest_lock(ctx: &Context, parent_canonical: &Path) -> WsResult<crate::locking::FileLock> {
-    let target = manifest_path(parent_canonical);
-    let name = format!(
-        "manifest-{}.lock",
-        paths::fnv1a_hex(&target.to_string_lossy())
-    );
-    crate::locking::FileLock::acquire(&ctx.state_dir.join("locks").join(name))
-}
-
 static TEMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Apply `mutate` to the manifest under lock, verifying the snapshot first,
@@ -613,7 +602,7 @@ pub fn update_manifest(
     // The guard proves the writer lock is held; the manifest lock taken
     // here nests inside it.
     let _ = guard;
-    let _lock = manifest_lock(ctx, parent_canonical)?;
+    let _lock = crate::locking::manifest_lock(ctx, &manifest_path(parent_canonical))?;
     let path = manifest_path(parent_canonical);
     let current = read_manifest_content(parent_canonical)?;
     if current != *expected.content() {
@@ -895,13 +884,13 @@ mod tests {
     #[test]
     fn parse_rejects_nonboolean_owned() {
         let err = parse("[[children]]\npath = \"a\"\nowned = \"yes\"\n").unwrap_err();
-        assert_eq!(err.code, "invalid_manifest");
+        assert_eq!(err.code.as_str(), "invalid_manifest");
     }
 
     #[test]
     fn parse_rejects_blank_path() {
         let err = parse("[[children]]\npath = \"  \"\n").unwrap_err();
-        assert_eq!(err.code, "invalid_manifest");
+        assert_eq!(err.code.as_str(), "invalid_manifest");
     }
 
     #[test]
@@ -915,7 +904,7 @@ mod tests {
         let snap = Snapshot::take(&parent).unwrap();
         let target = child_entry_path(&parent, &parent, "a");
         let err = snap.registration_for(&parent, &target).unwrap_err();
-        assert_eq!(err.code, "ambiguous");
+        assert_eq!(err.code.as_str(), "ambiguous");
         let none = snap
             .registration_for(&parent, &parent.join("nope"))
             .unwrap();
@@ -973,7 +962,7 @@ mod tests {
         let snap = Snapshot::take(&parent).unwrap();
         std::fs::write(&file, "[[children]]\npath = \"b\"\n").unwrap();
         let err = detach_registration(&ctx, &guard, &snap, "a").unwrap_err();
-        assert_eq!(err.code, "stale");
+        assert_eq!(err.code.as_str(), "stale");
         // The fresh snapshot detaches; removing the last registration
         // removes the file.
         let fresh = Snapshot::take(&parent).unwrap();
@@ -1001,7 +990,7 @@ mod tests {
         );
         assert!(snap.is_current());
         let err = detach_registration(&ctx, &guard, &snap, "a").unwrap_err();
-        assert_eq!(err.code, "invalid_manifest", "{}", err.message);
+        assert_eq!(err.code.as_str(), "invalid_manifest", "{}", err.message);
         let _ = std::fs::remove_dir_all(&parent);
     }
 

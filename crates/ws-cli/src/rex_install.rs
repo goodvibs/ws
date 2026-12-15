@@ -8,12 +8,12 @@
 //! `current_exe`, so the whole lifecycle is unit-testable without a
 //! Rex server or a real installation layout.
 
-use crate::command_spec::suggest_from;
-use crate::context::{select_data_dir, Context};
-use crate::error::{WsError, WsResult};
-use crate::paths;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use ws_core::command_spec::suggest_from;
+use ws_core::context::{select_data_dir, Context};
+use ws_core::error::{WsError, WsResult};
+use ws_core::paths;
 
 /// Machine locations supplied by the calling binary.
 #[derive(Debug, Clone)]
@@ -155,9 +155,12 @@ fn long_string_expr(path: &Path) -> WsResult<String> {
 const WS_BINDING: &str = "local PACKAGED_WS_BIN = ";
 const STORE_BINDING: &str = "local PACKAGED_STORE_BIN = ";
 /// Template placeholder lines setup substitutes (also present verbatim
-/// in `integrations/rex/ws.lua`).
-pub const WS_BINDING_POINT: &str = "local PACKAGED_WS_BIN = nil";
-pub const STORE_BINDING_POINT: &str = "local PACKAGED_STORE_BIN = nil";
+/// in `integrations/rex/ws.lua`). Unused in code: the cli.rs
+/// source-text test pins these literals against the template.
+#[allow(dead_code)]
+const WS_BINDING_POINT: &str = "local PACKAGED_WS_BIN = nil";
+#[allow(dead_code)]
+const STORE_BINDING_POINT: &str = "local PACKAGED_STORE_BIN = nil";
 
 fn replace_binding(text: &str, binding: &str, rendered_line: &str) -> Option<String> {
     let mut found = false;
@@ -586,7 +589,7 @@ mod tests {
         std::fs::write(&f.link_path, "-- somebody else's module\n").unwrap();
         let module = module_path(&f.ctx);
         let err = execute(&f.ctx, &f.paths, RexAction::Setup, None, false).unwrap_err();
-        assert_eq!(err.code, "busy", "{}", err.message);
+        assert_eq!(err.code.as_str(), "busy", "{}", err.message);
         // The refusal happens before any module rewrite.
         assert!(!module.exists(), "module must not be written on refusal");
         assert_eq!(
@@ -672,7 +675,7 @@ mod tests {
         std::fs::create_dir_all(&f.entry_dir).unwrap();
         std::fs::write(&f.link_path, "-- foreign\n").unwrap();
         let err = execute(&f.ctx, &f.paths, RexAction::Unlink, None, false).unwrap_err();
-        assert_eq!(err.code, "protected", "{}", err.message);
+        assert_eq!(err.code.as_str(), "protected", "{}", err.message);
         assert!(f.link_path.exists());
         let _ = std::fs::remove_dir_all(&f.root);
     }

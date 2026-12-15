@@ -16,9 +16,8 @@ pub mod ops;
 pub mod parse;
 pub mod paths;
 pub mod removal;
-pub mod rex_install;
 pub mod types;
 pub mod worktree;
 
 pub use context::Context;
-pub use error::{WsError, WsResult};
+pub use error::{ErrorCode, WsError, WsResult};

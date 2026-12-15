@@ -201,7 +201,7 @@ impl Drop for Fixture {
 
 fn err_code<T>(r: &Result<T, WsError>) -> String {
     match r {
-        Err(e) => e.code.clone(),
+        Err(e) => e.code.as_str().to_string(),
         Ok(_) => panic!("expected error, got success"),
     }
 }
@@ -236,7 +236,7 @@ fn config_symlink_valid_then_dangling_is_invalid() {
         },
     )
     .unwrap_err();
-    assert_eq!(e.code, "invalid_config");
+    assert_eq!(e.code.as_str(), "invalid_config");
     let checks = doctor(&ctx, &DoctorArgs {});
     assert!(checks.iter().any(|c| c.check == "config" && !c.ok));
 }
@@ -389,7 +389,7 @@ fn create_duplicate_and_bad_group_name_fail() {
         },
     )
     .unwrap_err();
-    assert_eq!(e.code, "already_exists");
+    assert_eq!(e.code.as_str(), "already_exists");
     let e = create_workspace(
         &fx.ctx,
         &CreateArgs {
@@ -399,7 +399,7 @@ fn create_duplicate_and_bad_group_name_fail() {
         },
     )
     .unwrap_err();
-    assert_eq!(e.code, "invalid_path");
+    assert_eq!(e.code.as_str(), "invalid_path");
     let e = create_workspace(
         &fx.ctx,
         &CreateArgs {
@@ -409,7 +409,7 @@ fn create_duplicate_and_bad_group_name_fail() {
         },
     )
     .unwrap_err();
-    assert_eq!(e.code, "not_found");
+    assert_eq!(e.code.as_str(), "not_found");
 }
 
 // ---------------------------------------------------------------------------
@@ -447,7 +447,7 @@ fn malformed_manifest_list_keeps_row_info_fails() {
         },
     )
     .unwrap_err();
-    assert_eq!(e.code, "invalid_manifest");
+    assert_eq!(e.code.as_str(), "invalid_manifest");
     let _ = good;
 }
 
@@ -675,7 +675,7 @@ fn removal_requires_recursive_and_preview_orders_children_first() {
         },
     )
     .unwrap_err();
-    assert_eq!(e.code, "ownership");
+    assert_eq!(e.code.as_str(), "ownership");
     assert!(wt.exists());
 
     let outcome = remove_workspace(
@@ -777,7 +777,7 @@ fn removal_missing_root_is_not_found() {
         },
     )
     .unwrap_err();
-    assert_eq!(e.code, "not_found");
+    assert_eq!(e.code.as_str(), "not_found");
 }
 
 #[test]
@@ -831,7 +831,7 @@ fn removal_protected_roots_refused() {
             },
         )
         .unwrap_err();
-        assert_eq!(e.code, "protected", "target {target}");
+        assert_eq!(e.code.as_str(), "protected", "target {target}");
     }
     // cwd or its ancestor: ctx cwd is fx.case; removing fx.root contains it.
     let e = remove_workspace(
@@ -844,7 +844,7 @@ fn removal_protected_roots_refused() {
         },
     )
     .unwrap_err();
-    assert_eq!(e.code, "protected");
+    assert_eq!(e.code.as_str(), "protected");
 }
 
 #[test]
@@ -861,7 +861,7 @@ fn dirty_worktree_needs_force_and_branch_survives() {
         },
     )
     .unwrap_err();
-    assert_eq!(e.code, "git_refused");
+    assert_eq!(e.code.as_str(), "git_refused");
     assert!(wt.exists());
     worktree_remove(
         &fx.ctx,
@@ -894,7 +894,7 @@ fn main_repo_removal_rules() {
         },
     )
     .unwrap_err();
-    assert_eq!(e.code, "git_refused");
+    assert_eq!(e.code.as_str(), "git_refused");
     // Linked worktree outside the plan: refused even with --force.
     let wt = fx.root.join("linked");
     fx.git(
@@ -918,7 +918,7 @@ fn main_repo_removal_rules() {
         },
     )
     .unwrap_err();
-    assert_eq!(e.code, "git_refused");
+    assert_eq!(e.code.as_str(), "git_refused");
     assert!(repo.exists());
 }
 
@@ -1038,7 +1038,7 @@ fn symlink_ancestor_refused() {
         },
     )
     .unwrap_err();
-    assert_eq!(e2.code, "protected");
+    assert_eq!(e2.code.as_str(), "protected");
     // ...while naming the alias itself unlinks only the alias.
     let outcome = remove_workspace(
         &fx.ctx,
@@ -1156,7 +1156,7 @@ fn worktree_add_hook_failure_cleans_up_branch_and_directory() {
         },
     )
     .unwrap_err();
-    assert_eq!(e.code, "git_failed");
+    assert_eq!(e.code.as_str(), "git_failed");
     assert!(!dest.exists(), "created directory must be cleaned up");
     assert_eq!(fx.git(&repo, &["branch", "--list", "feat/hook"]), "");
     assert_eq!(
@@ -1223,7 +1223,7 @@ fn legacy_external_owned_detaches_but_never_deletes() {
         },
     )
     .unwrap_err();
-    assert_eq!(e.code, "ownership");
+    assert_eq!(e.code.as_str(), "ownership");
     assert!(ext.exists());
     // Plain detach works without touching the directory.
     let outcome = child_remove(
@@ -1265,7 +1265,7 @@ fn child_delete_partial_when_detach_fails_then_retry_detaches() {
         },
     )
     .unwrap_err();
-    assert_eq!(e.code, "partial", "error: {e}");
+    assert_eq!(e.code.as_str(), "partial", "error: {e}");
     assert!(!wt.exists(), "physical delete already happened");
     let details = e.partial_details().expect("partial details");
     assert!(

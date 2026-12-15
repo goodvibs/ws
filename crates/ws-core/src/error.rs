@@ -6,12 +6,95 @@
 //! here; only `invalid_config` diagnostics remain free-form JSON.
 
 use crate::types::Effect;
-use serde::Serialize;
+use serde::{Serialize, Serializer};
 use serde_json::{json, Value};
+
+/// Stable machine-readable error code: the wire contract adapters
+/// render into JSON `code` fields. Variants are exhaustive so a new
+/// code must be declared here (with its wire spelling) rather than
+/// coined as a string at a call site.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ErrorCode {
+    Usage,
+    NotFound,
+    Ambiguous,
+    AlreadyExists,
+    InvalidConfig,
+    InvalidManifest,
+    InvalidPath,
+    UnrepresentablePath,
+    Protected,
+    Ownership,
+    GitRefused,
+    Stale,
+    Busy,
+    Io,
+    GitFailed,
+    Partial,
+}
+
+impl ErrorCode {
+    /// Every code, for wire-spelling pinning tests.
+    pub const ALL: [ErrorCode; 16] = [
+        ErrorCode::Usage,
+        ErrorCode::NotFound,
+        ErrorCode::Ambiguous,
+        ErrorCode::AlreadyExists,
+        ErrorCode::InvalidConfig,
+        ErrorCode::InvalidManifest,
+        ErrorCode::InvalidPath,
+        ErrorCode::UnrepresentablePath,
+        ErrorCode::Protected,
+        ErrorCode::Ownership,
+        ErrorCode::GitRefused,
+        ErrorCode::Stale,
+        ErrorCode::Busy,
+        ErrorCode::Io,
+        ErrorCode::GitFailed,
+        ErrorCode::Partial,
+    ];
+
+    /// The stable wire spelling.
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            ErrorCode::Usage => "usage",
+            ErrorCode::NotFound => "not_found",
+            ErrorCode::Ambiguous => "ambiguous",
+            ErrorCode::AlreadyExists => "already_exists",
+            ErrorCode::InvalidConfig => "invalid_config",
+            ErrorCode::InvalidManifest => "invalid_manifest",
+            ErrorCode::InvalidPath => "invalid_path",
+            ErrorCode::UnrepresentablePath => "unrepresentable_path",
+            ErrorCode::Protected => "protected",
+            ErrorCode::Ownership => "ownership",
+            ErrorCode::GitRefused => "git_refused",
+            ErrorCode::Stale => "stale",
+            ErrorCode::Busy => "busy",
+            ErrorCode::Io => "io",
+            ErrorCode::GitFailed => "git_failed",
+            ErrorCode::Partial => "partial",
+        }
+    }
+}
+
+impl std::fmt::Display for ErrorCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Serializes as the wire spelling (never the variant name): `to_json`,
+/// `Display`, and partial-cause serde all share [`ErrorCode::as_str`]
+/// as the single source of truth.
+impl Serialize for ErrorCode {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct WsError {
-    pub code: String,
+    pub code: ErrorCode,
     pub message: String,
     pub details: Details,
 }
@@ -71,7 +154,7 @@ impl Candidate {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct CauseDetails {
-    pub code: String,
+    pub code: ErrorCode,
     pub message: String,
 }
 
@@ -87,73 +170,81 @@ pub struct PartialDetails {
 }
 
 impl WsError {
-    pub fn new(code: &str, message: impl Into<String>) -> Self {
+    fn new(code: ErrorCode, message: impl Into<String>) -> Self {
         WsError {
-            code: code.to_string(),
+            code,
             message: message.into(),
             details: Details::Empty,
         }
     }
 
-    pub fn with_details(code: &str, message: impl Into<String>, details: Details) -> Self {
+    pub(crate) fn with_details(
+        code: ErrorCode,
+        message: impl Into<String>,
+        details: Details,
+    ) -> Self {
         WsError {
-            code: code.to_string(),
+            code,
             message: message.into(),
             details,
         }
     }
 
     pub fn usage(message: impl Into<String>) -> Self {
-        Self::new("usage", message)
+        Self::new(ErrorCode::Usage, message)
     }
     pub fn not_found(message: impl Into<String>) -> Self {
-        Self::new("not_found", message)
+        Self::new(ErrorCode::NotFound, message)
     }
     pub fn ambiguous(message: impl Into<String>, candidates: Vec<Candidate>) -> Self {
-        Self::with_details("ambiguous", message, Details::Candidates(candidates))
+        Self::with_details(
+            ErrorCode::Ambiguous,
+            message,
+            Details::Candidates(candidates),
+        )
     }
     pub fn already_exists(message: impl Into<String>) -> Self {
-        Self::new("already_exists", message)
+        Self::new(ErrorCode::AlreadyExists, message)
     }
     pub fn invalid_config(message: impl Into<String>, details: Value) -> Self {
-        Self::with_details("invalid_config", message, Details::Json(details))
+        Self::with_details(ErrorCode::InvalidConfig, message, Details::Json(details))
     }
     pub fn invalid_manifest(message: impl Into<String>) -> Self {
-        Self::new("invalid_manifest", message)
+        Self::new(ErrorCode::InvalidManifest, message)
     }
     pub fn invalid_path(message: impl Into<String>) -> Self {
-        Self::new("invalid_path", message)
+        Self::new(ErrorCode::InvalidPath, message)
     }
     pub fn unrepresentable_path(message: impl Into<String>) -> Self {
-        Self::new("unrepresentable_path", message)
+        Self::new(ErrorCode::UnrepresentablePath, message)
     }
     pub fn protected(message: impl Into<String>) -> Self {
-        Self::new("protected", message)
+        Self::new(ErrorCode::Protected, message)
     }
     pub fn ownership(message: impl Into<String>) -> Self {
-        Self::new("ownership", message)
+        Self::new(ErrorCode::Ownership, message)
     }
     pub fn git_refused(message: impl Into<String>) -> Self {
-        Self::new("git_refused", message)
+        Self::new(ErrorCode::GitRefused, message)
     }
     pub fn stale(message: impl Into<String>) -> Self {
-        Self::new("stale", message)
+        Self::new(ErrorCode::Stale, message)
     }
     pub fn busy(message: impl Into<String>) -> Self {
-        Self::new("busy", message)
+        Self::new(ErrorCode::Busy, message)
     }
     pub fn io(message: impl Into<String>) -> Self {
-        Self::new("io", message)
+        Self::new(ErrorCode::Io, message)
     }
     pub fn git_failed(message: impl Into<String>) -> Self {
-        Self::new("git_failed", message)
+        Self::new(ErrorCode::GitFailed, message)
     }
 
     /// Unknown configured group, with the available names attached as
     /// `details.available` for adapters to render.
     pub fn unknown_group(name: &str, available: Vec<String>) -> Self {
         Self::with_details(
-            "not_found",
+            ErrorCode::NotFound,
             format!(
                 "unknown group '{name}' (available: {})",
                 available.join(", ")
@@ -165,7 +256,7 @@ impl WsError {
     /// Whether this is an invocation/usage failure (exit code 2 in the
     /// CLI, a labeled error in Nushell).
     pub fn is_usage(&self) -> bool {
-        self.code == "usage"
+        self.code == ErrorCode::Usage
     }
 
     pub fn partial(
@@ -189,7 +280,7 @@ impl WsError {
         uncertain: Option<Effect>,
     ) -> Self {
         Self::with_details(
-            "partial",
+            ErrorCode::Partial,
             message,
             Details::Partial(Box::new(PartialDetails {
                 cause: CauseDetails {
@@ -229,7 +320,7 @@ impl WsError {
 
     pub fn to_json(&self) -> Value {
         json!({
-            "code": self.code,
+            "code": self.code.as_str(),
             "message": self.message,
             "details": self.details_value(),
         })
@@ -266,18 +357,51 @@ mod tests {
 
     #[test]
     fn constructor_codes_and_usage() {
-        assert_eq!(WsError::usage("x").code, "usage");
+        assert_eq!(WsError::usage("x").code, ErrorCode::Usage);
         assert!(WsError::usage("x").is_usage());
         assert!(!WsError::not_found("x").is_usage());
-        assert_eq!(WsError::protected("x").code, "protected");
-        assert_eq!(WsError::git_failed("x").code, "git_failed");
+        assert_eq!(WsError::protected("x").code, ErrorCode::Protected);
+        assert_eq!(WsError::git_failed("x").code, ErrorCode::GitFailed);
         assert_eq!(WsError::not_found("x").details_value(), json!({}));
+    }
+
+    /// The enum is the wire contract: spellings (and serde output,
+    /// which partial-cause JSON relies on) are pinned exactly.
+    #[test]
+    fn error_code_wire_spellings_pinned() {
+        let expected = [
+            "usage",
+            "not_found",
+            "ambiguous",
+            "already_exists",
+            "invalid_config",
+            "invalid_manifest",
+            "invalid_path",
+            "unrepresentable_path",
+            "protected",
+            "ownership",
+            "git_refused",
+            "stale",
+            "busy",
+            "io",
+            "git_failed",
+            "partial",
+        ];
+        assert_eq!(ErrorCode::ALL.len(), expected.len());
+        for (code, spelling) in ErrorCode::ALL.iter().zip(expected.iter()) {
+            assert_eq!(code.as_str(), *spelling);
+            assert_eq!(code.to_string(), *spelling);
+            assert_eq!(
+                serde_json::to_string(code).unwrap(),
+                format!("\"{spelling}\"")
+            );
+        }
     }
 
     #[test]
     fn unknown_group_shape() {
         let err = WsError::unknown_group("nope", vec!["work".to_string(), "play".to_string()]);
-        assert_eq!(err.code, "not_found");
+        assert_eq!(err.code, ErrorCode::NotFound);
         assert_eq!(err.message, "unknown group 'nope' (available: work, play)");
         assert_eq!(
             err.details_value(),
@@ -300,10 +424,10 @@ mod tests {
             vec![pending.clone()],
             None,
         );
-        assert_eq!(err.code, "partial");
+        assert_eq!(err.code, ErrorCode::Partial);
         assert!(err.message.starts_with("removal stopped: disk went away"));
         let details = err.partial_details().unwrap();
-        assert_eq!(details.cause.code, "io");
+        assert_eq!(details.cause.code, ErrorCode::Io);
         assert_eq!(details.cause.message, "disk went away");
         assert_eq!(details.completed, vec![done]);
         assert_eq!(details.pending, vec![pending]);

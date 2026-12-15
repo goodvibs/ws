@@ -15,6 +15,10 @@ pub enum Kind {
 }
 
 impl Kind {
+    /// The listable kinds, in advertisement order. The single source
+    /// for the kind spellings `ws complete kinds` and `--kind` accept.
+    pub const ALL: [Kind; 3] = [Kind::Default, Kind::Repo, Kind::Worktree];
+
     pub fn as_str(&self) -> &'static str {
         match self {
             Kind::Default => "default",
@@ -36,14 +40,9 @@ impl Kind {
     }
 
     /// Strict parse for user-supplied kind filters: only the listable
-    /// kinds are accepted (the same set `ops::KINDS` advertises).
+    /// kinds ([`Kind::ALL`]) are accepted.
     pub fn parse_strict(s: &str) -> Option<Kind> {
-        match s {
-            "default" => Some(Kind::Default),
-            "repo" => Some(Kind::Repo),
-            "worktree" => Some(Kind::Worktree),
-            _ => None,
-        }
+        Kind::ALL.iter().copied().find(|k| k.as_str() == s)
     }
 
     /// A real Git checkout (main repo or linked worktree).

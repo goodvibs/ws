@@ -61,13 +61,15 @@ impl Context {
             .unwrap_or_else(|| PathBuf::from("/"));
         let config_path = select_config_path(&env, &home, &cwd);
         let state_dir = select_state_dir(&env, &home, &cwd);
+        let cwd_abs = paths::absolutize_lexical(&cwd, &PathBuf::from("/"));
+        let git_program = resolve_git_program(&env, &cwd_abs);
         Context {
-            cwd: paths::absolutize_lexical(&cwd, &PathBuf::from("/")),
+            cwd: cwd_abs,
             home,
             config_path,
             state_dir,
             env,
-            git_runner: Arc::new(crate::git::SubprocessGitRunner),
+            git_runner: Arc::new(crate::git::SubprocessGitRunner::with_program(git_program)),
         }
     }
 
@@ -94,6 +96,26 @@ impl Context {
         let mut next = self.clone();
         next.cwd = paths::absolutize_lexical(&cwd, &PathBuf::from("/"));
         next
+    }
+}
+
+/// Resolve the git program from the caller's `PATH` once, at context
+/// build: per-call `-C dir` chdirs in the runner would re-root a
+/// relative result, so absolutize against `cwd` now. Fallback is the
+/// bare name (the process PATH decides at spawn).
+fn resolve_git_program(env: &HashMap<String, String>, cwd: &Path) -> std::ffi::OsString {
+    match crate::git::git_binary_path(env.get("PATH").map(std::ffi::OsStr::new), cwd) {
+        // git_binary_path absolutizes against cwd already; the guard
+        // here is belt-and-braces for a relative cwd input.
+        Some(p) => {
+            let pb = PathBuf::from(&p);
+            if pb.is_absolute() {
+                pb.into_os_string()
+            } else {
+                cwd.join(pb).into_os_string()
+            }
+        }
+        None => std::ffi::OsString::from("git"),
     }
 }
 
@@ -250,5 +272,24 @@ mod tests {
         // Blank HOME collapses to "/".
         let ctx = Context::from_env_pairs(PathBuf::from("/work"), env(&[("HOME", " ")]));
         assert_eq!(ctx.home, PathBuf::from("/"));
+    }
+
+    #[test]
+    fn git_program_resolution_absolutizes_relative_path_entries() {
+        let root = std::env::temp_dir().join(format!("ws-git-resolve-test-{}", std::process::id()));
+        let rel_bin = root.join("relbin");
+        std::fs::create_dir_all(&rel_bin).unwrap();
+        std::fs::write(rel_bin.join("git"), "").unwrap();
+        // Relative PATH entry: absolutized against cwd, not left to
+        // re-root at the runner's per-call `-C dir`.
+        let e = env(&[("PATH", "relbin")]);
+        assert_eq!(
+            resolve_git_program(&e, &root),
+            rel_bin.join("git").into_os_string()
+        );
+        // No hit: bare-name fallback.
+        let e = env(&[("PATH", "relbin-missing")]);
+        assert_eq!(resolve_git_program(&e, &root), "git");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

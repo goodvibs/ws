@@ -624,7 +624,7 @@ mod tests {
     fn bare_name_ambiguous_across_groups() {
         let f = fixture();
         let err = resolve_target(&f.ctx, Some("shared"), false).unwrap_err();
-        assert_eq!(err.code, "ambiguous");
+        assert_eq!(err.code.as_str(), "ambiguous");
         let _ = std::fs::remove_dir_all(&f.root);
     }
 

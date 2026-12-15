@@ -224,7 +224,7 @@ fn cli_help_surface() {
 fn rex_template_binding_points_match_the_substitutions() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     let lua = std::fs::read_to_string(root.join("integrations/rex/ws.lua")).unwrap();
-    let main_src = std::fs::read_to_string(root.join("crates/ws-core/src/rex_install.rs")).unwrap();
+    let main_src = std::fs::read_to_string(root.join("crates/ws-cli/src/rex_install.rs")).unwrap();
     for key in ["PACKAGED_WS_BIN", "PACKAGED_STORE_BIN"] {
         assert!(
             lua.contains(&format!("local {key} = nil")),

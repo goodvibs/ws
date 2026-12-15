@@ -311,7 +311,7 @@ fn collect_node(
     };
     if !recursive && !edges.is_empty() {
         return Err(WsError::with_details(
-            "ownership",
+            crate::error::ErrorCode::Ownership,
             format!(
                 "workspace has {} child registrations; deal with children first or pass --recursive: ({})",
                 edges.len(),
@@ -779,7 +779,7 @@ fn execute_plan(
                 if physical_done {
                     let pending = vec![detach_effect.clone()];
                     let cause = WsError::with_details(
-                        &e.code.clone(),
+                        e.code,
                         format!(
                             "child was deleted, but registration could not be detached: ({}); retry the detach: {}",
                             auth.selected.child.raw_path, e.message
@@ -1237,7 +1237,7 @@ mod tests {
         };
         let e = remove_workspace(&f.ctx, &args).unwrap_err();
         assert_eq!(e.message, "rm requires a target; name it explicitly");
-        assert_eq!(e.code, "usage");
+        assert_eq!(e.code.as_str(), "usage");
     }
 
     fn fixture() -> GateFixture {

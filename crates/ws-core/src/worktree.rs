@@ -455,7 +455,7 @@ pub fn worktree_add(ctx: &Context, args: &WorktreeAddArgs) -> WsResult<Outcome> 
             match cleanup_result {
                 Ok(()) => Err(err),
                 Err(cleanup_err) => Err(WsError::with_details(
-                    &err.code.clone(),
+                    err.code,
                     format!(
                         "{}; cleanup incomplete for ({}), branch ({branch}): {}",
                         err.message,

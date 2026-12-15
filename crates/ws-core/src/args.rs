@@ -554,6 +554,16 @@ mod tests {
         // except rex (CLI-only lifecycle) has signature metadata.
         let metas: HashSet<&str> = SIGMETAS.iter().map(|m| m.name).collect();
         assert_eq!(command_slugs, metas);
+
+        // Codegen joins SIGMETA → COMMANDS by cli_name (shell_owned);
+        // every non-empty cli_name must resolve (empty = CLI-less).
+        for m in SIGMETAS.iter().filter(|m| !m.cli_name.is_empty()) {
+            assert!(
+                COMMANDS.iter().any(|c| c.cli_name == m.cli_name),
+                "{} has no COMMANDS row by cli_name",
+                m.cli_name
+            );
+        }
     }
     /// Negative corpus for the Nushell surface: the shared validation
     /// path rejects bad calls with the same diagnostics as the CLI.

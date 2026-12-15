@@ -5,6 +5,8 @@
 use std::io::{BufRead, IsTerminal, Write};
 use std::process::ExitCode;
 
+mod rex_install;
+
 use ws_core::context::Context;
 use ws_core::error::{WsError, WsResult};
 use ws_core::parse::{parse_args, ParseExt};
@@ -197,10 +199,9 @@ fn run() -> Result<i32, (WsError, bool)> {
                 ))));
             }
             if group == "rex" {
-                return Err(err(ws_core::rex_install::RexAction::from_token(Some(
-                    unknown,
-                ))
-                .unwrap_err()));
+                return Err(err(
+                    rex_install::RexAction::from_token(Some(unknown)).unwrap_err()
+                ));
             }
             let suggestion = ws_core::command_spec::suggest_from(unknown, &segments)
                 .map(|s| format!(" (did you mean '{s}'?)"))
@@ -210,9 +211,7 @@ fn run() -> Result<i32, (WsError, bool)> {
             ))));
         }
         if group == "rex" {
-            return Err(err(
-                ws_core::rex_install::RexAction::from_token(None).unwrap_err()
-            ));
+            return Err(err(rex_install::RexAction::from_token(None).unwrap_err()));
         }
         return Err(err(WsError::usage(format!(
             "usage: ws {} {} ...",
@@ -413,7 +412,7 @@ fn rex_run(
     json_requested: bool,
 ) -> Result<i32, (WsError, bool)> {
     let err = |e: WsError| (e, json_requested);
-    let action = ws_core::rex_install::RexAction::from_token(Some(node.path[1]))
+    let action = rex_install::RexAction::from_token(Some(node.path[1]))
         .expect("tree leaf segment is a rex action");
     // Per-leaf flag sets reject `--force` outside setup at parse time;
     // keep the historical diagnostic wording for that rejection.
@@ -427,16 +426,15 @@ fn rex_run(
     p.exactly(0, "arguments").map_err(err)?;
     let json = p.has("json");
     let exe = std::env::current_exe().ok();
-    let paths = ws_core::rex_install::InstallPaths {
+    let paths = rex_install::InstallPaths {
         exe_dir: exe
             .as_ref()
             .and_then(|e| e.parent().map(|x| x.to_path_buf())),
-        ws_bin: exe.as_ref().map(|e| ws_core::rex_install::absolute(e)),
+        ws_bin: exe.as_ref().map(|e| rex_install::absolute(e)),
     };
     let outcome =
-        ws_core::rex_install::execute(ctx, &paths, action, p.get("config"), p.has("force"))
-            .map_err(err)?;
-    use ws_core::rex_install::RexOutcome;
+        rex_install::execute(ctx, &paths, action, p.get("config"), p.has("force")).map_err(err)?;
+    use rex_install::RexOutcome;
     match &outcome {
         RexOutcome::Setup {
             already_linked,

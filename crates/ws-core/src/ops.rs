@@ -12,8 +12,6 @@ use crate::paths;
 use crate::types::{Check, Child, Kind, Outcome, StatusRow, Workspace};
 use std::path::{Path, PathBuf};
 
-pub const KINDS: [&str; 3] = ["default", "repo", "worktree"];
-
 /// Deduplicated workspace rows: first representative by group order, then
 /// entry name, then pins; final sort by case-insensitive name, then path.
 pub fn list_workspaces(ctx: &Context, args: &ListArgs) -> WsResult<Outcome> {
@@ -256,7 +254,7 @@ pub fn doctor(ctx: &Context, _args: &DoctorArgs) -> WsResult<Outcome> {
     let git_path_env = ctx.env.get("PATH").map(std::ffi::OsString::from);
     // One PATH source (the call's collected env) decides both the
     // availability check and the reported binary path.
-    let has_git = git::git_binary_path(git_path_env.as_deref()).is_some();
+    let has_git = git::git_binary_path(git_path_env.as_deref(), &ctx.cwd).is_some();
     let mut checks = vec![
         check(
             "config",
@@ -268,7 +266,7 @@ pub fn doctor(ctx: &Context, _args: &DoctorArgs) -> WsResult<Outcome> {
             "binary",
             "git".to_string(),
             has_git,
-            match git::git_binary_path(git_path_env.as_deref()) {
+            match git::git_binary_path(git_path_env.as_deref(), &ctx.cwd) {
                 Some(p) if has_git => p,
                 _ => "git not found on PATH".to_string(),
             },
@@ -336,7 +334,7 @@ pub fn doctor(ctx: &Context, _args: &DoctorArgs) -> WsResult<Outcome> {
 pub fn complete(ctx: &Context, args: &crate::args::CompleteArgs) -> WsResult<Outcome> {
     let items = match args.kind.as_str() {
         "groups" => crate::discovery::group_completions(ctx),
-        "kinds" => KINDS.iter().map(|k| (*k).to_string()).collect(),
+        "kinds" => Kind::ALL.iter().map(|k| k.as_str().to_string()).collect(),
         _ => crate::discovery::target_completions(ctx),
     };
     Ok(Outcome::Completions(items))

@@ -84,7 +84,7 @@ fn labeled(e: WsError) -> LabeledError {
     };
     LabeledError {
         msg: e.message.clone(),
-        code: Some(e.code.clone()),
+        code: Some(e.code.as_str().to_string()),
         help,
         ..Default::default()
     }

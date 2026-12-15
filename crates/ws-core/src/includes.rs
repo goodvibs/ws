@@ -6,9 +6,13 @@ use crate::error::{WsError, WsResult};
 use crate::paths;
 use std::path::{Path, PathBuf};
 
+fn is_dot_git_name(s: &str) -> bool {
+    s.to_lowercase() == ".git"
+}
+
 fn is_git_name(p: &Path) -> bool {
     p.file_name()
-        .map(|n| n.to_string_lossy().to_lowercase() == ".git")
+        .map(|n| is_dot_git_name(&n.to_string_lossy()))
         .unwrap_or(false)
 }
 
@@ -230,7 +234,7 @@ fn internal_link(root: &Path, from: &Path, value: &str, avoid: Option<&Path>) ->
         if s.len() >= 3 && s.chars().all(|c| c == '.') {
             return false;
         }
-        if s.to_lowercase() == ".git" {
+        if is_dot_git_name(&s) {
             return false;
         }
         let p = dir.join(&s);
@@ -415,7 +419,7 @@ fn copy_item(src: &Path, repo: &Path, target: &Path) -> WsResult<()> {
 pub fn copy_includes(repo: &Path, target: &Path, include_name: &str) -> WsResult<()> {
     let name_parts: Vec<String> = include_name.split('/').map(|s| s.to_string()).collect();
     if name_parts.iter().any(|p| {
-        p.is_empty() || (p.len() >= 2 && p.chars().all(|c| c == '.')) || p.to_lowercase() == ".git"
+        p.is_empty() || (p.len() >= 2 && p.chars().all(|c| c == '.')) || is_dot_git_name(p)
     }) {
         return Ok(());
     }
@@ -445,9 +449,9 @@ pub fn copy_includes(repo: &Path, target: &Path, include_name: &str) -> WsResult
         let comps: Vec<&str> = line.split('/').collect();
         if line.starts_with('/')
             || line.starts_with('~')
-            || comps.iter().any(|p| {
-                (p.len() >= 2 && p.chars().all(|c| c == '.')) || p.to_lowercase() == ".git"
-            })
+            || comps
+                .iter()
+                .any(|p| (p.len() >= 2 && p.chars().all(|c| c == '.')) || is_dot_git_name(p))
         {
             continue;
         }

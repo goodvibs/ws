@@ -44,11 +44,35 @@ pub trait GitRunner: Send + Sync {
 }
 
 /// Runs the installed `git` binary with argv (never a shell).
-pub struct SubprocessGitRunner;
+/// Runs the installed Git as a subprocess. `program` is resolved by
+/// the caller (see `Context::from_env_pairs`, which applies the
+/// caller's `PATH` via [`git_binary_path`]) so the runner, doctor,
+/// and tests all agree on which git runs.
+pub struct SubprocessGitRunner {
+    program: OsString,
+}
+
+impl SubprocessGitRunner {
+    pub fn new() -> Self {
+        Self {
+            program: OsString::from("git"),
+        }
+    }
+
+    pub fn with_program(program: OsString) -> Self {
+        Self { program }
+    }
+}
+
+impl Default for SubprocessGitRunner {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl GitRunner for SubprocessGitRunner {
     fn run(&self, dir: Option<&Path>, args: &[OsString], no_optional_locks: bool) -> GitOutput {
-        let mut cmd = Command::new("git");
+        let mut cmd = Command::new(&self.program);
         if no_optional_locks {
             cmd.arg("--no-optional-locks");
         }
@@ -282,10 +306,17 @@ pub fn tracking_snapshot(ctx: &Context, dir: &Path, branch: &str) -> Vec<(String
         .collect()
 }
 
-pub fn git_binary_path(env_path: Option<&std::ffi::OsStr>) -> Option<String> {
+/// First `git` found on `env_path`. Relative PATH entries resolve
+/// against `cwd` (the caller's working directory, not the process's),
+/// and the returned path is absolute whenever `cwd` is.
+pub fn git_binary_path(env_path: Option<&std::ffi::OsStr>, cwd: &Path) -> Option<String> {
     let path_var = env_path?;
     for dir in std::env::split_paths(path_var) {
-        let candidate = dir.join("git");
+        let candidate = if dir.is_absolute() {
+            dir.join("git")
+        } else {
+            cwd.join(dir).join("git")
+        };
         if candidate.is_file() {
             return Some(candidate.to_string_lossy().into_owned());
         }
