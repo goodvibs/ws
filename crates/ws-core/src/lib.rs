@@ -16,6 +16,7 @@ pub mod ops;
 pub mod parse;
 pub mod paths;
 pub mod removal;
+pub mod rex_install;
 pub mod types;
 pub mod worktree;
 

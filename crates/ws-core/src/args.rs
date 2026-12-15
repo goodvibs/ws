@@ -260,6 +260,33 @@ pub struct CompleteArgs {
     pub kind: String,
 }
 
+/// Arguments of `ws rex setup|status|unlink`. The subcommand token
+/// itself is validated by `rex_install::RexAction::from_token` (the
+/// CLI binary owns subcommand routing and threads install paths), so
+/// this struct carries only the flags — enough to generate the `rex`
+/// inventory row that used to be hand-written. It deliberately stays
+/// out of `command_types!`: the dispatch and Nu tables are for
+/// handler-driven commands, and rex has neither a Nu surface nor a
+/// `Context`-only handler.
+#[derive(WsArgs, Debug, Clone, PartialEq)]
+#[ws_command(
+    cli = "rex",
+    description = "Manage the optional Rex integration link",
+    arg_usage = "setup|status|unlink",
+    note = "      --force is only accepted by 'setup'."
+)]
+pub struct RexArgs {
+    #[arg(long, value_name = "PATH", help = "Rex entry file path", nu = false)]
+    pub config: Option<String>,
+    #[arg(
+        long,
+        value_name = "",
+        help = "Replace a foreign file or link (setup only)",
+        nu = false
+    )]
+    pub force: bool,
+}
+
 /// One row of the generated CLI dispatch table.
 pub struct CommandDispatch {
     pub name: &'static str,

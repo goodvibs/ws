@@ -162,39 +162,6 @@ impl CommandSpec {
     }
 }
 
-/// The `rex` inventory row: CLI-only, with its handler in the binaries,
-/// so it is the one row not generated from an args struct.
-const REX_SPEC: CommandSpec = CommandSpec {
-    name: "rex",
-    nu_name: "",
-    description: "Manage the optional Rex integration link",
-    arg_usage: "setup|status|unlink",
-    note: Some("      --force is only accepted by 'setup'."),
-    usage_flags_override: None,
-    output: OutputKind::Any,
-    cli: true,
-    json: true,
-    positionals: &[],
-    flags: &[
-        FlagSpec {
-            long: "config",
-            short: None,
-            takes_value: true,
-            value_name: "PATH",
-            description: "Rex entry file path",
-            nu: false,
-        },
-        FlagSpec {
-            long: "force",
-            short: None,
-            takes_value: false,
-            value_name: "",
-            description: "Replace a foreign file or link (setup only)",
-            nu: false,
-        },
-    ],
-};
-
 /// The single list of registered command argument types. Front doors
 /// invoke this callback macro with their own macro to build their
 /// dispatch/registration tables from the same list.
@@ -220,13 +187,14 @@ macro_rules! command_types {
 
 macro_rules! collect_specs {
     ($($ty:path),+ $(,)?) => {
-        &[$(<$ty>::SPEC),*, REX_SPEC]
+        &[$(<$ty>::SPEC),*, $crate::args::RexArgs::SPEC]
     };
 }
 
 /// The single inventory of the public command surface, generated from the
-/// typed argument structs in `crate::args` by `#[derive(WsArgs)]` (plus
-/// the hand-written `rex` row above).
+/// typed argument structs in `crate::args` by `#[derive(WsArgs)]`
+/// (including `rex`, whose spec is generated from `RexArgs` even
+/// though its subcommand lifecycle is dispatched by the CLI binary).
 pub const COMMANDS: &[CommandSpec] = command_types!(collect_specs);
 
 macro_rules! collect_meta {
