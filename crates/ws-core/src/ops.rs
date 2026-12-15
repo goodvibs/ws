@@ -4,9 +4,7 @@
 use crate::args::{ChildAddArgs, CreateArgs, DoctorArgs, InfoArgs, ListArgs, PathArgs, StatusArgs};
 use crate::config::{inspect_config, load_config};
 use crate::context::Context;
-use crate::discovery::{
-    entries, make_record, resolve_target, resolve_workspace, select_target, Entry,
-};
+use crate::discovery::{make_record, resolve_target, resolve_workspace, select_target, Discovery};
 use crate::error::{WsError, WsResult};
 use crate::git;
 use crate::manifest;
@@ -16,35 +14,27 @@ use std::path::{Path, PathBuf};
 
 pub const KINDS: [&str; 3] = ["default", "repo", "worktree"];
 
-fn directory_entries(
-    ctx: &Context,
-    cfg: &crate::config::Config,
-    group: Option<&str>,
-) -> WsResult<Vec<Entry>> {
-    let all = entries(ctx, cfg, group)?;
-    Ok(all
-        .into_iter()
-        .filter(|e| {
-            std::fs::canonicalize(&e.entry)
-                .map(|c| c.is_dir())
-                .unwrap_or(false)
-        })
-        .collect())
-}
-
 /// Deduplicated workspace rows: first representative by group order, then
 /// entry name, then pins; final sort by case-insensitive name, then path.
 pub fn list_workspaces(ctx: &Context, args: &ListArgs) -> WsResult<Outcome> {
-    let cfg = load_config(ctx)?;
-    let dirs = directory_entries(ctx, &cfg, args.group.as_deref())?;
+    let disc = Discovery::build(ctx, args.group.as_deref())?;
     let mut seen: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
     let mut rows: Vec<Workspace> = Vec::new();
-    for e in &dirs {
-        let canonical = std::fs::canonicalize(&e.entry).unwrap();
-        if !seen.insert(canonical) {
+    for e in disc.dirs() {
+        let Some(canonical) = &e.canonical else {
+            continue;
+        };
+        if !seen.insert(canonical.clone()) {
             continue;
         }
-        rows.push(make_record(ctx, &cfg, &e.entry, e.group.clone(), false)?);
+        rows.push(make_record(
+            ctx,
+            disc.cfg(),
+            &e.entry.entry,
+            Some(canonical),
+            e.entry.group.clone(),
+            false,
+        )?);
     }
     if let Some(k) = args.kind {
         rows.retain(|r| r.kind == k);
@@ -112,7 +102,7 @@ pub fn create_workspace(ctx: &Context, args: &CreateArgs) -> WsResult<Outcome> {
         }
     }
     Ok(Outcome::Workspace(make_record(
-        ctx, &cfg, &target, None, false,
+        ctx, &cfg, &target, None, None, false,
     )?))
 }
 
@@ -170,7 +160,14 @@ fn status_row(ctx: &Context, role: &str, rec: &Workspace, child: Option<&Child>)
 
 pub fn workspace_status(ctx: &Context, args: &StatusArgs) -> WsResult<Outcome> {
     let (cfg, sel) = resolve_target(ctx, args.target.as_deref(), false)?;
-    let rec = make_record(ctx, &cfg, &sel.entry, sel.group.clone(), true)?;
+    let rec = make_record(
+        ctx,
+        &cfg,
+        &sel.entry,
+        sel.canonical.as_deref(),
+        sel.group.clone(),
+        true,
+    )?;
     let mut rows = vec![status_row(ctx, "self", &rec, None)];
     if let Some(children) = &rec.children {
         for c in children {
@@ -282,7 +279,12 @@ pub fn doctor(ctx: &Context, _args: &DoctorArgs) -> WsResult<Outcome> {
         ),
     ];
     let cfg = &insp.config;
-    let mut roots: Vec<PathBuf> = Vec::new();
+    // Enumeration comes from the same per-call snapshot every other
+    // surface uses; doctor keeps only the check policy (which roots
+    // must exist, string labels, pass/fail wording). Group-filtered
+    // enumeration cannot fail here (no filter), so a build error would
+    // only mean an unreadable config — already reported above.
+    let disc = Discovery::from_config(insp.config.clone(), None).ok();
     for (name, root) in &cfg.groups {
         let target = format!("{name} -> {}", root.display());
         let canonical = std::fs::canonicalize(root).unwrap_or_else(|_| root.clone());
@@ -296,38 +298,38 @@ pub fn doctor(ctx: &Context, _args: &DoctorArgs) -> WsResult<Outcome> {
             continue;
         }
         checks.push(check("group", target, true, "directory exists".to_string()));
-        if let Ok(rd) = std::fs::read_dir(root) {
-            let mut names: Vec<PathBuf> = rd
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| {
-                    std::fs::symlink_metadata(p)
-                        .map(|m| m.file_type().is_dir() || m.file_type().is_symlink())
-                        .unwrap_or(false)
-                })
-                .collect();
-            names.sort();
-            roots.extend(names);
-        }
     }
     for pin in &cfg.pins {
-        let canonical = std::fs::canonicalize(pin).unwrap_or_else(|_| pin.clone());
-        if !canonical.is_dir() {
-            checks.push(check(
-                "pin",
-                pin.to_string_lossy().into_owned(),
-                false,
-                "pin directory missing".to_string(),
-            ));
-            continue;
-        }
+        let resolved = disc
+            .as_ref()
+            .and_then(|d| d.lookup(pin))
+            .and_then(|e| e.canonical.clone());
+        let is_dir = resolved.as_ref().is_some_and(|c| c.is_dir());
         checks.push(check(
             "pin",
             pin.to_string_lossy().into_owned(),
-            true,
-            "directory exists".to_string(),
+            is_dir,
+            if is_dir {
+                "directory exists".to_string()
+            } else {
+                "pin directory missing".to_string()
+            },
         ));
-        roots.push(pin.clone());
+    }
+    // Workspace-check roots, in snapshot enumeration order: group
+    // entries as enumerated (the snapshot already applied the old
+    // dir-or-symlink filter), pins only when they resolve to a
+    // directory — exactly the roots the previous hand-rolled
+    // enumeration collected, minus any duplicate spellings.
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Some(disc) = &disc {
+        for e in disc.entries() {
+            let is_pin = cfg.pins.iter().any(|p| p == &e.entry.entry);
+            if is_pin && !e.is_dir() {
+                continue;
+            }
+            roots.push(e.entry.entry.clone());
+        }
     }
     checks.extend(workspace_checks(roots, has_git, ctx));
     Ok(Outcome::Checks(checks))

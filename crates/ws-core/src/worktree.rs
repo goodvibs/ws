@@ -346,7 +346,7 @@ pub fn worktree_add(ctx: &Context, args: &WorktreeAddArgs) -> WsResult<Outcome> 
             )));
         }
         includes::copy_includes(&main, &target, &cfg.include_file)?;
-        let rec = make_record(ctx, &cfg, &target, None, false)?;
+        let rec = make_record(ctx, &cfg, &target, None, None, false)?;
         if let Some(parent) = &parent_canonical {
             registering = true;
             let (current_content, current_prior) =

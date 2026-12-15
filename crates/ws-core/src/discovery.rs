@@ -38,60 +38,158 @@ pub fn infer_group(entry: &Path, cfg: &Config) -> Option<String> {
     None
 }
 
-/// All direct entries: configured groups (in file order, names sorted),
-/// then pins. A group filter excludes pins.
-pub fn entries(ctx: &Context, cfg: &Config, group: Option<&str>) -> WsResult<Vec<Entry>> {
-    let _ = ctx;
-    if let Some(g) = group {
-        if cfg.group_root(g).is_none() {
-            return Err(WsError::unknown_group(g, cfg.group_names()));
-        }
+/// One enumerated entry plus the canonical path resolved once, at
+/// enumeration time. Every consumer (list, selection, completions,
+/// doctor) reads `canonical` from here instead of re-canonicalizing
+/// (or unwrapping) per call site — so the surfaces cannot disagree
+/// about what exists or where it points.
+#[derive(Debug, Clone)]
+pub struct DiscoveredEntry {
+    pub entry: Entry,
+    pub canonical: Option<PathBuf>,
+}
+
+impl DiscoveredEntry {
+    /// Resolves to an existing directory.
+    pub fn is_dir(&self) -> bool {
+        self.canonical.as_ref().is_some_and(|c| c.is_dir())
     }
-    let mut out: Vec<Entry> = Vec::new();
-    let group_rows: Vec<(String, PathBuf)> = match group {
-        Some(g) => vec![(g.to_string(), cfg.group_root(g).unwrap())],
-        None => cfg.groups.clone(),
-    };
-    for (gname, root) in &group_rows {
-        let resolved_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.clone());
-        if !resolved_root.is_dir() {
-            continue;
-        }
-        let mut names: Vec<std::ffi::OsString> = Vec::new();
-        if let Ok(rd) = std::fs::read_dir(root) {
-            for e in rd.flatten() {
-                names.push(e.file_name());
+    /// A symlink whose target does not resolve.
+    pub fn is_dangling(&self) -> bool {
+        self.canonical.is_none() && paths::is_symlink_entry(&self.entry.entry)
+    }
+}
+
+/// Per-call discovery snapshot: enumeration, canonicalization,
+/// filtering, and deduplication happen exactly once, when the snapshot
+/// is built from the call's config. No cross-call caching (per-call
+/// env/cwd semantics forbid it); built once per invocation and shared
+/// by whichever operations the call performs.
+#[derive(Debug, Clone)]
+pub struct Discovery {
+    cfg: Config,
+    entries: Vec<DiscoveredEntry>,
+}
+
+impl Discovery {
+    /// Load the call's config and snapshot it.
+    pub fn build(ctx: &Context, group: Option<&str>) -> WsResult<Self> {
+        Self::from_config(load_config(ctx)?, group)
+    }
+
+    /// Snapshot an already-loaded config. `group` restricts enumeration
+    /// to that one configured group (pins excluded).
+    pub fn from_config(cfg: Config, group: Option<&str>) -> WsResult<Self> {
+        if let Some(g) = group {
+            if cfg.group_root(g).is_none() {
+                return Err(WsError::unknown_group(g, cfg.group_names()));
             }
         }
-        names.sort();
-        for name in names {
-            let entry = root.join(&name);
-            if is_dir_or_symlink(&entry) {
+        let mut out: Vec<Entry> = Vec::new();
+        let group_rows: Vec<(String, PathBuf)> = match group {
+            Some(g) => vec![(g.to_string(), cfg.group_root(g).unwrap())],
+            None => cfg.groups.clone(),
+        };
+        for (gname, root) in &group_rows {
+            let resolved_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.clone());
+            if !resolved_root.is_dir() {
+                continue;
+            }
+            let mut names: Vec<std::ffi::OsString> = Vec::new();
+            if let Ok(rd) = std::fs::read_dir(root) {
+                for e in rd.flatten() {
+                    names.push(e.file_name());
+                }
+            }
+            names.sort();
+            for name in names {
+                let entry = root.join(&name);
+                if is_dir_or_symlink(&entry) {
+                    out.push(Entry {
+                        entry,
+                        name: name.to_string_lossy().into_owned(),
+                        group: Some(gname.clone()),
+                    });
+                }
+            }
+        }
+        if group.is_none() {
+            for pin in &cfg.pins {
+                let name = pin
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
                 out.push(Entry {
-                    entry,
-                    name: name.to_string_lossy().into_owned(),
-                    group: Some(gname.clone()),
+                    entry: pin.clone(),
+                    name,
+                    group: infer_group(pin, &cfg),
                 });
             }
         }
+        // Deduplicate identical entry spellings, keeping the first.
+        let mut seen = std::collections::HashSet::new();
+        out.retain(|e| seen.insert(e.entry.clone()));
+        // Canonicalize each surviving entry exactly once, here.
+        let entries = out
+            .into_iter()
+            .map(|entry| {
+                let canonical = std::fs::canonicalize(&entry.entry).ok();
+                DiscoveredEntry { entry, canonical }
+            })
+            .collect();
+        Ok(Self { cfg, entries })
     }
-    if group.is_none() {
-        for pin in &cfg.pins {
-            let name = pin
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            out.push(Entry {
-                entry: pin.clone(),
-                name,
-                group: infer_group(pin, cfg),
-            });
+
+    pub fn cfg(&self) -> &Config {
+        &self.cfg
+    }
+
+    pub fn entries(&self) -> &[DiscoveredEntry] {
+        &self.entries
+    }
+
+    /// Entries resolving to directories, in enumeration order.
+    pub fn dirs(&self) -> impl Iterator<Item = &DiscoveredEntry> {
+        self.entries.iter().filter(|e| e.is_dir())
+    }
+
+    /// The snapshot entry with this exact spelling, if enumerated.
+    pub fn lookup(&self, entry: &Path) -> Option<&DiscoveredEntry> {
+        self.entries.iter().find(|e| e.entry.entry == entry)
+    }
+
+    /// Bare-name matches: directories always; dangling links only when
+    /// the caller allows dangling targets.
+    pub fn find_by_name(&self, name: &str, allow_dangling: bool) -> Vec<DiscoveredEntry> {
+        self.entries
+            .iter()
+            .filter(|e| e.entry.name == name && (e.is_dir() || (allow_dangling && e.is_dangling())))
+            .cloned()
+            .collect()
+    }
+
+    /// All completable target spellings: `group/name` for every
+    /// directory entry, plus the bare name when it is unique across
+    /// the snapshot. Dangling links never complete — they do not
+    /// resolve for ordinary selection either.
+    pub fn target_spellings(&self) -> Vec<String> {
+        let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        for e in self.dirs() {
+            *counts.entry(e.entry.name.clone()).or_default() += 1;
         }
+        let mut out: Vec<String> = Vec::new();
+        for e in self.dirs() {
+            if let Some(g) = &e.entry.group {
+                out.push(format!("{g}/{}", e.entry.name));
+            }
+            if counts.get(&e.entry.name).cloned().unwrap_or(0) == 1 {
+                out.push(e.entry.name.clone());
+            }
+        }
+        out.sort();
+        out.dedup();
+        out
     }
-    // Deduplicate identical entry spellings, keeping the first.
-    let mut seen = std::collections::HashSet::new();
-    out.retain(|e| seen.insert(e.entry.clone()));
-    Ok(out)
 }
 
 /// The selected target: entry spelling plus resolved directory.
@@ -118,7 +216,6 @@ impl SelectedTarget {
 
 #[allow(clippy::too_many_arguments)]
 fn selection(
-    ctx: &Context,
     cfg: &Config,
     candidate_lexical: PathBuf,
     candidate_raw: &str,
@@ -149,7 +246,6 @@ fn selection(
     }
     let name = paths::base_name(&entry)?;
     let group = group_hint.or_else(|| infer_group(&entry, cfg));
-    let _ = ctx;
     Ok(SelectedTarget {
         entry,
         canonical: if is_dir { canonical } else { None },
@@ -174,7 +270,6 @@ pub fn select_target(
     let Some(raw) = target else {
         let cwd = ctx.cwd.clone();
         return selection(
-            ctx,
             cfg,
             cwd,
             "",
@@ -197,7 +292,6 @@ pub fn select_target(
         let p = paths::expand_tilde(raw, &ctx.home);
         let lex = paths::absolutize_lexical(&p, &ctx.cwd);
         return selection(
-            ctx,
             cfg,
             lex,
             raw,
@@ -219,7 +313,6 @@ pub fn select_target(
             let root = cfg.group_root(parts[0]).unwrap();
             let lex = root.join(parts[1]);
             return selection(
-                ctx,
                 cfg,
                 lex,
                 raw,
@@ -230,28 +323,15 @@ pub fn select_target(
             );
         }
     } else {
-        let all = entries(ctx, cfg, None)?;
-        let matches: Vec<Entry> = all
-            .into_iter()
-            .filter(|e| {
-                let resolved_is_dir = std::fs::canonicalize(&e.entry)
-                    .map(|c| c.is_dir())
-                    .unwrap_or(false);
-                resolved_is_dir
-                    || (allow_dangling
-                        && paths::is_symlink_entry(&e.entry)
-                        && std::fs::canonicalize(&e.entry).is_err())
-            })
-            .filter(|e| e.name == raw)
-            .collect();
+        let disc = Discovery::from_config(cfg.clone(), None)?;
+        let matches = disc.find_by_name(raw, allow_dangling);
         if matches.len() == 1 {
             let m = &matches[0];
             return selection(
-                ctx,
                 cfg,
-                m.entry.clone(),
+                m.entry.entry.clone(),
                 raw,
-                m.group.clone(),
+                m.entry.group.clone(),
                 allow_dangling,
                 false,
                 raw,
@@ -260,18 +340,18 @@ pub fn select_target(
         if matches.len() > 1 {
             let options: Vec<String> = matches
                 .iter()
-                .map(|m| match &m.group {
-                    Some(g) => format!("{g}/{}", m.name),
-                    None => m.entry.to_string_lossy().into_owned(),
+                .map(|m| match &m.entry.group {
+                    Some(g) => format!("{g}/{}", m.entry.name),
+                    None => m.entry.entry.to_string_lossy().into_owned(),
                 })
                 .collect();
             let candidates: Vec<Candidate> = matches
                 .iter()
                 .map(|m| {
                     Candidate::workspace(
-                        m.entry.to_string_lossy().into_owned(),
-                        m.group.clone(),
-                        m.name.clone(),
+                        m.entry.entry.to_string_lossy().into_owned(),
+                        m.entry.group.clone(),
+                        m.entry.name.clone(),
                     )
                 })
                 .collect();
@@ -287,7 +367,6 @@ pub fn select_target(
 
     let lex = paths::absolutize_lexical(Path::new(raw), &ctx.cwd);
     selection(
-        ctx,
         cfg,
         lex,
         raw,
@@ -314,7 +393,14 @@ pub fn resolve_target(
 /// Resolve a target all the way to its workspace record.
 pub fn resolve_workspace(ctx: &Context, target: Option<&str>) -> WsResult<Workspace> {
     let (cfg, sel) = resolve_target(ctx, target, false)?;
-    make_record(ctx, &cfg, &sel.entry, sel.group.clone(), true)
+    make_record(
+        ctx,
+        &cfg,
+        &sel.entry,
+        sel.canonical.as_deref(),
+        sel.group.clone(),
+        true,
+    )
 }
 
 pub fn modified_of(dir: &Path) -> Option<time::OffsetDateTime> {
@@ -334,15 +420,22 @@ pub fn make_record(
     ctx: &Context,
     cfg: &Config,
     entry: &Path,
+    canonical: Option<&Path>,
     group_hint: Option<String>,
     strict_manifest: bool,
 ) -> WsResult<Workspace> {
-    let canonical = std::fs::canonicalize(entry).map_err(|_| {
-        WsError::not_found(format!(
-            "workspace not found or not a directory: {}",
-            entry.display()
-        ))
-    })?;
+    // Callers that already resolved the target (selection, the discovery
+    // snapshot) pass its canonical path; only genuinely new paths are
+    // canonicalized here.
+    let canonical = match canonical {
+        Some(c) => c.to_path_buf(),
+        None => std::fs::canonicalize(entry).map_err(|_| {
+            WsError::not_found(format!(
+                "workspace not found or not a directory: {}",
+                entry.display()
+            ))
+        })?,
+    };
     let name = paths::base_name(entry)?;
     let group = group_hint.or_else(|| infer_group(entry, cfg));
     let kind = crate::git::detect_kind(&canonical);
@@ -376,39 +469,13 @@ pub fn make_record(
     })
 }
 
-/// All completable target spellings: `group/name` for every discovered
-/// entry, plus the bare name when it is unique across groups.
+/// All completable target spellings, from the one per-call snapshot —
+/// the same enumeration selection resolves against.
 pub fn target_completions(ctx: &Context) -> Vec<String> {
-    let Ok(cfg) = crate::config::load_config(ctx) else {
-        return Vec::new();
-    };
-    let Ok(all) = entries(ctx, &cfg, None) else {
-        return Vec::new();
-    };
-    let dirs: Vec<_> = all
-        .into_iter()
-        .filter(|e| {
-            std::fs::canonicalize(&e.entry)
-                .map(|c| c.is_dir())
-                .unwrap_or(false)
-        })
-        .collect();
-    let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    for e in &dirs {
-        *counts.entry(e.name.clone()).or_default() += 1;
+    match Discovery::build(ctx, None) {
+        Ok(disc) => disc.target_spellings(),
+        Err(_) => Vec::new(),
     }
-    let mut out: Vec<String> = Vec::new();
-    for e in &dirs {
-        if let Some(g) = &e.group {
-            out.push(format!("{g}/{}", e.name));
-        }
-        if counts.get(&e.name).cloned().unwrap_or(0) == 1 {
-            out.push(e.name.clone());
-        }
-    }
-    out.sort();
-    out.dedup();
-    out
 }
 
 /// Configured group names, sorted (completion source for `--group`).
@@ -529,6 +596,71 @@ mod tests {
         let (_, sel) = resolve_target(&f.ctx, Some("ga/dangling"), true).unwrap();
         assert!(sel.canonical.is_none());
         assert!(resolve_target(&f.ctx, Some("ga/dangling"), false).is_err());
+        let _ = std::fs::remove_dir_all(&f.root);
+    }
+    #[test]
+    fn snapshot_records_canonical_once() {
+        let f = fixture();
+        let disc = Discovery::build(&f.ctx, None).unwrap();
+        let shared = disc
+            .lookup(&f.ga.join("shared"))
+            .expect("ga/shared enumerated");
+        assert_eq!(
+            shared.canonical,
+            Some(std::fs::canonicalize(f.ga.join("shared")).unwrap())
+        );
+        assert!(shared.is_dir());
+        assert!(!shared.is_dangling());
+        // ga/shared and gb/shared are the only directory entries.
+        assert_eq!(disc.dirs().count(), 2);
+        let _ = std::fs::remove_dir_all(&f.root);
+    }
+
+    /// Completions and resolution read the same snapshot, so they agree
+    /// on dangling links: never completed, and bare-name selection only
+    /// finds them when dangling targets are explicitly allowed.
+    #[cfg(unix)]
+    #[test]
+    fn dangling_links_agree_between_completion_and_resolution() {
+        let f = fixture();
+        std::os::unix::fs::symlink(f.ga.join("absent-target"), f.ga.join("dangling")).unwrap();
+        let disc = Discovery::build(&f.ctx, None).unwrap();
+        let d = disc.lookup(&f.ga.join("dangling")).expect("enumerated");
+        assert!(d.is_dangling() && !d.is_dir());
+        let spellings = disc.target_spellings();
+        assert!(
+            !spellings.iter().any(|x| x.contains("dangling")),
+            "{spellings:?}"
+        );
+        assert!(spellings.contains(&"ga/shared".to_string()));
+        assert!(!target_completions(&f.ctx)
+            .iter()
+            .any(|x| x.contains("dangling")));
+        assert!(disc.find_by_name("dangling", false).is_empty());
+        assert_eq!(disc.find_by_name("dangling", true).len(), 1);
+        let (_, sel) = resolve_target(&f.ctx, Some("dangling"), true).unwrap();
+        assert_eq!(sel.entry, f.ga.join("dangling"));
+        assert!(resolve_target(&f.ctx, Some("dangling"), false).is_err());
+        let _ = std::fs::remove_dir_all(&f.root);
+    }
+
+    #[test]
+    fn pin_duplicating_group_entry_is_enumerated_once() {
+        let f = fixture();
+        let cfg_path = f.ctx.home.join(".config").join("ws").join("config.toml");
+        let body = std::fs::read_to_string(&cfg_path).unwrap();
+        std::fs::write(
+            &cfg_path,
+            format!("pins = [\"{}\"]\n{body}", f.ga.join("shared").display()),
+        )
+        .unwrap();
+        let disc = Discovery::build(&f.ctx, None).unwrap();
+        let hits = disc
+            .entries()
+            .iter()
+            .filter(|e| e.entry.entry == f.ga.join("shared"))
+            .count();
+        assert_eq!(hits, 1);
         let _ = std::fs::remove_dir_all(&f.root);
     }
 }

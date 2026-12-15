@@ -989,7 +989,7 @@ fn info_record_for_child_parent_links() {
     let fx = Fixture::new();
     let (_repo, parent, _wt) = make_task_with_owned_worktree(&fx);
     let cfg = ws_core::config::load_config(&fx.ctx).unwrap();
-    let rec = make_record(&fx.ctx, &cfg, &parent, None, true).unwrap();
+    let rec = make_record(&fx.ctx, &cfg, &parent, None, None, true).unwrap();
     let children = rec.children.expect("children");
     assert_eq!(children.len(), 1);
     assert_eq!(children[0].kind, Kind::Worktree);
