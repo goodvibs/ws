@@ -12,6 +12,7 @@ use ws_core::discovery::make_record;
 use ws_core::error::WsError;
 use ws_core::ops;
 use ws_core::removal::{child_remove, remove_workspace, worktree_remove};
+use ws_core::types::Kind;
 use ws_core::types::{ChildRmOutcome, RemovalOutcome};
 use ws_core::worktree::{worktree_add, WorktreeAddRequest};
 
@@ -65,7 +66,7 @@ impl Fixture {
         ] {
             env.remove(k);
         }
-        let ctx = Context::from_env_map(case.clone(), env);
+        let ctx = Context::from_env_pairs(case.clone(), env);
         Fixture {
             _tmp: tmp,
             root,
@@ -190,7 +191,7 @@ fn alias_record_and_unlink_preview_leave_target_alone() {
     let outcome = remove_workspace(&fx.ctx, Some("work/editor"), false, false, false).unwrap();
     match outcome {
         RemovalOutcome::Done(r) => {
-            assert_eq!(r.kind, "symlink");
+            assert_eq!(r.kind, Kind::Symlink);
             assert_eq!(r.effects.len(), 1);
             assert_eq!(r.effects[0].kind, "unlink_alias");
         }
@@ -389,7 +390,7 @@ fn worktree_add_parent_registers_owned_and_copies_includes() {
         rec.path,
         std::fs::canonicalize(&wt).unwrap().to_string_lossy()
     );
-    assert_eq!(rec.kind, "worktree");
+    assert_eq!(rec.kind, Kind::Worktree);
     assert_eq!(
         std::fs::read_to_string(wt.join(".env")).unwrap(),
         "secret\n"
@@ -777,7 +778,7 @@ fn status_plain_dirty_and_git_failure() {
     std::fs::create_dir_all(&broken).unwrap();
     std::fs::write(broken.join(".git"), "garbage\n").unwrap();
     let rows = ops::workspace_status(&fx.ctx, Some(&broken.to_string_lossy())).unwrap();
-    assert_eq!(rows[0].kind, "worktree");
+    assert_eq!(rows[0].kind, Kind::Worktree);
     assert!(
         rows[0].error.is_some(),
         "expected git error row: {:?}",
@@ -806,7 +807,7 @@ fn info_record_for_child_parent_links() {
     let rec = make_record(&fx.ctx, &cfg, &parent, None, true).unwrap();
     let children = rec.children.expect("children");
     assert_eq!(children.len(), 1);
-    assert_eq!(children[0].kind, "worktree");
+    assert_eq!(children[0].kind, Kind::Worktree);
     assert!(children[0].owned);
     assert!(!children[0].missing);
 }
@@ -992,7 +993,7 @@ fn status_missing_child_is_marked() {
     let rows = ops::workspace_status(&fx.ctx, Some(&parent.to_string_lossy())).unwrap();
     let child = rows.iter().find(|r| r.role == "child").unwrap();
     assert!(child.missing);
-    assert_eq!(child.kind, "missing");
+    assert_eq!(child.kind, Kind::Missing);
 }
 
 #[test]

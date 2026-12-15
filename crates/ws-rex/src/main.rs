@@ -17,6 +17,16 @@ type Res<T> = Result<T, String>;
 
 const ADAPTER: &str = "rex";
 
+/// Store vocabulary shared with the Lua adapter
+/// (`integrations/rex/ws.lua`): operation names accepted on argv and
+/// status strings returned in JSON. `tests/helper.rs` contract-tests
+/// that Lua references only these spellings, so renaming one breaks a
+/// build instead of a session at runtime.
+pub const STORE_OPS: &[&str] = &[
+    "token", "revision", "snapshot", "reserve", "record", "release", "forget",
+];
+pub const STORE_STATUSES: &[&str] = &["ok", "retry", "create", "wait", "uncertain"];
+
 fn main() {
     std::process::exit(match run() {
         Ok(code) => code,
@@ -31,6 +41,9 @@ fn run() -> Res<i32> {
     let op = std::env::args()
         .nth(1)
         .ok_or("missing operation argument")?;
+    if !STORE_OPS.contains(&op.as_str()) {
+        return Err(format!("unknown storage operation: {op}"));
+    }
     if op == "token" {
         // Drain stdin without requiring valid JSON, like the legacy check:
         // the legacy script parsed stdin first, but callers only rely on the

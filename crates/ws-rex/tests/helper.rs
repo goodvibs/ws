@@ -2,7 +2,7 @@
 //! asserting registry state through the snapshot op.
 
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use serde_json::{json, Value};
@@ -10,6 +10,35 @@ use serde_json::{json, Value};
 struct Fx {
     _tmp: tempfile::TempDir,
     root: PathBuf,
+}
+
+fn call_at(state: &Path, home: &Path, op: &str, req: Value) -> Result<Value, String> {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ws-rex-helper"))
+        .arg(op)
+        .env("XDG_STATE_HOME", state)
+        .env("HOME", home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(req.to_string().as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    if out.status.success() {
+        serde_json::from_str(stdout.trim()).map_err(|e| format!("bad json {stdout}: {e}"))
+    } else {
+        Err(format!(
+            "exit {:?}: stdout={stdout} stderr={stderr}",
+            out.status.code()
+        ))
+    }
 }
 
 impl Fx {
@@ -27,32 +56,7 @@ impl Fx {
             .join("registry.sqlite3")
     }
     fn call(&self, op: &str, req: Value) -> Result<Value, String> {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_ws-rex-helper"))
-            .arg(op)
-            .env("XDG_STATE_HOME", self.state())
-            .env("HOME", &self.root)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        child
-            .stdin
-            .as_mut()
-            .unwrap()
-            .write_all(req.to_string().as_bytes())
-            .unwrap();
-        let out = child.wait_with_output().unwrap();
-        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
-        if out.status.success() {
-            serde_json::from_str(stdout.trim()).map_err(|e| format!("bad json {stdout}: {e}"))
-        } else {
-            Err(format!(
-                "exit {:?}: stdout={stdout} stderr={stderr}",
-                out.status.code()
-            ))
-        }
+        call_at(&self.state(), &self.root, op, req)
     }
     fn revision(&self, server: &str) -> i64 {
         self.call("revision", json!({"server": server})).unwrap()["revision"]
@@ -240,4 +244,108 @@ fn validation_errors() {
             json!({"server": "s", "path": "/ws/x", "session_id": ""})
         )
         .is_err());
+}
+
+#[test]
+fn concurrent_first_use_and_reserve_converge() {
+    let fx = Fx::new();
+    let server = "srv-race";
+    // First use races registry initialization from several processes.
+    let mut handles = Vec::new();
+    for _ in 0..4 {
+        let state = fx.state();
+        let home = fx.root.clone();
+        handles.push(std::thread::spawn(move || {
+            call_at(&state, &home, "revision", json!({"server": server}))
+        }));
+    }
+    for h in handles {
+        let out = h.join().unwrap().unwrap();
+        assert_eq!(out["revision"], 0);
+    }
+    // Two openers race one claim: exactly one creates, the other waits.
+    let mut handles = Vec::new();
+    for _ in 0..2 {
+        let state = fx.state();
+        let home = fx.root.clone();
+        handles.push(std::thread::spawn(move || {
+            // Mirror the Lua caller: on "retry", refresh the revision
+            // and try again.
+            for _ in 0..50 {
+                let fresh = call_at(&state, &home, "revision", json!({"server": server})).unwrap()
+                    ["revision"]
+                    .as_i64()
+                    .unwrap();
+                let out = call_at(
+                    &state,
+                    &home,
+                    "reserve",
+                    json!({"server": server, "path": "/ws/race", "revision": fresh}),
+                )
+                .unwrap();
+                let status = out["status"].as_str().unwrap().to_string();
+                if status != "retry" {
+                    return status;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            panic!("reserve kept returning retry");
+        }));
+    }
+    let mut statuses: Vec<String> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    statuses.sort();
+    assert_eq!(statuses, vec!["create", "wait"]);
+}
+
+#[test]
+fn lua_adapter_uses_only_the_shared_store_vocabulary() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let lua = std::fs::read_to_string(root.join("integrations/rex/ws.lua")).unwrap();
+    let src = std::fs::read_to_string(root.join("crates/ws-rex/src/main.rs")).unwrap();
+    assert!(src.contains("STORE_OPS") && src.contains("STORE_STATUSES"));
+    for op in [
+        "token", "revision", "snapshot", "reserve", "record", "release", "forget",
+    ] {
+        assert!(
+            lua.contains(&format!("\"{op}\"")),
+            "ws.lua must name store op {op}"
+        );
+        assert!(
+            src.contains(&format!("\"{op}\"")),
+            "helper must implement op {op}"
+        );
+    }
+    let vocab = ["ok", "retry", "create", "wait", "uncertain"];
+    let mut seen: Vec<String> = Vec::new();
+    for marker in ["status == \"", "status ~= \""] {
+        let mut rest = lua.as_str();
+        while let Some(pos) = rest.find(marker) {
+            let after = &rest[pos + marker.len()..];
+            let end = after.find('"').unwrap();
+            seen.push(after[..end].to_string());
+            rest = after;
+        }
+    }
+    assert!(!seen.is_empty(), "expected Lua status branches to check");
+    // Lua-internal flow statuses from its choose() helper are not
+    // helper statuses; everything else must be in the shared vocabulary.
+    let lua_internal = ["ambiguous", "select", "absent"];
+    for status in &seen {
+        assert!(
+            vocab.contains(&status.as_str()) || lua_internal.contains(&status.as_str()),
+            "Lua branches on unknown status {status}"
+        );
+    }
+    for expected in ["create", "wait", "uncertain", "retry"] {
+        assert!(
+            seen.iter().any(|s| s == expected),
+            "Lua must branch on store status {expected}"
+        );
+    }
+    for status in vocab {
+        assert!(
+            src.contains(&format!("\"{status}\"")),
+            "helper must produce status {status}"
+        );
+    }
 }

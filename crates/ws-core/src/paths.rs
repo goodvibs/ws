@@ -251,3 +251,44 @@ pub fn format_rfc3339(dt: time::OffsetDateTime) -> String {
     dt.format(&time::format_description::well_known::Rfc3339)
         .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_string())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lexical_normalization() {
+        assert_eq!(normalize_lexical(Path::new("/a/../b")), PathBuf::from("/b"));
+        assert_eq!(
+            normalize_lexical(Path::new("/a/./b/")),
+            PathBuf::from("/a/b")
+        );
+        assert_eq!(normalize_lexical(Path::new("a/../b")), PathBuf::from("b"));
+        assert_eq!(normalize_lexical(Path::new("/")), PathBuf::from("/"));
+    }
+
+    #[test]
+    fn containment_is_component_aware() {
+        assert!(contains(Path::new("/a"), Path::new("/a")));
+        assert!(contains(Path::new("/a"), Path::new("/a/b")));
+        assert!(!contains(Path::new("/a"), Path::new("/ab")));
+        assert!(strictly_contains(Path::new("/a"), Path::new("/a/b")));
+        assert!(!strictly_contains(Path::new("/a"), Path::new("/a")));
+    }
+
+    #[test]
+    fn direct_name_rules() {
+        assert!(is_direct_name("notes"));
+        assert!(!is_direct_name(""));
+        assert!(!is_direct_name(".."));
+        assert!(!is_direct_name("~x"));
+        assert!(!is_direct_name("a/b"));
+    }
+
+    #[test]
+    fn fnv1a_known_values() {
+        // FNV-1a offset basis for the empty string.
+        assert_eq!(fnv1a_hex(""), "cbf29ce484222325");
+        assert_ne!(fnv1a_hex("a"), fnv1a_hex("b"));
+    }
+}

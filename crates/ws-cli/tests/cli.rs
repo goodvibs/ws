@@ -177,3 +177,76 @@ fn cli_parser_edge_cases() {
     let out = fx.run(&["path", "--", "-weird"]);
     assert_eq!(out.status.code(), Some(1));
 }
+
+#[test]
+fn cli_help_surface() {
+    let fx = Fixture::new();
+    // Top-level help still works.
+    let out = fx.run(&["--help"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("ws list"));
+
+    // Per-command help: exit 0, help text on stdout.
+    for args in [
+        &["list", "--help"][..],
+        &["list", "-h"][..],
+        &["help", "list"][..],
+        &["worktree", "add", "--help"][..],
+        &["help", "worktree", "add"][..],
+        &["child", "--help"][..],
+        &["rex", "--help"][..],
+        &["rm", "--help"][..],
+    ] {
+        let out = fx.run(args);
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!out.stdout.is_empty(), "{args:?}");
+    }
+
+    let out = fx.run(&["worktree", "add", "--help"]);
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(text.contains("ws worktree add"), "{text}");
+    assert!(text.contains("--repo"), "{text}");
+
+    // rm help spells out the required target.
+    let out = fx.run(&["rm", "--help"]);
+    assert!(String::from_utf8_lossy(&out.stdout).contains("required; name it explicitly"));
+
+    // Unknown command suggests the closest match, exit 2.
+    let out = fx.run(&["lst"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("did you mean 'list'?"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Unknown help topic is a usage error naming the topic.
+    let out = fx.run(&["help", "frobnicate"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("unknown help topic: frobnicate"));
+}
+
+#[test]
+fn rex_template_binding_points_match_the_substitutions() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let lua = std::fs::read_to_string(root.join("integrations/rex/ws.lua")).unwrap();
+    let main_src = std::fs::read_to_string(root.join("crates/ws-cli/src/main.rs")).unwrap();
+    for key in ["PACKAGED_WS_BIN", "PACKAGED_STORE_BIN"] {
+        assert!(
+            lua.contains(&format!("local {key} = nil")),
+            "template must keep the {key} binding point"
+        );
+        assert!(
+            main_src.contains(&format!("local {key} = nil")),
+            "setup must substitute the {key} binding point"
+        );
+    }
+}

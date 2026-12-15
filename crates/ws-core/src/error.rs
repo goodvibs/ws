@@ -149,6 +149,25 @@ impl WsError {
         Self::new("git_failed", message)
     }
 
+    /// Unknown configured group, with the available names attached as
+    /// `details.available` for adapters to render.
+    pub fn unknown_group(name: &str, available: Vec<String>) -> Self {
+        Self::with_details(
+            "not_found",
+            format!(
+                "unknown group '{name}' (available: {})",
+                available.join(", ")
+            ),
+            Details::Json(json!({ "available": available })),
+        )
+    }
+
+    /// Whether this is an invocation/usage failure (exit code 2 in the
+    /// CLI, a labeled error in Nushell).
+    pub fn is_usage(&self) -> bool {
+        self.code == "usage"
+    }
+
     pub fn partial(
         cause: WsError,
         completed: Vec<Effect>,
@@ -156,6 +175,19 @@ impl WsError {
         uncertain: Option<Effect>,
     ) -> Self {
         let message = cause.message.clone();
+        Self::partial_with_message(cause, message, completed, pending, uncertain)
+    }
+
+    /// Like [`WsError::partial`] with an explicit message, so callers
+    /// compose the full diagnostic at construction instead of patching
+    /// the error afterward.
+    pub fn partial_with_message(
+        cause: WsError,
+        message: impl Into<String>,
+        completed: Vec<Effect>,
+        pending: Vec<Effect>,
+        uncertain: Option<Effect>,
+    ) -> Self {
         Self::with_details(
             "partial",
             message,
@@ -217,5 +249,73 @@ pub type WsResult<T> = Result<T, WsError>;
 impl From<std::io::Error> for WsError {
     fn from(e: std::io::Error) -> Self {
         WsError::io(format!("{e}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn constructor_codes_and_usage() {
+        assert_eq!(WsError::usage("x").code, "usage");
+        assert!(WsError::usage("x").is_usage());
+        assert!(!WsError::not_found("x").is_usage());
+        assert_eq!(WsError::protected("x").code, "protected");
+        assert_eq!(WsError::git_failed("x").code, "git_failed");
+        assert_eq!(WsError::not_found("x").details_value(), json!({}));
+    }
+
+    #[test]
+    fn unknown_group_shape() {
+        let err = WsError::unknown_group("nope", vec!["work".to_string(), "play".to_string()]);
+        assert_eq!(err.code, "not_found");
+        assert_eq!(err.message, "unknown group 'nope' (available: work, play)");
+        assert_eq!(
+            err.details_value(),
+            json!({ "available": ["work", "play"] })
+        );
+        let rendered = err.to_json();
+        assert_eq!(rendered["code"], "not_found");
+        assert_eq!(rendered["details"]["available"][0], "work");
+    }
+
+    #[test]
+    fn partial_with_message_preserves_cause_and_effects() {
+        let cause = WsError::io("disk went away");
+        let done = Effect::new("remove_dir", "/a".to_string());
+        let pending = Effect::new("remove_dir", "/b".to_string());
+        let err = WsError::partial_with_message(
+            cause,
+            "removal stopped: disk went away; completed: /a; pending: /b",
+            vec![done.clone()],
+            vec![pending.clone()],
+            None,
+        );
+        assert_eq!(err.code, "partial");
+        assert!(err.message.starts_with("removal stopped: disk went away"));
+        let details = err.partial_details().unwrap();
+        assert_eq!(details.cause.code, "io");
+        assert_eq!(details.cause.message, "disk went away");
+        assert_eq!(details.completed, vec![done]);
+        assert_eq!(details.pending, vec![pending]);
+        assert!(details.uncertain.is_none());
+        let rendered = err.details_value();
+        assert_eq!(rendered["cause"]["code"], "io");
+        assert_eq!(rendered["completed"][0]["kind"], "remove_dir");
+    }
+
+    #[test]
+    fn candidates_shape() {
+        let err = WsError::ambiguous(
+            "ambiguous",
+            vec![Candidate::workspace(
+                "/w/shared".to_string(),
+                Some("work".to_string()),
+                "shared".to_string(),
+            )],
+        );
+        assert_eq!(err.candidates().unwrap().len(), 1);
+        assert_eq!(err.details_value()["candidates"][0]["entry"], "/w/shared");
     }
 }

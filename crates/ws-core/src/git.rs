@@ -2,6 +2,8 @@
 //! machine-readable output.
 
 use crate::error::{WsError, WsResult};
+use crate::paths;
+use crate::types::Kind;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -237,4 +239,197 @@ pub fn git_binary_path(env_path: Option<&std::ffi::OsStr>) -> Option<String> {
         }
     }
     None
+}
+
+// ---------------------------------------------------------------------------
+// Checkout inspection: the one place that answers what a directory is
+// and whether its Git metadata is sound.
+
+/// Classify a directory by its `.git` entry: directory → main repo,
+/// file → linked worktree, absent → plain directory, absent directory
+/// itself → missing.
+pub fn detect_kind(dir: &Path) -> Kind {
+    match std::fs::metadata(dir) {
+        Ok(m) if m.is_dir() => {}
+        _ => return Kind::Missing,
+    }
+    match std::fs::metadata(dir.join(".git")) {
+        Ok(m) if m.is_dir() => Kind::Repo,
+        Ok(m) if m.is_file() => Kind::Worktree,
+        _ => Kind::Default,
+    }
+}
+
+/// Effective kind for removal: a plain directory that is itself a bare
+/// repository administrative directory counts as a repo; a non-bare
+/// administrative directory is refused outright.
+pub fn effective_kind(dir: &Path, kind: Kind) -> WsResult<Kind> {
+    if kind != Kind::Default {
+        return Ok(kind);
+    }
+    let is_file = |p: PathBuf| std::fs::metadata(p).map(|m| m.is_file()).unwrap_or(false);
+    let is_dir = |p: PathBuf| std::fs::metadata(p).map(|m| m.is_dir()).unwrap_or(false);
+    if is_file(dir.join("HEAD")) && is_dir(dir.join("objects")) && is_dir(dir.join("refs")) {
+        let bare = git_line(dir, &["rev-parse", "--is-bare-repository"])?;
+        if bare == "true" {
+            return Ok(Kind::Repo);
+        }
+        return Err(WsError::git_refused(format!(
+            "refusing to remove a Git administrative directory: ({})",
+            dir.display()
+        )));
+    }
+    Ok(Kind::Default)
+}
+
+/// The `.git` entry is a directory or regular file, or absent without
+/// being a symlink — anything else is unexpected Git metadata.
+pub fn dotgit_type_ok(dir: &Path) -> bool {
+    match std::fs::metadata(dir.join(".git")) {
+        Ok(md) => md.is_dir() || md.is_file(),
+        Err(_) => std::fs::symlink_metadata(dir.join(".git"))
+            .map(|md| !md.file_type().is_symlink())
+            .unwrap_or(true),
+    }
+}
+
+#[derive(Debug)]
+pub enum BacklinkProblem {
+    /// The `gitdir` backlink file could not be read because it is absent.
+    Missing(String),
+    /// The backlink file exists but could not be read as text.
+    Unreadable(String),
+    /// The backlink resolves somewhere other than `<dir>/.git`.
+    Mismatch(String),
+}
+
+/// Verify a linked worktree's `gitdir` backlink points at `<dir>/.git`.
+pub fn verify_worktree_backlink(admin: &Path, dir: &Path) -> Result<(), BacklinkProblem> {
+    let text = std::fs::read_to_string(admin.join("gitdir")).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            BacklinkProblem::Missing(e.to_string())
+        } else {
+            BacklinkProblem::Unreadable(e.to_string())
+        }
+    })?;
+    let joined = paths::absolutize_lexical(Path::new(text.trim()), admin);
+    let resolved = std::fs::canonicalize(&joined).unwrap_or(joined);
+    let expected = dir.join(".git");
+    let expected_resolved = std::fs::canonicalize(&expected).unwrap_or(expected);
+    if resolved != expected_resolved {
+        return Err(BacklinkProblem::Mismatch(text.trim().to_string()));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+pub struct CheckoutInspection {
+    pub common: PathBuf,
+    pub admin: PathBuf,
+    pub members: Vec<WorktreeRegistration>,
+}
+
+/// Validate that `dir` is a registered checkout of the given kind:
+/// exact common/admin paths, exactly one registration, linked-worktree
+/// backlink soundness, and no locked/prunable registration.
+pub fn inspect_checkout(dir: &Path, kind: Kind) -> WsResult<Option<CheckoutInspection>> {
+    if !kind.is_checkout() {
+        return Ok(None);
+    }
+    let common = git_path(dir, "--git-common-dir")?;
+    let admin = git_path(dir, "--absolute-git-dir")?;
+    let bare = kind == Kind::Repo && common == dir;
+    let top = if bare {
+        dir.to_path_buf()
+    } else {
+        git_path(dir, "--show-toplevel")?
+    };
+    let members = worktree_list(&common)?;
+    let own: Vec<&WorktreeRegistration> = members.iter().filter(|m| m.path == dir).collect();
+    if dir != top || own.len() != 1 {
+        return Err(WsError::git_refused(format!(
+            "not a registered Git ({}): ({})",
+            kind.as_str(),
+            dir.display()
+        )));
+    }
+    if kind == Kind::Worktree {
+        let expected_parent = common.join("worktrees");
+        if admin == common || admin.parent() != Some(expected_parent.as_path()) {
+            return Err(WsError::git_refused(format!(
+                "not a linked git worktree: ({})",
+                dir.display()
+            )));
+        }
+        match verify_worktree_backlink(&admin, dir) {
+            Ok(()) => {}
+            Err(BacklinkProblem::Missing(e) | BacklinkProblem::Unreadable(e)) => {
+                return Err(WsError::git_refused(format!(
+                    "broken Git worktree backlink: ({}): {e}",
+                    dir.display()
+                )));
+            }
+            Err(BacklinkProblem::Mismatch(_)) => {
+                return Err(WsError::git_refused(format!(
+                    "broken Git worktree backlink: ({})",
+                    dir.display()
+                )));
+            }
+        }
+        if own[0].locked || own[0].prunable {
+            return Err(WsError::git_refused(format!(
+                "locked or prunable worktree cannot be removed: ({})",
+                dir.display()
+            )));
+        }
+    } else {
+        let dotgit = dir.join(".git");
+        let dotgit_resolved = std::fs::canonicalize(&dotgit).unwrap_or(dotgit);
+        if (!bare && common != dotgit_resolved) || admin != common {
+            return Err(WsError::git_refused(format!(
+                "unexpected Git common directory for main repository: ({})",
+                dir.display()
+            )));
+        }
+    }
+    Ok(Some(CheckoutInspection {
+        common,
+        admin,
+        members,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let n = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("ws-git-test-{}-{n}-{label}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn detect_kind_classifies_dotgit() {
+        let plain = temp_dir("plain");
+        assert_eq!(detect_kind(&plain), Kind::Default);
+
+        let repo = temp_dir("repo");
+        std::fs::create_dir(repo.join(".git")).unwrap();
+        assert_eq!(detect_kind(&repo), Kind::Repo);
+
+        let wt = temp_dir("wt");
+        std::fs::write(wt.join(".git"), "gitdir: /nowhere\n").unwrap();
+        assert_eq!(detect_kind(&wt), Kind::Worktree);
+
+        assert_eq!(detect_kind(&wt.join("absent")), Kind::Missing);
+        for d in [&plain, &repo, &wt] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
 }

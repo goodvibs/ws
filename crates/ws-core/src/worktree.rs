@@ -2,9 +2,8 @@
 //! needed, register/checkout via Git, copy includes, and publish the owned
 //! child registration last. Failures clean up only this run's resources.
 
-use crate::config::load_config;
 use crate::context::Context;
-use crate::discovery::{make_record, select_target};
+use crate::discovery::{make_record, resolve_target, select_target};
 use crate::error::{Candidate, WsError, WsResult};
 use crate::git;
 use crate::includes;
@@ -238,7 +237,6 @@ fn cleanup_partial(
 }
 
 pub fn worktree_add(ctx: &Context, req: WorktreeAddRequest) -> WsResult<Workspace> {
-    let cfg = load_config(ctx)?;
     let branch = req.branch.clone();
     if branch.trim().is_empty() {
         return Err(WsError::invalid_path("branch name cannot be empty"));
@@ -257,7 +255,7 @@ pub fn worktree_add(ctx: &Context, req: WorktreeAddRequest) -> WsResult<Workspac
         }
     }
 
-    let repo_sel = select_target(ctx, &cfg, req.repo.as_deref(), false)?;
+    let (cfg, repo_sel) = resolve_target(ctx, req.repo.as_deref(), false)?;
     let repo_selected = repo_sel.canonical_required()?;
     let main = git::resolve_main_repo(&repo_selected)?;
 
@@ -360,14 +358,7 @@ pub fn worktree_add(ctx: &Context, req: WorktreeAddRequest) -> WsResult<Workspac
         )));
     }
     let prior_entries: Vec<manifest::Registration> = match &parent_canonical {
-        Some(parent) => {
-            let content = manifest::read_manifest_content(parent)?;
-            let all = match &content {
-                Some(text) => manifest::parse_manifest(text, &manifest::manifest_path(parent))?,
-                None => Vec::new(),
-            };
-            manifest::registrations_matching(parent, &ctx.home, &all, &target)
-        }
+        Some(parent) => manifest::matching_registrations(parent, &ctx.home, &target)?,
         None => Vec::new(),
     };
     if prior_entries.len() > 1 {
@@ -388,7 +379,7 @@ pub fn worktree_add(ctx: &Context, req: WorktreeAddRequest) -> WsResult<Workspac
     } else {
         git::tracking_snapshot(&main, &branch)
     };
-    let _writer = crate::locking::writer_lock(ctx)?;
+    let writer = crate::locking::acquire_writer(ctx)?;
     let mut reserved: Vec<Reserved> = Vec::new();
     let mut created_oid: Option<String> = None;
     let mut after: Vec<(String, Vec<String>)> = Vec::new();
@@ -449,28 +440,17 @@ pub fn worktree_add(ctx: &Context, req: WorktreeAddRequest) -> WsResult<Workspac
         let rec = make_record(ctx, &cfg, &target, None, false)?;
         if let Some(parent) = &parent_canonical {
             registering = true;
-            let current_content = manifest::read_manifest_content(parent)?;
-            let current_entries = match &current_content {
-                Some(text) => manifest::parse_manifest(text, &manifest::manifest_path(parent))?,
-                None => Vec::new(),
-            };
-            let current_prior =
-                manifest::registrations_matching(parent, &ctx.home, &current_entries, &target);
-            let prior_sig: Vec<(String, bool)> = prior_entries
-                .iter()
-                .map(|e| (e.raw_path.clone(), e.owned))
-                .collect();
-            let current_sig: Vec<(String, bool)> = current_prior
-                .iter()
-                .map(|e| (e.raw_path.clone(), e.owned))
-                .collect();
+            let (current_content, current_prior) =
+                manifest::matching_registrations_snapshot(parent, &ctx.home, &target)?;
+            let prior_sig = manifest::registration_signature(&prior_entries);
+            let current_sig = manifest::registration_signature(&current_prior);
             if current_sig != prior_sig {
                 return Err(WsError::stale(format!(
                     "child registration changed during add: {}; retry",
                     target.display()
                 )));
             }
-            crate::ops::register_owned_child(ctx, parent, &target, &current_content)?;
+            manifest::register_owned_child(ctx, &writer, parent, &target, &current_content)?;
         }
         Ok(rec)
     })();
@@ -481,22 +461,10 @@ pub fn worktree_add(ctx: &Context, req: WorktreeAddRequest) -> WsResult<Workspac
             let cleanup_result: WsResult<()> = (|| {
                 if registering {
                     if let Some(parent) = &parent_canonical {
-                        let content = manifest::read_manifest_content(parent)?;
-                        let entries = match &content {
-                            Some(text) => {
-                                manifest::parse_manifest(text, &manifest::manifest_path(parent))?
-                            }
-                            None => Vec::new(),
-                        };
-                        let current: Vec<(String, bool)> =
-                            manifest::registrations_matching(parent, &ctx.home, &entries, &target)
-                                .iter()
-                                .map(|e| (e.raw_path.clone(), e.owned))
-                                .collect();
-                        let prior_sig: Vec<(String, bool)> = prior_entries
-                            .iter()
-                            .map(|e| (e.raw_path.clone(), e.owned))
-                            .collect();
+                        let registrations =
+                            manifest::matching_registrations(parent, &ctx.home, &target)?;
+                        let current = manifest::registration_signature(&registrations);
+                        let prior_sig = manifest::registration_signature(&prior_entries);
                         if current != prior_sig {
                             return Err(WsError::io(format!(
                                 "parent registration changed; kept registered worktree ({}) and branch ({branch})",

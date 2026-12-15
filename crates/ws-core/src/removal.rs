@@ -10,7 +10,7 @@ use crate::git;
 use crate::manifest::{self, ChildEntry};
 use crate::paths;
 use crate::types::{
-    Child, ChildRmOutcome, ChildRmResult, Effect, Preview, RemovalOutcome, RemovalResult,
+    Child, ChildRmOutcome, ChildRmResult, Effect, Kind, Preview, RemovalOutcome, RemovalResult,
 };
 use std::path::{Path, PathBuf};
 
@@ -97,100 +97,6 @@ fn protect(ctx: &Context, cfg: &Config, entry: &Path) -> WsResult<()> {
 
 // ---------------------------------------------------------------------------
 // Git inspection for removal.
-
-#[derive(Debug, Clone)]
-struct GitInspect {
-    common: PathBuf,
-    admin: PathBuf,
-    members: Vec<git::WorktreeRegistration>,
-}
-
-fn removal_kind(dir: &Path, kind: &str) -> WsResult<String> {
-    if kind != "default" {
-        return Ok(kind.to_string());
-    }
-    let is_file = |p: PathBuf| std::fs::metadata(p).map(|m| m.is_file()).unwrap_or(false);
-    let is_dir = |p: PathBuf| std::fs::metadata(p).map(|m| m.is_dir()).unwrap_or(false);
-    if is_file(dir.join("HEAD")) && is_dir(dir.join("objects")) && is_dir(dir.join("refs")) {
-        let bare = git::git_line(dir, &["rev-parse", "--is-bare-repository"])?;
-        if bare == "true" {
-            return Ok("repo".to_string());
-        }
-        return Err(WsError::git_refused(format!(
-            "refusing to remove a Git administrative directory: ({})",
-            dir.display()
-        )));
-    }
-    Ok("default".to_string())
-}
-
-fn git_inspect(dir: &Path, kind: &str) -> WsResult<Option<GitInspect>> {
-    if kind != "repo" && kind != "worktree" {
-        return Ok(None);
-    }
-    let common = git::git_path(dir, "--git-common-dir")?;
-    let admin = git::git_path(dir, "--absolute-git-dir")?;
-    let bare = kind == "repo" && common == dir;
-    let top = if bare {
-        dir.to_path_buf()
-    } else {
-        git::git_path(dir, "--show-toplevel")?
-    };
-    let members = git::worktree_list(&common)?;
-    let own: Vec<&git::WorktreeRegistration> = members.iter().filter(|m| m.path == dir).collect();
-    if dir != top || own.len() != 1 {
-        return Err(WsError::git_refused(format!(
-            "not a registered Git ({kind}): ({})",
-            dir.display()
-        )));
-    }
-    if kind == "worktree" {
-        let expected_parent = common.join("worktrees");
-        if admin == common || admin.parent() != Some(expected_parent.as_path()) {
-            return Err(WsError::git_refused(format!(
-                "not a linked git worktree: ({})",
-                dir.display()
-            )));
-        }
-        let backlink_file = admin.join("gitdir");
-        let back = std::fs::read_to_string(&backlink_file).map_err(|e| {
-            WsError::git_refused(format!(
-                "broken Git worktree backlink: ({}): {e}",
-                dir.display()
-            ))
-        })?;
-        let joined = paths::absolutize_lexical(Path::new(back.trim()), &admin);
-        let resolved = std::fs::canonicalize(&joined).unwrap_or(joined);
-        let expected = dir.join(".git");
-        let expected_resolved = std::fs::canonicalize(&expected).unwrap_or(expected);
-        if resolved != expected_resolved {
-            return Err(WsError::git_refused(format!(
-                "broken Git worktree backlink: ({})",
-                dir.display()
-            )));
-        }
-        if own[0].locked || own[0].prunable {
-            return Err(WsError::git_refused(format!(
-                "locked or prunable worktree cannot be removed: ({})",
-                dir.display()
-            )));
-        }
-    } else {
-        let dotgit = dir.join(".git");
-        let dotgit_resolved = std::fs::canonicalize(&dotgit).unwrap_or(dotgit);
-        if (!bare && common != dotgit_resolved) || admin != common {
-            return Err(WsError::git_refused(format!(
-                "unexpected Git common directory for main repository: ({})",
-                dir.display()
-            )));
-        }
-    }
-    Ok(Some(GitInspect {
-        common,
-        admin,
-        members,
-    }))
-}
 
 fn covered(path: &Path, roots: &[PathBuf]) -> bool {
     roots.iter().any(|r| paths::contains(r, path))
@@ -323,11 +229,11 @@ fn git_worktree_remove(
 struct Node {
     path: PathBuf,
     id: paths::Identity,
-    kind: String,
+    kind: Kind,
     manifest_content: Option<String>,
     edges: Vec<ChildEntry>,
     disposable: bool,
-    git: Option<GitInspect>,
+    git: Option<git::CheckoutInspection>,
     deps: Vec<PathBuf>,
 }
 
@@ -342,7 +248,7 @@ struct Authorizer {
 #[allow(dead_code)]
 struct Plan {
     root_key: PathBuf,
-    root_kind: String,
+    root_kind: Kind,
     nodes: Vec<Node>,
     authorizer: Option<Authorizer>,
     child_delete: bool,
@@ -351,15 +257,6 @@ struct Plan {
     /// this snapshot, never a mid-removal reload: like node identity,
     /// manifest content, and git members, config is fixed when the plan is.
     cfg: Config,
-}
-
-fn dotgit_type_ok(dir: &Path) -> bool {
-    match std::fs::metadata(dir.join(".git")) {
-        Ok(md) => md.is_dir() || md.is_file(),
-        Err(_) => std::fs::symlink_metadata(dir.join(".git"))
-            .map(|md| !md.file_type().is_symlink())
-            .unwrap_or(true),
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -396,11 +293,11 @@ fn collect_node(
         )));
     }
     let kind = if id.ty == "symlink" {
-        "symlink".to_string()
+        Kind::Symlink
     } else {
-        let detected = manifest::detect_kind(key);
-        let k = removal_kind(key, &detected)?;
-        if !dotgit_type_ok(key) {
+        let detected = git::detect_kind(key);
+        let k = git::effective_kind(key, detected)?;
+        if !git::dotgit_type_ok(key) {
             return Err(WsError::git_refused(format!(
                 "unexpected .git entry at ({})",
                 key.display()
@@ -408,7 +305,7 @@ fn collect_node(
         }
         k
     };
-    let (content, edges, disposable) = if kind == "symlink" {
+    let (content, edges, disposable) = if kind == Kind::Symlink {
         (None, Vec::new(), false)
     } else {
         let data = manifest::read_manifest(key)?;
@@ -442,7 +339,7 @@ fn collect_node(
             crate::error::Details::Json(serde_json::json!({ "path": key.to_string_lossy(), "children": edges.len() })),
         ));
     }
-    let git = git_inspect(key, &kind)?;
+    let git = git::inspect_checkout(key, kind)?;
     let node = Node {
         path: key.to_path_buf(),
         id,
@@ -478,7 +375,7 @@ fn check_references(nodes: &[Node], edges: &[ChildEntry]) -> WsResult<()> {
             .map(|m| m.is_dir())
             .unwrap_or(false);
         if dest_is_dir {
-            for n in nodes.iter().filter(|n| n.kind != "symlink") {
+            for n in nodes.iter().filter(|n| n.kind != Kind::Symlink) {
                 if paths::contains(&n.path, &dest) {
                     return Err(WsError::ownership(format!(
                         "non-owned child would be destroyed: ({}) ({}); move it outside the removal footprint first",
@@ -503,7 +400,7 @@ fn order_nodes(nodes: &mut [Node], force: bool) -> WsResult<Vec<usize>> {
                 deps.push(j);
             }
         }
-        if nodes[i].kind == "repo" {
+        if nodes[i].kind == Kind::Repo {
             if !force {
                 return Err(WsError::git_refused(format!(
                     "refusing to remove git repository without --force: ({})",
@@ -517,7 +414,7 @@ fn order_nodes(nodes: &mut [Node], force: bool) -> WsResult<Vec<usize>> {
                 .unwrap_or_default();
             for m in members.iter().filter(|m| m.path != nodes[i].path) {
                 let found = nodes.iter().position(|x| {
-                    x.kind == "worktree"
+                    x.kind == Kind::Worktree
                         && x.path == m.path
                         && x.git.as_ref().map(|g| &g.common)
                             == nodes[i].git.as_ref().map(|g| &g.common)
@@ -621,7 +518,7 @@ fn revalidate(ctx: &Context, plan: &Plan, done: &[PathBuf]) -> WsResult<()> {
                 node.path.display()
             )));
         }
-        if node.kind == "symlink" {
+        if node.kind == Kind::Symlink {
             continue;
         }
         let current = manifest::read_manifest_content(&node.path).ok().flatten();
@@ -659,19 +556,19 @@ fn check_action(node: &Node, done: &[PathBuf], force: bool) -> WsResult<bool> {
     if let Some(parent) = node.path.parent() {
         paths::writable_dir(parent)?;
     }
-    if node.kind == "symlink" {
+    if node.kind == Kind::Symlink {
         return Ok(false);
     }
-    let detected = manifest::detect_kind(&node.path);
-    let now_kind = removal_kind(&node.path, &detected)?;
-    if now_kind != node.kind || !dotgit_type_ok(&node.path) {
+    let detected = git::detect_kind(&node.path);
+    let now_kind = git::effective_kind(&node.path, detected)?;
+    if now_kind != node.kind || !git::dotgit_type_ok(&node.path) {
         return Err(WsError::stale(format!(
             "workspace kind changed: ({})",
             node.path.display()
         )));
     }
     if let Some(stored) = &node.git {
-        let fresh = git_inspect(&node.path, &node.kind)?.ok_or_else(|| {
+        let fresh = git::inspect_checkout(&node.path, node.kind)?.ok_or_else(|| {
             WsError::stale(format!(
                 "Git inspection vanished: ({})",
                 node.path.display()
@@ -698,22 +595,22 @@ fn check_action(node: &Node, done: &[PathBuf], force: bool) -> WsResult<bool> {
                 node.path.display()
             )));
         }
-        if node.kind == "worktree" {
+        if node.kind == Kind::Worktree {
             if let Some(admin_parent) = fresh.admin.parent() {
                 paths::writable_dir(admin_parent)?;
             }
         }
     }
-    if node.kind == "worktree" && !force {
+    if node.kind == Kind::Worktree && !force {
         return check_clean(&node.path, &node.deps, node.disposable);
     }
     Ok(false)
 }
 
 fn node_effect(node: &Node) -> Effect {
-    match node.kind.as_str() {
-        "worktree" => Effect::new("remove_worktree", node.path.to_string_lossy().into_owned()),
-        "symlink" => Effect::new("unlink_alias", node.path.to_string_lossy().into_owned()),
+    match node.kind {
+        Kind::Worktree => Effect::new("remove_worktree", node.path.to_string_lossy().into_owned()),
+        Kind::Symlink => Effect::new("unlink_alias", node.path.to_string_lossy().into_owned()),
         _ => Effect::new("remove_dir", node.path.to_string_lossy().into_owned()),
     }
 }
@@ -758,22 +655,23 @@ fn edge_key(edge: &ChildEntry) -> PathBuf {
     removal_key(&edge.entry).unwrap_or_else(|_| edge.entry.clone())
 }
 
-fn detach_selected(ctx: &Context, plan: &Plan, auth: &Authorizer) -> WsResult<()> {
+fn detach_selected(
+    ctx: &Context,
+    guard: &crate::locking::WriterGuard,
+    plan: &Plan,
+    auth: &Authorizer,
+) -> WsResult<()> {
     let _ = plan;
     let raw = auth.selected.child.raw_path.clone();
-    manifest::update_manifest(ctx, &auth.parent_key, &auth.content, |doc| {
-        let indices = manifest::doc_entry_indices(doc, &raw);
-        if indices.len() != 1 {
-            return Err(WsError::stale(format!(
-                "selected child registration changed: ({raw}); no entry detached"
-            )));
-        }
-        manifest::doc_remove_entry(doc, indices[0]);
-        Ok(())
-    })
+    manifest::detach_registration(ctx, guard, &auth.parent_key, &auth.content, &raw)
 }
 
-fn execute_plan(ctx: &Context, plan: &Plan, force: bool) -> WsResult<Vec<Effect>> {
+fn execute_plan(
+    ctx: &Context,
+    guard: &crate::locking::WriterGuard,
+    plan: &Plan,
+    force: bool,
+) -> WsResult<Vec<Effect>> {
     let planned = planned_effects(plan);
     let mut effects: Vec<Effect> = Vec::new();
     let mut done: Vec<PathBuf> = Vec::new();
@@ -790,15 +688,13 @@ fn execute_plan(ctx: &Context, plan: &Plan, force: bool) -> WsResult<Vec<Effect>
             } else {
                 None
             };
-            let cause_message = ctx_err.message.clone();
-            let mut err = WsError::partial(ctx_err, effects.clone(), pending.clone(), uncertain);
-            err.message = format!(
+            let message = format!(
                 "removal stopped: {}; completed: {}; pending: {}",
-                cause_message,
+                ctx_err.message,
                 effect_paths(effects),
                 effect_paths(&pending)
             );
-            err
+            WsError::partial_with_message(ctx_err, message, effects.clone(), pending, uncertain)
         };
         let disposable = match check_action(node, &done, force) {
             Ok(d) => d,
@@ -807,8 +703,8 @@ fn execute_plan(ctx: &Context, plan: &Plan, force: bool) -> WsResult<Vec<Effect>
         if let Err(e) = revalidate(ctx, plan, &done) {
             return Err(fail(e, &effects));
         }
-        let op_result: WsResult<()> = match node.kind.as_str() {
-            "worktree" => {
+        let op_result: WsResult<()> = match node.kind {
+            Kind::Worktree => {
                 let common = node
                     .git
                     .as_ref()
@@ -816,7 +712,7 @@ fn execute_plan(ctx: &Context, plan: &Plan, force: bool) -> WsResult<Vec<Effect>
                     .unwrap_or_default();
                 git_worktree_remove(&node.path, &common, &node.id, disposable, force)
             }
-            "symlink" => std::fs::remove_file(&node.path).map_err(WsError::from),
+            Kind::Symlink => std::fs::remove_file(&node.path).map_err(WsError::from),
             _ => std::fs::remove_dir_all(&node.path).map_err(WsError::from),
         };
         if let Err(e) = op_result {
@@ -851,30 +747,31 @@ fn execute_plan(ctx: &Context, plan: &Plan, force: bool) -> WsResult<Vec<Effect>
             auth.parent_key.to_string_lossy().into_owned(),
             auth.selected.child.raw_path.clone(),
         );
-        match detach_selected(ctx, plan, auth) {
+        match detach_selected(ctx, guard, plan, auth) {
             Ok(()) => effects.push(detach_effect),
             Err(e) => {
                 if physical_done {
                     let pending = vec![detach_effect.clone()];
-                    let mut err = WsError::partial(
-                        WsError::with_details(
-                            &e.code.clone(),
-                            format!(
-                                "child was deleted, but registration could not be detached: ({}); retry the detach: {}",
-                                auth.selected.child.raw_path, e.message
-                            ),
-                            e.details.clone(),
+                    let cause = WsError::with_details(
+                        &e.code.clone(),
+                        format!(
+                            "child was deleted, but registration could not be detached: ({}); retry the detach: {}",
+                            auth.selected.child.raw_path, e.message
                         ),
-                        effects.clone(),
-                        pending,
-                        None,
+                        e.details.clone(),
                     );
-                    err.message = format!(
+                    let message = format!(
                         "child was deleted, but registration could not be detached: ({}); retry: {}",
                         auth.selected.child.raw_path,
                         effects.last().map(|_| "").unwrap_or("")
                     );
-                    return Err(err);
+                    return Err(WsError::partial_with_message(
+                        cause,
+                        message,
+                        effects.clone(),
+                        pending,
+                        None,
+                    ));
                 }
                 return Err(e);
             }
@@ -918,9 +815,9 @@ fn build_rm_plan(
     let root_kind = nodes
         .iter()
         .find(|n| n.path == root_key)
-        .map(|n| n.kind.clone())
-        .unwrap_or_default();
-    if worktree_only && root_kind != "worktree" {
+        .map(|n| n.kind)
+        .unwrap_or(Kind::Default);
+    if worktree_only && root_kind != Kind::Worktree {
         return Err(WsError::git_refused(format!(
             "refusing to remove (not a linked git worktree): ({})",
             root_key.display()
@@ -969,6 +866,30 @@ fn summaries(plan: &Plan, effects: &[Effect]) -> (Vec<String>, Vec<String>) {
     }
 }
 
+enum RanPlan {
+    Preview(Plan),
+    Done(Plan, Vec<Effect>),
+}
+
+/// The one removal invocation shape: build (which preflights), preview
+/// unlocked for `--dry-run`, otherwise take the writer lock, rebuild
+/// the plan under it, and execute exactly once.
+fn run_plan(
+    ctx: &Context,
+    dry_run: bool,
+    force: bool,
+    build: impl Fn() -> WsResult<Plan>,
+) -> WsResult<RanPlan> {
+    let plan = build()?;
+    if dry_run {
+        return Ok(RanPlan::Preview(plan));
+    }
+    let guard = crate::locking::acquire_writer(ctx)?;
+    let plan = build()?;
+    let effects = execute_plan(ctx, &guard, &plan, force)?;
+    Ok(RanPlan::Done(plan, effects))
+}
+
 pub fn remove_workspace(
     ctx: &Context,
     target: Option<&str>,
@@ -977,22 +898,21 @@ pub fn remove_workspace(
     dry_run: bool,
 ) -> WsResult<RemovalOutcome> {
     let cfg = load_config(ctx)?;
-    if dry_run {
-        let plan = build_rm_plan(ctx, &cfg, target, recursive, force, false)?;
-        return Ok(RemovalOutcome::Preview(preview_of(&plan)));
+    let build = || build_rm_plan(ctx, &cfg, target, recursive, force, false);
+    match run_plan(ctx, dry_run, force, build)? {
+        RanPlan::Preview(plan) => Ok(RemovalOutcome::Preview(preview_of(&plan))),
+        RanPlan::Done(plan, effects) => {
+            let (removed_children, detached_children) = summaries(&plan, &effects);
+            Ok(RemovalOutcome::Done(RemovalResult {
+                path: plan.root_key.to_string_lossy().into_owned(),
+                kind: plan.root_kind,
+                removed: true,
+                removed_children,
+                detached_children,
+                effects,
+            }))
+        }
     }
-    let _lock = crate::locking::writer_lock(ctx)?;
-    let plan = build_rm_plan(ctx, &cfg, target, recursive, force, false)?;
-    let effects = execute_plan(ctx, &plan, force)?;
-    let (removed_children, detached_children) = summaries(&plan, &effects);
-    Ok(RemovalOutcome::Done(RemovalResult {
-        path: plan.root_key.to_string_lossy().into_owned(),
-        kind: plan.root_kind.clone(),
-        removed: true,
-        removed_children,
-        detached_children,
-        effects,
-    }))
 }
 
 pub fn worktree_remove(
@@ -1002,22 +922,21 @@ pub fn worktree_remove(
     dry_run: bool,
 ) -> WsResult<RemovalOutcome> {
     let cfg = load_config(ctx)?;
-    if dry_run {
-        let plan = build_rm_plan(ctx, &cfg, target, false, force, true)?;
-        return Ok(RemovalOutcome::Preview(preview_of(&plan)));
+    let build = || build_rm_plan(ctx, &cfg, target, false, force, true);
+    match run_plan(ctx, dry_run, force, build)? {
+        RanPlan::Preview(plan) => Ok(RemovalOutcome::Preview(preview_of(&plan))),
+        RanPlan::Done(plan, effects) => {
+            let (removed_children, detached_children) = summaries(&plan, &effects);
+            Ok(RemovalOutcome::Done(RemovalResult {
+                path: plan.root_key.to_string_lossy().into_owned(),
+                kind: plan.root_kind,
+                removed: true,
+                removed_children,
+                detached_children,
+                effects,
+            }))
+        }
     }
-    let _lock = crate::locking::writer_lock(ctx)?;
-    let plan = build_rm_plan(ctx, &cfg, target, false, force, true)?;
-    let effects = execute_plan(ctx, &plan, force)?;
-    let (removed_children, detached_children) = summaries(&plan, &effects);
-    Ok(RemovalOutcome::Done(RemovalResult {
-        path: plan.root_key.to_string_lossy().into_owned(),
-        kind: plan.root_kind.clone(),
-        removed: true,
-        removed_children,
-        detached_children,
-        effects,
-    }))
 }
 
 // ---------------------------------------------------------------------------
@@ -1182,7 +1101,7 @@ fn build_child_plan(
         return Ok(Plan {
             cfg: cfg.clone(),
             root_key: selected.entry.entry.clone(),
-            root_kind: child_before.kind.clone(),
+            root_kind: child_before.kind,
             nodes: Vec::new(),
             authorizer: Some(authorizer),
             child_delete: false,
@@ -1206,7 +1125,7 @@ fn build_child_plan(
         let plan = Plan {
             cfg: cfg.clone(),
             root_key: entry_key,
-            root_kind: child_before.kind.clone(),
+            root_kind: child_before.kind,
             nodes: ordered,
             authorizer: Some(authorizer),
             child_delete: true,
@@ -1228,7 +1147,7 @@ fn build_child_plan(
         Ok(Plan {
             cfg: cfg.clone(),
             root_key: entry_key,
-            root_kind: child_before.kind.clone(),
+            root_kind: child_before.kind,
             nodes: Vec::new(),
             authorizer: Some({
                 let mut a = authorizer;
@@ -1251,25 +1170,24 @@ pub fn child_remove(
     dry_run: bool,
 ) -> WsResult<ChildRmOutcome> {
     let cfg = load_config(ctx)?;
-    if dry_run {
-        let plan = build_child_plan(ctx, &cfg, parent_target, reference, delete, force)?;
-        return Ok(ChildRmOutcome::Preview(preview_of(&plan)));
+    let build = || build_child_plan(ctx, &cfg, parent_target, reference, delete, force);
+    match run_plan(ctx, dry_run, force, build)? {
+        RanPlan::Preview(plan) => Ok(ChildRmOutcome::Preview(preview_of(&plan))),
+        // Detach-only plans have no nodes; execute_plan handles the authorizer.
+        RanPlan::Done(plan, effects) => {
+            let deleted = delete && !plan.nodes.is_empty();
+            Ok(ChildRmOutcome::Done(ChildRmResult {
+                child: plan.child_before.clone().unwrap_or(Child {
+                    name: String::new(),
+                    path: String::new(),
+                    raw_path: String::new(),
+                    owned: false,
+                    kind: Kind::Missing,
+                    missing: true,
+                }),
+                deleted,
+                effects,
+            }))
+        }
     }
-    let _lock = crate::locking::writer_lock(ctx)?;
-    let plan = build_child_plan(ctx, &cfg, parent_target, reference, delete, force)?;
-    let deleted = delete && !plan.nodes.is_empty();
-    // Detach-only plans have no nodes; execute_plan handles the authorizer.
-    let effects = execute_plan(ctx, &plan, force)?;
-    Ok(ChildRmOutcome::Done(ChildRmResult {
-        child: plan.child_before.clone().unwrap_or(Child {
-            name: String::new(),
-            path: String::new(),
-            raw_path: String::new(),
-            owned: false,
-            kind: "missing".to_string(),
-            missing: true,
-        }),
-        deleted,
-        effects,
-    }))
 }

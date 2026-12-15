@@ -1,5 +1,52 @@
 use serde::{Serialize, Serializer};
 
+/// What a directory is, as the core sees it. Serializes to the stable
+/// lowercase spellings used in JSON, Nushell records, and Lua matching;
+/// the string form is a serialization edge only — core logic compares
+/// the enum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    Default,
+    Repo,
+    Worktree,
+    Missing,
+    Symlink,
+}
+
+impl Kind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Kind::Default => "default",
+            Kind::Repo => "repo",
+            Kind::Worktree => "worktree",
+            Kind::Missing => "missing",
+            Kind::Symlink => "symlink",
+        }
+    }
+
+    pub fn parse(s: &str) -> Kind {
+        match s {
+            "repo" => Kind::Repo,
+            "worktree" => Kind::Worktree,
+            "missing" => Kind::Missing,
+            "symlink" => Kind::Symlink,
+            _ => Kind::Default,
+        }
+    }
+
+    /// A real Git checkout (main repo or linked worktree).
+    pub fn is_checkout(&self) -> bool {
+        matches!(self, Kind::Repo | Kind::Worktree)
+    }
+}
+
+impl std::fmt::Display for Kind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// A discovered or explicitly selected workspace directory.
 ///
 /// `entry` is the absolute selected spelling (a group alias keeps its name);
@@ -10,7 +57,7 @@ pub struct Workspace {
     pub entry: String,
     pub path: String,
     pub group: Option<String>,
-    pub kind: String,
+    pub kind: Kind,
     #[serde(serialize_with = "serialize_modified")]
     pub modified: Option<time::OffsetDateTime>,
     /// Registered children; `None` when the manifest is malformed
@@ -38,7 +85,7 @@ pub struct Child {
     pub path: String,
     pub raw_path: String,
     pub owned: bool,
-    pub kind: String,
+    pub kind: Kind,
     pub missing: bool,
 }
 
@@ -48,7 +95,7 @@ pub struct StatusRow {
     pub role: String,
     pub name: String,
     pub path: String,
-    pub kind: String,
+    pub kind: Kind,
     pub owned: bool,
     pub missing: bool,
     pub branch: Option<String>,
@@ -112,7 +159,7 @@ pub struct Preview {
 #[derive(Debug, Clone, Serialize)]
 pub struct RemovalResult {
     pub path: String,
-    pub kind: String,
+    pub kind: Kind,
     pub removed: bool,
     pub removed_children: Vec<String>,
     pub detached_children: Vec<String>,
@@ -140,4 +187,30 @@ pub enum RemovalOutcome {
 pub enum ChildRmOutcome {
     Preview(Preview),
     Done(ChildRmResult),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kind_spellings_roundtrip() {
+        for (kind, spelling) in [
+            (Kind::Default, "default"),
+            (Kind::Repo, "repo"),
+            (Kind::Worktree, "worktree"),
+            (Kind::Missing, "missing"),
+            (Kind::Symlink, "symlink"),
+        ] {
+            assert_eq!(kind.as_str(), spelling);
+            assert_eq!(Kind::parse(spelling), kind);
+            assert_eq!(
+                serde_json::to_value(kind).unwrap(),
+                serde_json::json!(spelling)
+            );
+        }
+        assert_eq!(Kind::parse("bogus"), Kind::Default);
+        assert!(Kind::Repo.is_checkout());
+        assert!(!Kind::Default.is_checkout());
+    }
 }

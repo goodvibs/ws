@@ -291,7 +291,11 @@ pub const COMMANDS: &[CommandSpec] = &[
         output: OutputKind::Any,
         cli: true,
         json: true,
-        positionals: &[pos("target", false, TARGET_DESC)],
+        positionals: &[pos(
+            "target",
+            true,
+            "Workspace target (required; name it explicitly)",
+        )],
         flags: &[
             flag("recursive", Some('r'), false, "", "Remove owned children before the workspace", true),
             flag("force", Some('f'), false, "", "Force removal of dirty worktrees or git repositories", true),
@@ -327,17 +331,17 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "rex",
         nu_name: "",
-        description: "",
+        description: "Manage the optional Rex integration link",
         arg_usage: "setup|status|unlink",
-        note: None,
+        note: Some("      --force is only accepted by 'setup'."),
         usage_flags_override: None,
         output: OutputKind::Any,
         cli: true,
         json: true,
         positionals: &[],
         flags: &[
-            flag("config", None, true, "PATH", "", false),
-            flag("force", None, false, "", "", false),
+            flag("config", None, true, "PATH", "Rex entry file path", false),
+            flag("force", None, false, "", "Replace a foreign file or link (setup only)", false),
         ],
     },
     CommandSpec {
@@ -384,6 +388,106 @@ pub fn usage_text() -> String {
     out
 }
 
+/// Per-command help text, generated from the same inventory as usage.
+/// Group names (`child`, `worktree`) list their subcommands.
+pub fn help_text(name: &str) -> Option<String> {
+    if matches!(name, "child" | "worktree") {
+        let mut out = format!("ws {name}\n\nUSAGE\n");
+        for c in COMMANDS
+            .iter()
+            .filter(|c| c.cli && c.name.starts_with(&format!("{name} ")))
+        {
+            out.push_str(&c.usage_line());
+            out.push('\n');
+        }
+        return Some(out.trim_end().to_string());
+    }
+    let spec = find(name)?;
+    let mut out = if spec.description.is_empty() {
+        format!("ws {}\n", spec.name)
+    } else {
+        format!("ws {} — {}\n", spec.name, spec.description)
+    };
+    out.push_str("\nUSAGE\n");
+    out.push_str(&spec.usage_line());
+    out.push('\n');
+    if !spec.positionals.is_empty() {
+        out.push_str("\nARGUMENTS\n");
+        for p in spec.positionals {
+            let shown = if p.required {
+                p.name.to_uppercase()
+            } else {
+                format!("[{}]", p.name.to_uppercase())
+            };
+            out.push_str(&format!("  {shown}  {}\n", p.description));
+        }
+    }
+    let mut option_lines: Vec<String> = spec
+        .flags
+        .iter()
+        .map(|f| {
+            let short = f.short.map(|c| format!("/-{c}")).unwrap_or_default();
+            let value = if f.takes_value {
+                format!(" {}", f.value_name)
+            } else {
+                String::new()
+            };
+            format!("  --{}{}{}  {}", f.long, short, value, f.description)
+        })
+        .collect();
+    if spec.json {
+        option_lines.push("  --json  Emit one JSON value on stdout".to_string());
+    }
+    if !option_lines.is_empty() {
+        out.push_str("\nOPTIONS\n");
+        out.push_str(&option_lines.join("\n"));
+        out.push('\n');
+    }
+    Some(out.trim_end().to_string())
+}
+
+fn edit_distance(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut cur = vec![0; b.len() + 1];
+    for i in 1..=a.len() {
+        cur[0] = i;
+        for j in 1..=b.len() {
+            let cost = if a[i - 1] == b[j - 1] { 0 } else { 1 };
+            cur[j] = (prev[j] + 1).min(cur[j - 1] + 1).min(prev[j - 1] + cost);
+        }
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    prev[b.len()]
+}
+
+/// Closest candidate to `input`, if within a small edit distance or a
+/// prefix of the candidate (minimum two characters).
+pub fn suggest_from<'a>(input: &str, candidates: &[&'a str]) -> Option<&'a str> {
+    if input.len() < 2 {
+        return None;
+    }
+    let mut best: Option<(&str, usize)> = None;
+    for &cand in candidates {
+        let d = edit_distance(input, cand);
+        let qualifies = d <= 2 || cand.starts_with(input);
+        if qualifies && best.is_none_or(|(_, bd)| d < bd) {
+            best = Some((cand, d));
+        }
+    }
+    best.map(|(c, _)| c)
+}
+
+/// Suggestion for a mistyped top-level CLI command.
+pub fn suggest_command(input: &str) -> Option<&'static str> {
+    const NAMES: &[&str] = &[
+        "list", "info", "path", "create", "child", "worktree", "rm", "status", "doctor", "rex",
+        "help",
+    ];
+    suggest_from(input, NAMES)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -408,6 +512,7 @@ USAGE:
   ws status [TARGET] [--json]
   ws doctor [--json]
   ws rex setup|status|unlink [--config PATH] [--force] [--json]
+      --force is only accepted by 'setup'.
   ws help";
         assert_eq!(usage_text(), expected);
     }
@@ -427,5 +532,42 @@ USAGE:
                 assert!(find_nu(c.nu_name).is_some());
             }
         }
+    }
+
+    #[test]
+    fn help_text_renders_from_the_inventory() {
+        assert_eq!(
+            help_text("list").unwrap(),
+            "ws list — List discovered workspaces\n\
+             \n\
+             USAGE\n\
+             \x20 ws list [--group/-g GROUP] [--kind/-k KIND] [--json]\n\
+             \n\
+             OPTIONS\n\
+             \x20 --group/-g GROUP  Filter by configured group name\n\
+             \x20 --kind/-k KIND  Filter by kind (default, repo, worktree)\n\
+             \x20 --json  Emit one JSON value on stdout"
+        );
+        let wt = help_text("worktree").unwrap();
+        assert!(wt.contains("ws worktree add") && wt.contains("ws worktree rm"));
+        let child = help_text("child").unwrap();
+        assert!(child.contains("ws child add") && child.contains("ws child rm"));
+        for c in COMMANDS.iter().filter(|c| c.cli) {
+            assert!(help_text(c.name).is_some(), "help for {}", c.name);
+        }
+        assert!(help_text("frobnicate").is_none());
+        // rm spells out the required target and the consumption note.
+        let rm = help_text("rm").unwrap();
+        assert!(rm.contains("TARGET  Workspace target (required; name it explicitly)"));
+        assert!(rm.contains("consumes its ordinary contents"));
+    }
+
+    #[test]
+    fn command_suggestions() {
+        assert_eq!(suggest_command("lst"), Some("list"));
+        assert_eq!(suggest_command("worktre"), Some("worktree"));
+        assert_eq!(suggest_command("frobnicate"), None);
+        assert_eq!(suggest_from("ad", &["add", "rm"]), Some("add"));
+        assert_eq!(suggest_from("x", &["add"]), None);
     }
 }

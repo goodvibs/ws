@@ -104,6 +104,9 @@ fn named_switch(call: &EvaluatedCall, name: &str) -> bool {
     }
 }
 
+/// Render a domain error as a Nu labeled error: the stable `code` stays
+/// machine-readable, and the structured details ride along as JSON in
+/// the help text (the same rendering the CLI diagnostic and Lua use).
 fn labeled(e: WsError) -> LabeledError {
     let help = if matches!(e.details, ws_core::error::Details::Empty) {
         None
@@ -177,7 +180,7 @@ fn workspace_value(w: &Workspace, span: Span) -> Value {
     rec.push("entry", Value::string(w.entry.clone(), span));
     rec.push("path", Value::string(w.path.clone(), span));
     rec.push("group", string_or_nothing(&w.group));
-    rec.push("kind", Value::string(w.kind.clone(), span));
+    rec.push("kind", Value::string(w.kind.as_str(), span));
     rec.push("modified", modified);
     rec.push("children", children);
     rec.push("manifest_error", string_or_nothing(&w.manifest_error));
@@ -535,7 +538,10 @@ ws_command!(
         let kind = positional_string(call, 0).unwrap_or_default();
         let items: Vec<String> = match kind.as_str() {
             "groups" => group_completions(&ctx),
-            "kinds" => vec!["default".into(), "repo".into(), "worktree".into()],
+            "kinds" => ws_core::ops::KINDS
+                .iter()
+                .map(|k| (*k).to_string())
+                .collect(),
             _ => target_completions(&ctx),
         };
         to_value(&items, call.head)

@@ -12,6 +12,9 @@ pub const ENV_KEYS: &[&str] = &[
     "XDG_STATE_HOME",
     "XDG_DATA_HOME",
     "PATH",
+    "REX_CONFIG",
+    "WS_REX_LUA",
+    "WS_REX_HELPER",
 ];
 
 /// The logical caller context for one operation. Adapters build it per call
@@ -30,10 +33,6 @@ pub struct Context {
 }
 
 impl Context {
-    pub fn from_env_map(cwd: PathBuf, env: HashMap<String, String>) -> Self {
-        Self::from_env_pairs(cwd, env)
-    }
-
     /// The single constructor: adapters supply cwd plus collected env pairs
     /// (typically exactly [`ENV_KEYS`]); all selection happens here.
     pub fn from_env_pairs(cwd: PathBuf, env: impl IntoIterator<Item = (String, String)>) -> Self {
@@ -64,7 +63,7 @@ impl Context {
             })
             .collect();
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
-        Self::from_env_map(cwd, env)
+        Self::from_env_pairs(cwd, env)
     }
 
     pub fn with_cwd(&self, cwd: PathBuf) -> Self {

@@ -234,13 +234,86 @@ fn pick_interactive(ctx: &Context) -> WsResult<String> {
     )))
 }
 
+/// The command path for `argv` (`list`, `child add`, `rex`, …) when a
+/// `--help`/`-h` token follows the command path.
+fn help_topic(argv: &[String]) -> Option<String> {
+    let cmd = argv.first()?.as_str();
+    let (topic, consumed) = match cmd {
+        "child" | "worktree" => {
+            let sub = argv.get(1).map(|s| s.as_str()).unwrap_or("");
+            if matches!(sub, "add" | "rm") {
+                (format!("{cmd} {sub}"), 2)
+            } else {
+                (cmd.to_string(), 1)
+            }
+        }
+        "rex" => {
+            let sub = argv.get(1).map(|s| s.as_str()).unwrap_or("");
+            if matches!(sub, "setup" | "status" | "unlink") {
+                ("rex".to_string(), 2)
+            } else {
+                ("rex".to_string(), 1)
+            }
+        }
+        _ => (cmd.to_string(), 1),
+    };
+    if argv[consumed..].iter().any(|a| a == "--help" || a == "-h") {
+        Some(topic)
+    } else {
+        None
+    }
+}
+
+fn run_help_topic(args: &[String], json_requested: bool) -> Result<i32, (WsError, bool)> {
+    let err = |e: WsError| (e, json_requested);
+    let Some(first) = args.first().map(|s| s.as_str()) else {
+        println!("{}", usage());
+        return Ok(0);
+    };
+    let topic = if matches!(first, "child" | "worktree") {
+        match args.get(1).map(|s| s.as_str()) {
+            Some(sub @ ("add" | "rm")) => format!("{first} {sub}"),
+            _ => first.to_string(),
+        }
+    } else {
+        first.to_string()
+    };
+    match ws_core::command_spec::help_text(&topic) {
+        Some(text) => {
+            println!("{text}");
+            Ok(0)
+        }
+        None => {
+            let suggestion = ws_core::command_spec::suggest_command(&topic)
+                .map(|s| format!("\ndid you mean '{s}'?\n"))
+                .unwrap_or_default();
+            Err(err(WsError::usage(format!(
+                "unknown help topic: {topic}\n{suggestion}\n{}",
+                usage()
+            ))))
+        }
+    }
+}
+
 fn run() -> Result<i32, (WsError, bool)> {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let json_requested = argv.iter().any(|a| a == "--json");
     let ctx = Context::from_process_env();
     let err = |e: WsError| (e, json_requested);
-    if argv.is_empty() || matches!(argv[0].as_str(), "help" | "-h" | "--help") {
+    if argv.is_empty() || matches!(argv[0].as_str(), "-h" | "--help") {
         println!("{}", usage());
+        return Ok(0);
+    }
+    if argv[0] == "help" {
+        return run_help_topic(&argv[1..], json_requested);
+    }
+    // Per-command help: `ws <cmd> --help` prints generated help, exit 0,
+    // before any dispatch or argument parsing.
+    if let Some(topic) = help_topic(&argv) {
+        println!(
+            "{}",
+            ws_core::command_spec::help_text(&topic).unwrap_or_else(usage)
+        );
         return Ok(0);
     }
     let cmd = argv[0].clone();
@@ -415,8 +488,11 @@ fn run() -> Result<i32, (WsError, bool)> {
             return rex::run(&ctx, rest, json_requested);
         }
         other => {
+            let suggestion = ws_core::command_spec::suggest_command(other)
+                .map(|s| format!("\ndid you mean '{s}'?\n"))
+                .unwrap_or_default();
             return Err(err(WsError::usage(format!(
-                "unknown command: {other}\n\n{}",
+                "unknown command: {other}\n{suggestion}\n{}",
                 usage()
             ))));
         }
@@ -465,9 +541,12 @@ fn run_child(ctx: &Context, rest: &[String], json_requested: bool) -> Result<i32
             }
         }
         other => {
+            let suggestion = ws_core::command_spec::suggest_from(other, &["add", "rm"])
+                .map(|s| format!(" (did you mean '{s}'?)"))
+                .unwrap_or_default();
             return Err(err(WsError::usage(format!(
-                "unknown child command: {other}"
-            ))))
+                "unknown child command: {other}{suggestion}"
+            ))));
         }
     }
     Ok(0)
@@ -515,9 +594,12 @@ fn run_worktree(
             }
         }
         other => {
+            let suggestion = ws_core::command_spec::suggest_from(other, &["add", "rm"])
+                .map(|s| format!(" (did you mean '{s}'?)"))
+                .unwrap_or_default();
             return Err(err(WsError::usage(format!(
-                "unknown worktree command: {other}"
-            ))))
+                "unknown worktree command: {other}{suggestion}"
+            ))));
         }
     }
     Ok(0)
@@ -672,8 +754,12 @@ mod rex {
             )));
         };
         if !matches!(sub.as_str(), "setup" | "status" | "unlink") {
+            let suggestion =
+                ws_core::command_spec::suggest_from(sub, &["setup", "status", "unlink"])
+                    .map(|s| format!(" (did you mean '{s}'?)"))
+                    .unwrap_or_default();
             return Err(err(WsError::usage(format!(
-                "unknown rex command: {sub} (expected setup, status, or unlink)"
+                "unknown rex command: {sub} (expected setup, status, or unlink){suggestion}"
             ))));
         }
         let p = parse_args(&rest[1..], &spec_for("rex")).map_err(err)?;
@@ -927,7 +1013,7 @@ fn main() -> ExitCode {
             } else {
                 eprintln!("{}", e.message);
             }
-            ExitCode::from(if e.code == "usage" { 2 } else { 1 })
+            ExitCode::from(if e.is_usage() { 2 } else { 1 })
         }
     }
 }

@@ -2,7 +2,7 @@
 //! record construction. Selection keeps the picked `entry` spelling separate
 //! from the canonical `path` it resolves to.
 
-use crate::config::Config;
+use crate::config::{load_config, Config};
 use crate::context::Context;
 use crate::error::{Candidate, WsError, WsResult};
 use crate::manifest;
@@ -44,12 +44,7 @@ pub fn entries(ctx: &Context, cfg: &Config, group: Option<&str>) -> WsResult<Vec
     let _ = ctx;
     if let Some(g) = group {
         if cfg.group_root(g).is_none() {
-            let available = cfg.group_names().join(", ");
-            return Err(WsError::with_details(
-                "not_found",
-                format!("unknown group '{g}' (available: {available})"),
-                crate::error::Details::Json(serde_json::json!({ "available": cfg.group_names() })),
-            ));
+            return Err(WsError::unknown_group(g, cfg.group_names()));
         }
     }
     let mut out: Vec<Entry> = Vec::new();
@@ -303,6 +298,25 @@ pub fn select_target(
     )
 }
 
+/// Load the config and resolve a target in one step — the single entry
+/// operations use instead of pairing `load_config` with `select_target`
+/// at every call site.
+pub fn resolve_target(
+    ctx: &Context,
+    target: Option<&str>,
+    allow_dangling: bool,
+) -> WsResult<(Config, SelectedTarget)> {
+    let cfg = load_config(ctx)?;
+    let sel = select_target(ctx, &cfg, target, allow_dangling)?;
+    Ok((cfg, sel))
+}
+
+/// Resolve a target all the way to its workspace record.
+pub fn resolve_workspace(ctx: &Context, target: Option<&str>) -> WsResult<Workspace> {
+    let (cfg, sel) = resolve_target(ctx, target, false)?;
+    make_record(ctx, &cfg, &sel.entry, sel.group.clone(), true)
+}
+
 pub fn modified_of(dir: &Path) -> Option<time::OffsetDateTime> {
     use std::time::UNIX_EPOCH;
     let st = std::fs::metadata(dir).ok()?.modified().ok()?;
@@ -331,7 +345,7 @@ pub fn make_record(
     })?;
     let name = paths::base_name(entry)?;
     let group = group_hint.or_else(|| infer_group(entry, cfg));
-    let kind = manifest::detect_kind(&canonical);
+    let kind = crate::git::detect_kind(&canonical);
     let (children, manifest_error) = match manifest::read_manifest(&canonical) {
         Ok(Some(data)) => {
             let mut recs = Vec::new();
@@ -360,4 +374,116 @@ pub fn make_record(
         children,
         manifest_error,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    struct Fixture {
+        root: PathBuf,
+        ga: PathBuf,
+        case: PathBuf,
+        ctx: Context,
+    }
+
+    fn fixture() -> Fixture {
+        let n = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let root = std::fs::canonicalize(
+            std::env::temp_dir().join(format!("ws-discovery-test-{}-{n}", std::process::id())),
+        )
+        .unwrap_or_else(|_| {
+            let dir =
+                std::env::temp_dir().join(format!("ws-discovery-test-{}-{n}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::canonicalize(&dir).unwrap()
+        });
+        let home = root.join("home");
+        let ga = root.join("ga");
+        let gb = root.join("gb");
+        let case = root.join("case");
+        for d in [
+            &home,
+            &ga,
+            &gb,
+            &case,
+            &ga.join("shared"),
+            &gb.join("shared"),
+            &case.join("rel"),
+        ] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let cfg_dir = home.join(".config").join("ws");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        std::fs::write(
+            cfg_dir.join("config.toml"),
+            format!(
+                "[groups]\nga = \"{}\"\ngb = \"{}\"\n",
+                ga.display(),
+                gb.display()
+            ),
+        )
+        .unwrap();
+        let ctx = Context::from_env_pairs(
+            case.clone(),
+            [("HOME".to_string(), home.to_string_lossy().into_owned())],
+        );
+        Fixture {
+            root,
+            ga,
+            case,
+            ctx,
+        }
+    }
+
+    #[test]
+    fn bare_name_ambiguous_across_groups() {
+        let f = fixture();
+        let err = resolve_target(&f.ctx, Some("shared"), false).unwrap_err();
+        assert_eq!(err.code, "ambiguous");
+        let _ = std::fs::remove_dir_all(&f.root);
+    }
+
+    #[test]
+    fn qualified_group_name_resolves() {
+        let f = fixture();
+        let (_, sel) = resolve_target(&f.ctx, Some("ga/shared"), false).unwrap();
+        assert_eq!(sel.entry, f.ga.join("shared"));
+        assert_eq!(sel.group.as_deref(), Some("ga"));
+        let _ = std::fs::remove_dir_all(&f.root);
+    }
+
+    #[test]
+    fn explicit_and_relative_paths_resolve() {
+        let f = fixture();
+        let abs = f.ga.join("shared");
+        let (_, sel) = resolve_target(&f.ctx, Some(abs.to_str().unwrap()), false).unwrap();
+        assert_eq!(sel.entry, abs);
+        let (_, sel) = resolve_target(&f.ctx, Some("./rel"), false).unwrap();
+        assert_eq!(sel.entry, f.case.join("rel"));
+        let _ = std::fs::remove_dir_all(&f.root);
+    }
+
+    #[test]
+    fn resolve_workspace_builds_record() {
+        let f = fixture();
+        let rec = resolve_workspace(&f.ctx, Some("ga/shared")).unwrap();
+        assert_eq!(rec.name, "shared");
+        assert_eq!(rec.kind.as_str(), "default");
+        let _ = std::fs::remove_dir_all(&f.root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_symlink_requires_allow_dangling() {
+        let f = fixture();
+        std::os::unix::fs::symlink(f.ga.join("absent-target"), f.ga.join("dangling")).unwrap();
+        let (_, sel) = resolve_target(&f.ctx, Some("ga/dangling"), true).unwrap();
+        assert!(sel.canonical.is_none());
+        assert!(resolve_target(&f.ctx, Some("ga/dangling"), false).is_err());
+        let _ = std::fs::remove_dir_all(&f.root);
+    }
 }

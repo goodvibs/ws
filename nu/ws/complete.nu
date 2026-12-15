@@ -9,5 +9,5 @@ export def complete-groups []: nothing -> list<string> {
 }
 
 export def complete-kinds []: nothing -> list<string> {
-    ['default' 'repo' 'worktree']
+    try { ws-core-complete kinds } catch { [] }
 }

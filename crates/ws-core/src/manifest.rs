@@ -4,7 +4,7 @@
 use crate::context::Context;
 use crate::error::{Candidate, WsError, WsResult};
 use crate::paths;
-use crate::types::Child;
+use crate::types::{Child, Kind};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use toml_edit::{Array, ArrayOfTables, DocumentMut, InlineTable, Item, Table, Value};
@@ -33,20 +33,6 @@ pub struct ChildEntry {
 
 pub fn manifest_path(parent: &Path) -> PathBuf {
     parent.join(MANIFEST_NAME)
-}
-
-pub fn detect_kind(dir: &Path) -> String {
-    let md = match std::fs::metadata(dir) {
-        Ok(m) if m.is_dir() => m,
-        _ => return "missing".to_string(),
-    };
-    let _ = md;
-    let dotgit = dir.join(".git");
-    match std::fs::metadata(&dotgit) {
-        Ok(m) if m.is_dir() => "repo".to_string(),
-        Ok(m) if m.is_file() => "worktree".to_string(),
-        _ => "default".to_string(),
-    }
 }
 
 fn entry_type(p: &Path) -> Option<&'static str> {
@@ -211,8 +197,8 @@ pub fn child_record(
 ) -> WsResult<ChildEntry> {
     let entry = child_entry_path(parent_canonical, home, raw_path);
     let resolved = std::fs::canonicalize(&entry).unwrap_or_else(|_| entry.clone());
-    let kind = detect_kind(&resolved);
-    let missing = kind == "missing";
+    let kind = crate::git::detect_kind(&resolved);
+    let missing = kind == Kind::Missing;
     let name = if missing {
         entry
             .file_name()
@@ -449,13 +435,13 @@ fn with_children<R>(
 }
 
 /// Append a new child registration `{path, owned}`.
-pub fn doc_add_entry(doc: &mut DocumentMut, raw_path: &str, owned: bool) {
+fn doc_add_entry(doc: &mut DocumentMut, raw_path: &str, owned: bool) {
     let _ = with_children(doc, true, |c| c.push_entry(raw_path, owned));
 }
 
 /// Update only the `owned` flag of registration `idx`, preserving its
 /// original spelling and any other fields.
-pub fn doc_set_owned(doc: &mut DocumentMut, idx: usize, owned: bool) {
+fn doc_set_owned(doc: &mut DocumentMut, idx: usize, owned: bool) {
     let _ = with_children(doc, false, |c| c.set_owned(idx, owned));
 }
 
@@ -505,8 +491,42 @@ pub fn registration_for(
     }
 }
 
+/// Registrations in the manifest at `parent` resolving to `target`,
+/// reading and parsing the manifest as one step for the caller.
+pub fn matching_registrations(
+    parent: &Path,
+    home: &Path,
+    target: &Path,
+) -> WsResult<Vec<Registration>> {
+    Ok(matching_registrations_snapshot(parent, home, target)?.1)
+}
+
+/// Like [`matching_registrations`], also returning the exact manifest
+/// snapshot the matching was based on, for a later checked edit.
+pub fn matching_registrations_snapshot(
+    parent: &Path,
+    home: &Path,
+    target: &Path,
+) -> WsResult<(Option<String>, Vec<Registration>)> {
+    let content = read_manifest_content(parent)?;
+    let entries = match &content {
+        Some(text) => parse_manifest(text, &manifest_path(parent))?,
+        None => Vec::new(),
+    };
+    Ok((
+        content,
+        registrations_matching(parent, home, &entries, target),
+    ))
+}
+
+/// Comparable fingerprint of a registration set, for stale checks across
+/// a multi-step operation.
+pub fn registration_signature(regs: &[Registration]) -> Vec<(String, bool)> {
+    regs.iter().map(|r| (r.raw_path.clone(), r.owned)).collect()
+}
+
 /// Indices of registrations whose stored `path` equals `raw_path`.
-pub fn doc_entry_indices(doc: &DocumentMut, raw_path: &str) -> Vec<usize> {
+fn doc_entry_indices(doc: &DocumentMut, raw_path: &str) -> Vec<usize> {
     match parse_doc_entries(doc) {
         Ok(entries) => entries
             .iter()
@@ -520,7 +540,7 @@ pub fn doc_entry_indices(doc: &DocumentMut, raw_path: &str) -> Vec<usize> {
 
 /// Remove registration `idx`; drop the `children` key entirely when the
 /// last registration goes away.
-pub fn doc_remove_entry(doc: &mut DocumentMut, idx: usize) {
+fn doc_remove_entry(doc: &mut DocumentMut, idx: usize) {
     let empty = with_children(doc, false, |c| {
         c.remove(idx);
         c.is_empty()
@@ -548,10 +568,14 @@ static TEMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64
 /// resulting document removes the file instead.
 pub fn update_manifest(
     ctx: &Context,
+    guard: &crate::locking::WriterGuard,
     parent_canonical: &Path,
     expected: &Option<String>,
     mutate: impl FnOnce(&mut DocumentMut) -> WsResult<()>,
 ) -> WsResult<()> {
+    // The guard proves the writer lock is held; the manifest lock taken
+    // here nests inside it.
+    let _ = guard;
     let _lock = manifest_lock(ctx, parent_canonical)?;
     let path = manifest_path(parent_canonical);
     let current = read_manifest_content(parent_canonical)?;
@@ -611,6 +635,148 @@ pub fn update_manifest(
     write_result
 }
 
+fn apply_registration(
+    ctx: &Context,
+    guard: &crate::locking::WriterGuard,
+    parent_canonical: &Path,
+    expected: &Option<String>,
+    match_idx: Option<usize>,
+    raw_string: &str,
+    owned: bool,
+) -> WsResult<()> {
+    let raw = raw_string.to_string();
+    update_manifest(ctx, guard, parent_canonical, expected, |doc| {
+        match match_idx {
+            Some(idx) => doc_set_owned(doc, idx, owned),
+            None => doc_add_entry(doc, &raw, owned),
+        }
+        Ok(())
+    })
+}
+
+/// Register a selected child under a parent manifest as one deep step:
+/// snapshot, parse, prior-registration lookup, ownership validation
+/// (before and on the stored record), then snapshot-checked edit.
+/// Re-registering an existing entry updates only its `owned` flag.
+#[allow(clippy::too_many_arguments)]
+pub fn register_child(
+    ctx: &Context,
+    guard: &crate::locking::WriterGuard,
+    parent_entry: &Path,
+    parent_canonical: &Path,
+    child_entry: &Path,
+    child_canonical: &Path,
+    child_name: &str,
+    owned: bool,
+) -> WsResult<Child> {
+    let content = read_manifest_content(parent_canonical)?;
+    let entries = match &content {
+        Some(text) => parse_manifest(text, &manifest_path(parent_canonical))?,
+        None => Vec::new(),
+    };
+    if owned {
+        let synthetic = Child {
+            name: child_name.to_string(),
+            path: paths::path_to_string(child_canonical)?,
+            raw_path: child_entry.to_string_lossy().into_owned(),
+            owned: true,
+            kind: crate::git::detect_kind(child_canonical),
+            missing: false,
+        };
+        assert_owned(&ctx.home, parent_entry, parent_canonical, &synthetic)?;
+    }
+    let raw_store: PathBuf = if paths::strictly_contains(parent_entry, child_entry) {
+        child_entry
+            .strip_prefix(parent_entry)
+            .unwrap()
+            .to_path_buf()
+    } else {
+        child_entry.to_path_buf()
+    };
+    let raw_string = paths::path_to_string(&raw_store)?;
+    let prior = registration_for(parent_entry, &ctx.home, &entries, child_entry)?;
+    let match_idx = prior.map(|r| r.index);
+    // The record exactly as it will be stored.
+    let result = child_record(parent_entry, &ctx.home, &raw_string, owned)?;
+    if result.child.path != paths::path_to_string(child_canonical)? || result.child.missing {
+        return Err(WsError::invalid_path(format!(
+            "selected entry does not resolve to the requested child: {}",
+            child_entry.display()
+        )));
+    }
+    if owned {
+        assert_owned(&ctx.home, parent_entry, parent_canonical, &result.child)?;
+    }
+    apply_registration(
+        ctx,
+        guard,
+        parent_canonical,
+        &content,
+        match_idx,
+        &raw_string,
+        owned,
+    )?;
+    Ok(result.child)
+}
+
+/// Register a canonical target as an owned child of `parent_canonical`
+/// against a caller-verified manifest snapshot (the final step of
+/// worktree add). An existing registration keeps its stored spelling.
+pub fn register_owned_child(
+    ctx: &Context,
+    guard: &crate::locking::WriterGuard,
+    parent_canonical: &Path,
+    target_canonical: &Path,
+    content: &Option<String>,
+) -> WsResult<Child> {
+    let entries = match content {
+        Some(text) => parse_manifest(text, &manifest_path(parent_canonical))?,
+        None => Vec::new(),
+    };
+    let prior = registration_for(parent_canonical, &ctx.home, &entries, target_canonical)?;
+    let match_idx = prior.map(|r| r.index);
+    let raw_string = match match_idx {
+        Some(idx) => entries[idx].raw_path.clone(),
+        None => match target_canonical.strip_prefix(parent_canonical) {
+            Ok(rel) => paths::path_to_string(rel)?,
+            Err(_) => paths::path_to_string(target_canonical)?,
+        },
+    };
+    let result = child_record(parent_canonical, &ctx.home, &raw_string, true)?;
+    assert_owned(&ctx.home, parent_canonical, parent_canonical, &result.child)?;
+    apply_registration(
+        ctx,
+        guard,
+        parent_canonical,
+        content,
+        match_idx,
+        &raw_string,
+        true,
+    )?;
+    Ok(result.child)
+}
+
+/// Remove the single registration with stored path `raw_path` from the
+/// manifest at `parent_canonical`, snapshot-checked against `expected`.
+pub fn detach_registration(
+    ctx: &Context,
+    guard: &crate::locking::WriterGuard,
+    parent_canonical: &Path,
+    expected: &Option<String>,
+    raw_path: &str,
+) -> WsResult<()> {
+    update_manifest(ctx, guard, parent_canonical, expected, |doc| {
+        let indices = doc_entry_indices(doc, raw_path);
+        if indices.len() != 1 {
+            return Err(WsError::stale(format!(
+                "selected child registration changed: ({raw_path}); no entry detached"
+            )));
+        }
+        doc_remove_entry(doc, indices[0]);
+        Ok(())
+    })
+}
+
 /// Whether a manifest holds nothing but owned `path`/`owned` registrations —
 /// the only shape allowed to ride along invisibly in a worktree removal.
 pub fn is_disposable(content: &str) -> bool {
@@ -650,5 +816,117 @@ fn entries_only_path_owned(doc: &DocumentMut) -> bool {
                 .all(|k| k == "path" || k == "owned")
         }),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_root(label: &str) -> PathBuf {
+        let n = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "ws-manifest-test-{}-{n}-{label}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::canonicalize(&dir).unwrap()
+    }
+
+    fn parse(content: &str) -> WsResult<Vec<RawEntry>> {
+        parse_manifest(content, Path::new(".ws.toml"))
+    }
+
+    #[test]
+    fn parse_array_of_tables_defaults_owned_false() {
+        let entries =
+            parse("[[children]]\npath = \"a\"\nowned = true\n[[children]]\npath = \"/b\"\n")
+                .unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].raw_path, "a");
+        assert!(entries[0].owned);
+        assert_eq!(entries[1].raw_path, "/b");
+        assert!(!entries[1].owned);
+    }
+
+    #[test]
+    fn parse_inline_array() {
+        let entries =
+            parse("children = [{ path = \"a\", owned = true }, { path = \"/b\" }]\n").unwrap();
+        assert_eq!(entries.len(), 2);
+        assert!(entries[0].owned);
+        assert!(!entries[1].owned);
+    }
+
+    #[test]
+    fn parse_rejects_nonboolean_owned() {
+        let err = parse("[[children]]\npath = \"a\"\nowned = \"yes\"\n").unwrap_err();
+        assert_eq!(err.code, "invalid_manifest");
+    }
+
+    #[test]
+    fn parse_rejects_blank_path() {
+        let err = parse("[[children]]\npath = \"  \"\n").unwrap_err();
+        assert_eq!(err.code, "invalid_manifest");
+    }
+
+    #[test]
+    fn registration_for_detects_ambiguity() {
+        let parent = temp_root("ambig");
+        let entries = vec![
+            RawEntry {
+                raw_path: "a".to_string(),
+                owned: false,
+            },
+            RawEntry {
+                raw_path: "a".to_string(),
+                owned: true,
+            },
+        ];
+        let target = child_entry_path(&parent, &parent, "a");
+        let err = registration_for(&parent, &parent, &entries, &target).unwrap_err();
+        assert_eq!(err.code, "ambiguous");
+        let none = registration_for(&parent, &parent, &entries, &parent.join("nope")).unwrap();
+        assert!(none.is_none());
+        let _ = std::fs::remove_dir_all(&parent);
+    }
+
+    #[test]
+    fn disposable_detection() {
+        assert!(is_disposable("[[children]]\npath = \"a\"\nowned = true\n"));
+        assert!(!is_disposable(
+            "[[children]]\npath = \"a\"\nowned = false\n"
+        ));
+        assert!(!is_disposable(
+            "[[children]]\npath = \"a\"\nowned = true\nextra = 1\n"
+        ));
+        assert!(!is_disposable(
+            "title = \"x\"\n[[children]]\npath = \"a\"\nowned = true\n"
+        ));
+        assert!(!is_disposable("not toml [["));
+    }
+
+    #[test]
+    fn assert_owned_accepts_inside_and_rejects_outside() {
+        let root = temp_root("owned");
+        let parent = root.join("parent");
+        std::fs::create_dir_all(parent.join("sub")).unwrap();
+        std::fs::create_dir_all(root.join("outside")).unwrap();
+
+        let inside = child_record(&parent, &root, "sub", true).unwrap().child;
+        assert_owned(&root, &parent, &parent, &inside).unwrap();
+
+        let outside = child_record(&parent, &root, "../outside", true)
+            .unwrap()
+            .child;
+        assert!(assert_owned(&root, &parent, &parent, &outside).is_err());
+
+        let non_owned = child_record(&parent, &root, "sub", false).unwrap().child;
+        assert!(assert_owned(&root, &parent, &parent, &non_owned).is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

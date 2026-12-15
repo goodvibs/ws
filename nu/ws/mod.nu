@@ -172,7 +172,7 @@ export def "child rm" [
 
 # Safely remove a workspace with child and repository guardrails.
 export def rm [
-    target?: string@complete-targets  # Workspace target (defaults to PWD)
+    target: string@complete-targets   # Workspace target (required; name it explicitly)
     --recursive (-r)                  # Remove owned children and detach non-owned references
     --force (-f)                      # Force removal of dirty worktrees or git repositories
     --dry-run                         # Preview the removal without mutating anything

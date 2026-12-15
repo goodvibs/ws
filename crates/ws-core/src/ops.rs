@@ -3,12 +3,14 @@
 
 use crate::config::{inspect_config, load_config};
 use crate::context::Context;
-use crate::discovery::{entries, make_record, select_target, Entry};
+use crate::discovery::{
+    entries, make_record, resolve_target, resolve_workspace, select_target, Entry,
+};
 use crate::error::{WsError, WsResult};
 use crate::git;
 use crate::manifest;
 use crate::paths;
-use crate::types::{Check, Child, StatusRow, Workspace};
+use crate::types::{Check, Child, Kind, StatusRow, Workspace};
 use std::path::{Path, PathBuf};
 
 pub const KINDS: [&str; 3] = ["default", "repo", "worktree"];
@@ -55,7 +57,8 @@ pub fn list_workspaces(
         rows.push(make_record(ctx, &cfg, &e.entry, e.group.clone(), false)?);
     }
     if let Some(k) = kind {
-        rows.retain(|r| r.kind == k);
+        let wanted = Kind::parse(k);
+        rows.retain(|r| r.kind == wanted);
     }
     rows.sort_by(|a, b| {
         a.name
@@ -67,15 +70,12 @@ pub fn list_workspaces(
 }
 
 pub fn info(ctx: &Context, target: Option<&str>) -> WsResult<Workspace> {
-    let cfg = load_config(ctx)?;
-    let sel = select_target(ctx, &cfg, target, false)?;
-    make_record(ctx, &cfg, &sel.entry, sel.group.clone(), true)
+    resolve_workspace(ctx, target)
 }
 
 /// Canonical path for a target (defaults to the caller cwd).
 pub fn resolve_path(ctx: &Context, target: Option<&str>) -> WsResult<PathBuf> {
-    let cfg = load_config(ctx)?;
-    let sel = select_target(ctx, &cfg, target, false)?;
+    let (_, sel) = resolve_target(ctx, target, false)?;
     sel.canonical_required()
 }
 
@@ -94,12 +94,7 @@ pub fn create_workspace(
     }
     let target: PathBuf = if let Some(g) = group {
         let Some(root) = cfg.group_root(g) else {
-            let available = cfg.group_names().join(", ");
-            return Err(WsError::with_details(
-                "not_found",
-                format!("unknown group '{g}' (available: {available})"),
-                crate::error::Details::Json(serde_json::json!({ "available": cfg.group_names() })),
-            ));
+            return Err(WsError::unknown_group(g, cfg.group_names()));
         };
         if !paths::is_direct_name(clean) {
             return Err(WsError::invalid_path(format!(
@@ -143,8 +138,7 @@ pub fn child_add(
     parent: Option<&str>,
     owned: bool,
 ) -> WsResult<Child> {
-    let cfg = load_config(ctx)?;
-    let parent_sel = select_target(ctx, &cfg, parent, false)?;
+    let (cfg, parent_sel) = resolve_target(ctx, parent, false)?;
     let parent_entry = parent_sel.entry.clone();
     let parent_canonical = parent_sel.canonical_required()?;
     let child_sel = select_target(ctx, &cfg, Some(target), false)?;
@@ -156,89 +150,17 @@ pub fn child_add(
             parent_canonical.display()
         )));
     }
-    let content = manifest::read_manifest_content(&parent_canonical)?;
-    let entries = match &content {
-        Some(text) => manifest::parse_manifest(text, &manifest::manifest_path(&parent_canonical))?,
-        None => Vec::new(),
-    };
-    if owned {
-        let synthetic = Child {
-            name: child_sel.name.clone(),
-            path: paths::path_to_string(&child_canonical)?,
-            raw_path: child_entry.to_string_lossy().into_owned(),
-            owned: true,
-            kind: manifest::detect_kind(&child_canonical),
-            missing: false,
-        };
-        manifest::assert_owned(&ctx.home, &parent_entry, &parent_canonical, &synthetic)?;
-    }
-    let raw_store = if paths::strictly_contains(&parent_entry, &child_entry) {
-        child_entry
-            .strip_prefix(&parent_entry)
-            .unwrap()
-            .to_path_buf()
-    } else {
-        child_entry.clone()
-    };
-    let raw_string = paths::path_to_string(&raw_store)?;
-    let prior = manifest::registration_for(&parent_entry, &ctx.home, &entries, &child_entry)?;
-    let match_idx = prior.map(|r| r.index);
-    // The record exactly as it will be stored.
-    let result = manifest::child_record(&parent_entry, &ctx.home, &raw_string, owned)?;
-    if result.child.path != paths::path_to_string(&child_canonical)? || result.child.missing {
-        return Err(WsError::invalid_path(format!(
-            "selected entry does not resolve to the requested child: {}",
-            child_entry.display()
-        )));
-    }
-    if owned {
-        manifest::assert_owned(&ctx.home, &parent_entry, &parent_canonical, &result.child)?;
-    }
-    let raw_clone = raw_string.clone();
-    manifest::update_manifest(ctx, &parent_canonical, &content, |doc| {
-        match match_idx {
-            Some(idx) => manifest::doc_set_owned(doc, idx, owned),
-            None => manifest::doc_add_entry(doc, &raw_clone, owned),
-        }
-        Ok(())
-    })?;
-    Ok(result.child)
-}
-
-/// Register `target` as an owned child of `parent_canonical` (used as the
-/// final step of worktree add). `content` is the manifest snapshot the
-/// caller just verified.
-pub fn register_owned_child(
-    ctx: &Context,
-    parent_canonical: &Path,
-    target_canonical: &Path,
-    content: &Option<String>,
-) -> WsResult<Child> {
-    let entries = match content {
-        Some(text) => manifest::parse_manifest(text, &manifest::manifest_path(parent_canonical))?,
-        None => Vec::new(),
-    };
-    let prior =
-        manifest::registration_for(parent_canonical, &ctx.home, &entries, target_canonical)?;
-    let match_idx = prior.map(|r| r.index);
-    let raw_string = match match_idx {
-        Some(idx) => entries[idx].raw_path.clone(),
-        None => match target_canonical.strip_prefix(parent_canonical) {
-            Ok(rel) => paths::path_to_string(rel)?,
-            Err(_) => paths::path_to_string(target_canonical)?,
-        },
-    };
-    let result = manifest::child_record(parent_canonical, &ctx.home, &raw_string, true)?;
-    manifest::assert_owned(&ctx.home, parent_canonical, parent_canonical, &result.child)?;
-    let raw_clone = raw_string.clone();
-    manifest::update_manifest(ctx, parent_canonical, content, |doc| {
-        match match_idx {
-            Some(idx) => manifest::doc_set_owned(doc, idx, true),
-            None => manifest::doc_add_entry(doc, &raw_clone, true),
-        }
-        Ok(())
-    })?;
-    Ok(result.child)
+    let guard = crate::locking::acquire_writer(ctx)?;
+    manifest::register_child(
+        ctx,
+        &guard,
+        &parent_entry,
+        &parent_canonical,
+        &child_entry,
+        &child_canonical,
+        &child_sel.name,
+        owned,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -253,8 +175,8 @@ struct GitStatus {
     error: Option<String>,
 }
 
-fn git_status(dir: &Path, kind: &str) -> GitStatus {
-    if kind != "repo" && kind != "worktree" {
+fn git_status(dir: &Path, kind: Kind) -> GitStatus {
+    if !kind.is_checkout() {
         return GitStatus {
             branch: None,
             dirty: Some(false),
@@ -321,22 +243,10 @@ fn git_status(dir: &Path, kind: &str) -> GitStatus {
 
 fn status_row(role: &str, rec: &Workspace, child: Option<&Child>) -> StatusRow {
     let (name, path, kind, owned, missing) = match child {
-        Some(c) => (
-            c.name.clone(),
-            c.path.clone(),
-            c.kind.clone(),
-            c.owned,
-            c.missing,
-        ),
-        None => (
-            rec.name.clone(),
-            rec.path.clone(),
-            rec.kind.clone(),
-            false,
-            false,
-        ),
+        Some(c) => (c.name.clone(), c.path.clone(), c.kind, c.owned, c.missing),
+        None => (rec.name.clone(), rec.path.clone(), rec.kind, false, false),
     };
-    let gs = git_status(Path::new(&path), &kind);
+    let gs = git_status(Path::new(&path), kind);
     StatusRow {
         role: role.to_string(),
         name,
@@ -354,8 +264,7 @@ fn status_row(role: &str, rec: &Workspace, child: Option<&Child>) -> StatusRow {
 }
 
 pub fn workspace_status(ctx: &Context, target: Option<&str>) -> WsResult<Vec<StatusRow>> {
-    let cfg = load_config(ctx)?;
-    let sel = select_target(ctx, &cfg, target, false)?;
+    let (cfg, sel) = resolve_target(ctx, target, false)?;
     let rec = make_record(ctx, &cfg, &sel.entry, sel.group.clone(), true)?;
     let mut rows = vec![status_row("self", &rec, None)];
     if let Some(children) = &rec.children {
@@ -378,7 +287,7 @@ fn check(name: &str, target: String, ok: bool, message: String) -> Check {
     }
 }
 
-fn git_health_error(dir: &Path, kind: &str) -> Option<String> {
+fn git_health_error(dir: &Path, kind: Kind) -> Option<String> {
     let out = git::run_git_raw(
         Some(dir),
         &["rev-parse".into(), "--is-inside-work-tree".into()],
@@ -390,7 +299,7 @@ fn git_health_error(dir: &Path, kind: &str) -> Option<String> {
     if out.stdout_text().trim() != "true" {
         return Some("not inside a work tree".to_string());
     }
-    if kind != "worktree" {
+    if kind != Kind::Worktree {
         return None;
     }
     let admin = match git::git_path(dir, "--absolute-git-dir") {
@@ -400,22 +309,17 @@ fn git_health_error(dir: &Path, kind: &str) -> Option<String> {
     if !admin.join("commondir").exists() {
         return None;
     }
-    let backlink = admin.join("gitdir");
-    if !backlink.is_file() {
+    if !admin.join("gitdir").is_file() {
         return Some("missing or invalid worktree backlink".to_string());
     }
-    let text = std::fs::read_to_string(&backlink).ok()?;
-    let joined = paths::absolutize_lexical(Path::new(text.trim()), &admin);
-    let resolved = std::fs::canonicalize(&joined).unwrap_or(joined);
-    let expected = dir.join(".git");
-    let expected_resolved = std::fs::canonicalize(&expected).unwrap_or(expected);
-    if resolved != expected_resolved {
-        return Some(format!(
-            "worktree backlink points elsewhere: {}",
-            text.trim()
-        ));
+    match git::verify_worktree_backlink(&admin, dir) {
+        Ok(()) => None,
+        Err(git::BacklinkProblem::Mismatch(text)) => {
+            Some(format!("worktree backlink points elsewhere: {text}"))
+        }
+        // Read failures after the is_file gate reported nothing before.
+        Err(_) => None,
     }
-    None
 }
 
 fn workspace_checks(roots: Vec<PathBuf>, has_git: bool, ctx: &Context) -> Vec<Check> {
@@ -427,14 +331,14 @@ fn workspace_checks(roots: Vec<PathBuf>, has_git: bool, ctx: &Context) -> Vec<Ch
         if !seen.insert(canonical.clone()) {
             continue;
         }
-        let kind = manifest::detect_kind(&canonical);
-        if kind == "missing" {
+        let kind = git::detect_kind(&canonical);
+        if kind == Kind::Missing {
             continue;
         }
-        if has_git && (kind == "worktree" || kind == "repo") {
-            if let Some(issue) = git_health_error(&canonical, &kind) {
+        if has_git && kind.is_checkout() {
+            if let Some(issue) = git_health_error(&canonical, kind) {
                 checks.push(check(
-                    &kind,
+                    kind.as_str(),
                     canonical.to_string_lossy().into_owned(),
                     false,
                     format!("broken {kind} .git metadata: {issue}"),
