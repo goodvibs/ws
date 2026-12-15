@@ -127,7 +127,7 @@ impl CommandSpec {
         spec
     }
 
-    fn usage_flags(&self) -> String {
+    fn usage_flags(&self, allowed: Option<&[&str]>) -> String {
         fn one(f: &FlagSpec) -> String {
             let short = f.short.map(|c| format!("/-{c}")).unwrap_or_default();
             if f.takes_value {
@@ -136,20 +136,24 @@ impl CommandSpec {
                 format!("[--{}{}]", f.long, short)
             }
         }
+        let flags: Vec<&FlagSpec> = self
+            .flags
+            .iter()
+            .filter(|f| allowed.is_none_or(|a| a.contains(&f.long)))
+            .collect();
         let mut parts: Vec<String> = Vec::new();
         let mut seen_groups: Vec<&str> = Vec::new();
-        for f in self.flags {
+        for f in &flags {
             match f.group {
                 Some(g) => {
                     if seen_groups.contains(&g) {
                         continue;
                     }
                     seen_groups.push(g);
-                    let alts: Vec<String> = self
-                        .flags
+                    let alts: Vec<String> = flags
                         .iter()
                         .filter(|x| x.group == Some(g))
-                        .map(one)
+                        .map(|x| one(x))
                         .collect();
                     let inner: Vec<&str> = alts.iter().map(|a| &a[1..a.len() - 1]).collect();
                     parts.push(format!("[{}]", inner.join(" | ")));
@@ -163,20 +167,16 @@ impl CommandSpec {
         parts.join(" ")
     }
 
-    fn usage_line(&self) -> String {
-        let mut line = format!("  ws {}", self.name);
+    fn usage_line_named(&self, display: &str, allowed: Option<&[&str]>) -> String {
+        let mut line = format!("  ws {display}");
         if !self.arg_usage.is_empty() {
             line.push(' ');
             line.push_str(self.arg_usage);
         }
-        let flags = self.usage_flags();
+        let flags = self.usage_flags(allowed);
         if !flags.is_empty() {
             line.push(' ');
             line.push_str(&flags);
-        }
-        if let Some(note) = self.note {
-            line.push('\n');
-            line.push_str(note);
         }
         line
     }
@@ -266,13 +266,36 @@ impl CommandNode {
         self.path.join(" ")
     }
 
+    /// Whether this leaf accepts the named flag (per-leaf filter).
+    pub fn allows_flag(&self, long: &str) -> bool {
+        self.flags.is_none_or(|allowed| allowed.contains(&long))
+    }
+
+    /// `  ws <path> ...` usage line; the spec's note is appended only on
+    /// the last leaf sharing that spec (rex's three leaves share one).
+    pub fn usage_line(&self) -> String {
+        let mut line = self.spec.usage_line_named(&self.display_name(), self.flags);
+        if let Some(note) = self.spec.note {
+            let last = COMMAND_TREE
+                .iter()
+                .rev()
+                .find(|n| n.spec.name == self.spec.name)
+                .expect("self is in the tree");
+            if last.path == self.path {
+                line.push('\n');
+                line.push_str(note);
+            }
+        }
+        line
+    }
+
     /// Flag spec for parsing this leaf (node-filtered, plus `--json`).
     pub fn parse_spec(&self) -> Vec<(&'static str, Option<char>, bool)> {
         let mut spec: Vec<(&'static str, Option<char>, bool)> = self
             .spec
             .flags
             .iter()
-            .filter(|f| self.flags.is_none_or(|allowed| allowed.contains(&f.long)))
+            .filter(|f| self.allows_flag(f.long))
             .map(|f| (f.long, f.short, f.takes_value))
             .collect();
         if self.spec.json {
@@ -338,6 +361,93 @@ pub fn tree_node(path: &[&str]) -> Option<&'static CommandNode> {
     COMMAND_TREE.iter().find(|n| n.path == path)
 }
 
+/// The child segment under `prefix` matching `segment` (as the static
+/// tree string) — `Some` when any node extends `prefix` by it. Covers
+/// both leaf children and not-yet-complete group prefixes.
+pub fn tree_child_segment(prefix: &[&str], segment: &str) -> Option<&'static str> {
+    COMMAND_TREE
+        .iter()
+        .find(|n| {
+            n.path.len() > prefix.len()
+                && &n.path[..prefix.len()] == prefix
+                && n.path[prefix.len()] == segment
+        })
+        .map(|n| n.path[prefix.len()])
+}
+
+/// Outcome of walking argv tokens down the command tree.
+pub struct Resolution<'a> {
+    /// Matched path segments (leaf path, group prefix, or the partial
+    /// prefix before an unknown segment).
+    pub path: Vec<&'static str>,
+    /// The leaf node when `path` is a complete command.
+    pub node: Option<&'static CommandNode>,
+    /// Tokens after the matched path (or from the unknown segment).
+    pub rest: &'a [String],
+    /// The first token that matched no child segment, when the walk
+    /// stopped at a group/root before consuming all tokens.
+    pub unknown: Option<String>,
+}
+
+/// Walk `argv` down the tree: descend while tokens match child segments
+/// and the current path is not yet a leaf.
+pub fn resolve_command_path(argv: &[String]) -> Resolution<'_> {
+    let mut path: Vec<&'static str> = Vec::new();
+    let mut i = 0;
+    loop {
+        if !path.is_empty() && tree_node(&path).is_some() {
+            break;
+        }
+        let Some(token) = argv.get(i) else {
+            break;
+        };
+        match tree_child_segment(&path, token) {
+            Some(segment) => {
+                path.push(segment);
+                i += 1;
+            }
+            None => {
+                return Resolution {
+                    path,
+                    node: None,
+                    rest: &argv[i..],
+                    unknown: Some(token.clone()),
+                };
+            }
+        }
+    }
+    let node = tree_node(&path);
+    Resolution {
+        path,
+        node,
+        rest: &argv[i..],
+        unknown: None,
+    }
+}
+
+/// The help topic for argv when a `--help`/`-h` token follows the command
+/// path: the matched tree path, or the first token when nothing matched
+/// (so callers can render the unknown-topic diagnostic themselves).
+pub fn help_topic_for(argv: &[String]) -> Option<Vec<String>> {
+    let mut path: Vec<&'static str> = Vec::new();
+    for token in argv {
+        match tree_child_segment(&path, token) {
+            Some(segment) => path.push(segment),
+            None => break,
+        }
+    }
+    if !argv[path.len()..]
+        .iter()
+        .any(|a| a == "--help" || a == "-h")
+    {
+        return None;
+    }
+    if path.is_empty() {
+        return argv.first().cloned().map(|first| vec![first]);
+    }
+    Some(path.iter().map(|s| s.to_string()).collect())
+}
+
 pub fn find(name: &str) -> Option<&'static CommandSpec> {
     COMMANDS.iter().find(|c| c.name == name)
 }
@@ -352,69 +462,92 @@ pub fn find_nu(nu_name: &str) -> Option<&'static CommandSpec> {
 /// The full CLI usage text, generated from the inventory.
 pub fn usage_text() -> String {
     let mut out = String::from("ws — workspace manager\n\nUSAGE:\n");
-    let lines: Vec<String> = COMMANDS
-        .iter()
-        .filter(|c| c.cli)
-        .map(|c| c.usage_line())
-        .collect();
+    let lines: Vec<String> = COMMAND_TREE.iter().map(|n| n.usage_line()).collect();
     out.push_str(&lines.join("\n"));
     out.push_str("\n  ws help");
     out
 }
 
 /// Per-command help text, generated from the same inventory as usage.
-/// Group names (`child`, `worktree`) list their subcommands.
+/// Group names (`child`, `worktree`, `rex`) list their subcommands.
 pub fn help_text(name: &str) -> Option<String> {
-    if matches!(name, "child" | "worktree") {
-        let mut out = format!("ws {name}\n\nUSAGE\n");
-        for c in COMMANDS
+    if name.is_empty() {
+        return None;
+    }
+    let segments: Vec<&str> = name.split(' ').collect();
+    help_text_for_path(&segments)
+}
+
+/// Help for a resolved tree path: a leaf renders its spec (with the
+/// node's flag filter applied), a group prefix lists its children.
+pub fn help_text_for_path(path: &[&str]) -> Option<String> {
+    if let Some(node) = tree_node(path) {
+        let spec = node.spec;
+        let display = node.display_name();
+        let mut out = if spec.description.is_empty() {
+            format!("ws {display}\n")
+        } else {
+            format!("ws {display} — {}\n", spec.description)
+        };
+        out.push_str("\nUSAGE\n");
+        out.push_str(&node.usage_line());
+        out.push('\n');
+        if !spec.positionals.is_empty() {
+            out.push_str("\nARGUMENTS\n");
+            for p in spec.positionals {
+                let shown = if p.required {
+                    p.name.to_uppercase()
+                } else {
+                    format!("[{}]", p.name.to_uppercase())
+                };
+                out.push_str(&format!("  {shown}  {}\n", p.description));
+            }
+        }
+        let mut option_lines: Vec<String> = spec
+            .flags
             .iter()
-            .filter(|c| c.cli && c.name.starts_with(&format!("{name} ")))
-        {
-            out.push_str(&c.usage_line());
+            .filter(|f| node.allows_flag(f.long))
+            .map(|f| {
+                let short = f.short.map(|c| format!("/-{c}")).unwrap_or_default();
+                let value = if f.takes_value {
+                    format!(" {}", f.value_name)
+                } else {
+                    String::new()
+                };
+                format!("  --{}{}{}  {}", f.long, short, value, f.description)
+            })
+            .collect();
+        if spec.json {
+            option_lines.push("  --json  Emit one JSON value on stdout".to_string());
+        }
+        if !option_lines.is_empty() {
+            out.push_str("\nOPTIONS\n");
+            out.push_str(&option_lines.join("\n"));
             out.push('\n');
         }
         return Some(out.trim_end().to_string());
     }
-    let spec = find(name)?;
-    let mut out = if spec.description.is_empty() {
-        format!("ws {}\n", spec.name)
+    let children = tree_children(path);
+    if children.is_empty() {
+        return None;
+    }
+    let joined = path.join(" ");
+    let shared_desc = if children
+        .iter()
+        .all(|c| c.spec.name == children[0].spec.name)
+    {
+        children[0].spec.description
     } else {
-        format!("ws {} — {}\n", spec.name, spec.description)
+        ""
+    };
+    let mut out = if shared_desc.is_empty() {
+        format!("ws {joined}\n")
+    } else {
+        format!("ws {joined} — {shared_desc}\n")
     };
     out.push_str("\nUSAGE\n");
-    out.push_str(&spec.usage_line());
-    out.push('\n');
-    if !spec.positionals.is_empty() {
-        out.push_str("\nARGUMENTS\n");
-        for p in spec.positionals {
-            let shown = if p.required {
-                p.name.to_uppercase()
-            } else {
-                format!("[{}]", p.name.to_uppercase())
-            };
-            out.push_str(&format!("  {shown}  {}\n", p.description));
-        }
-    }
-    let mut option_lines: Vec<String> = spec
-        .flags
-        .iter()
-        .map(|f| {
-            let short = f.short.map(|c| format!("/-{c}")).unwrap_or_default();
-            let value = if f.takes_value {
-                format!(" {}", f.value_name)
-            } else {
-                String::new()
-            };
-            format!("  --{}{}{}  {}", f.long, short, value, f.description)
-        })
-        .collect();
-    if spec.json {
-        option_lines.push("  --json  Emit one JSON value on stdout".to_string());
-    }
-    if !option_lines.is_empty() {
-        out.push_str("\nOPTIONS\n");
-        out.push_str(&option_lines.join("\n"));
+    for child in &children {
+        out.push_str(&child.usage_line());
         out.push('\n');
     }
     Some(out.trim_end().to_string())
@@ -453,13 +586,17 @@ pub fn suggest_from<'a>(input: &str, candidates: &[&'a str]) -> Option<&'a str> 
     best.map(|(c, _)| c)
 }
 
-/// Suggestion for a mistyped top-level CLI command.
+/// Suggestion for a mistyped top-level CLI command (tree first segments,
+/// in display order, plus `help`).
 pub fn suggest_command(input: &str) -> Option<&'static str> {
-    const NAMES: &[&str] = &[
-        "list", "info", "path", "create", "child", "worktree", "rm", "status", "doctor", "rex",
-        "help",
-    ];
-    suggest_from(input, NAMES)
+    let mut names: Vec<&'static str> = Vec::new();
+    for node in COMMAND_TREE {
+        if !names.contains(&node.path[0]) {
+            names.push(node.path[0]);
+        }
+    }
+    names.push("help");
+    suggest_from(input, &names)
 }
 
 #[cfg(test)]
@@ -523,7 +660,9 @@ USAGE:
       unregistered directories inside it; registered children are checked.
   ws status [TARGET] [--json]
   ws doctor [--json]
-  ws rex setup|status|unlink [--config PATH] [--force] [--json]
+  ws rex setup [--config PATH] [--force] [--json]
+  ws rex status [--config PATH] [--json]
+  ws rex unlink [--config PATH] [--json]
       --force is only accepted by 'setup'.
   ws help";
         assert_eq!(usage_text(), expected);
@@ -581,5 +720,91 @@ USAGE:
         assert_eq!(suggest_command("frobnicate"), None);
         assert_eq!(suggest_from("ad", &["add", "rm"]), Some("add"));
         assert_eq!(suggest_from("x", &["add"]), None);
+    }
+
+    fn argv(parts: &[&str]) -> Vec<String> {
+        parts.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn resolve_walks_groups_and_leaves() {
+        let a = argv(&["child", "add", "x", "--parent", "p"]);
+        let r = resolve_command_path(&a);
+        assert_eq!(r.path, ["child", "add"]);
+        assert_eq!(r.node.expect("leaf").display_name(), "child add");
+        assert_eq!(r.rest, argv(&["x", "--parent", "p"]).as_slice());
+        assert!(r.unknown.is_none());
+
+        let a = argv(&["rex", "status", "--config", "c"]);
+        let r = resolve_command_path(&a);
+        assert_eq!(r.node.expect("leaf").path, ["rex", "status"]);
+        assert_eq!(r.rest, argv(&["--config", "c"]).as_slice());
+
+        let a = argv(&["child"]);
+        let r = resolve_command_path(&a);
+        assert!(r.node.is_none() && r.unknown.is_none());
+        assert_eq!(r.path, ["child"]);
+
+        let a = argv(&["child", "bogus"]);
+        let r = resolve_command_path(&a);
+        assert_eq!(r.unknown.as_deref(), Some("bogus"));
+        assert_eq!(r.path, ["child"]);
+
+        let a = argv(&["lst"]);
+        let r = resolve_command_path(&a);
+        assert_eq!(r.path.len(), 0);
+        assert_eq!(r.unknown.as_deref(), Some("lst"));
+
+        let a = argv(&[]);
+        let r = resolve_command_path(&a);
+        assert!(r.node.is_none() && r.unknown.is_none() && r.path.is_empty());
+    }
+
+    #[test]
+    fn help_topic_detection() {
+        assert_eq!(
+            help_topic_for(&argv(&["list", "--help"])).unwrap(),
+            ["list"]
+        );
+        assert_eq!(
+            help_topic_for(&argv(&["child", "add", "-h"])).unwrap(),
+            ["child", "add"]
+        );
+        assert_eq!(
+            help_topic_for(&argv(&["rex", "setup", "--help"])).unwrap(),
+            ["rex", "setup"]
+        );
+        assert_eq!(
+            help_topic_for(&argv(&["child", "--help"])).unwrap(),
+            ["child"]
+        );
+        assert_eq!(
+            help_topic_for(&argv(&["bogus", "--help"])).unwrap(),
+            ["bogus"]
+        );
+        assert!(help_topic_for(&argv(&["list"])).is_none());
+        assert!(help_topic_for(&argv(&[])).is_none());
+    }
+
+    #[test]
+    fn rex_help_renders_per_leaf() {
+        let group = help_text("rex").unwrap();
+        assert!(
+            group.contains("ws rex setup [--config PATH] [--force] [--json]"),
+            "{group}"
+        );
+        assert!(
+            group.contains("ws rex status [--config PATH] [--json]"),
+            "{group}"
+        );
+        let setup = help_text_for_path(&["rex", "setup"]).unwrap();
+        assert!(setup.starts_with("ws rex setup —"), "{setup}");
+        assert!(setup.contains("--force"), "{setup}");
+        let status = help_text_for_path(&["rex", "status"]).unwrap();
+        assert!(!status.contains("--force  "), "{status}");
+        assert_eq!(
+            help_text("child add").unwrap(),
+            help_text_for_path(&["child", "add"]).unwrap()
+        );
     }
 }

@@ -267,19 +267,21 @@ pub struct CompleteArgs {
     pub kind: String,
 }
 
-/// Arguments of `ws rex setup|status|unlink`. The subcommand token
-/// itself is validated by `rex_install::RexAction::from_token` (the
-/// CLI binary owns subcommand routing and threads install paths), so
-/// this struct carries only the flags — enough to generate the `rex`
-/// inventory row that used to be hand-written. It deliberately stays
-/// out of `command_types!`: the dispatch and Nu tables are for
-/// handler-driven commands, and rex has neither a Nu surface nor a
-/// `Context`-only handler.
+/// Arguments of `ws rex setup|status|unlink`. The subcommand token is
+/// resolved by the command tree in the CLI binary (which also threads
+/// install paths); this struct carries only the flags — enough to
+/// generate the `rex` inventory row that used to be hand-written. It
+/// deliberately stays out of `command_types!`: the dispatch and Nu
+/// tables are for handler-driven commands, and rex has neither a Nu
+/// surface nor a `Context`-only handler. The per-action flag sets
+/// (`--force` is setup-only) live on the tree leaves in
+/// `command_spec`, so `arg_usage` is empty: leaf names carry the
+/// subcommands.
 #[derive(WsArgs, Debug, Clone, PartialEq)]
 #[ws_command(
     cli = "rex",
     description = "Manage the optional Rex integration link",
-    arg_usage = "setup|status|unlink",
+    arg_usage = "",
     note = "      --force is only accepted by 'setup'."
 )]
 pub struct RexArgs {

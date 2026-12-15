@@ -14,16 +14,6 @@ fn usage() -> String {
     ws_core::command_spec::usage_text()
 }
 
-/// Parse flags per `spec`: (long name, short char, takes_value).
-/// Tokenization is delegated to `lexopt`; spec lookup, duplicate detection,
-/// and every diagnostic message/exit-code mapping stay here.
-/// Flag spec for a command, from the core command inventory.
-fn spec_for(name: &str) -> Vec<(&'static str, Option<char>, bool)> {
-    ws_core::command_spec::find(name)
-        .expect("command in inventory")
-        .parse_spec()
-}
-
 fn print_json<T: serde::Serialize>(value: &T) {
     let mut s = serde_json::to_string(value).unwrap_or_else(|_| "null".to_string());
     s.push('\n');
@@ -127,65 +117,36 @@ fn pick_interactive(ctx: &Context) -> WsResult<String> {
     )))
 }
 
-/// The command path for `argv` (`list`, `child add`, `rex`, …) when a
-/// `--help`/`-h` token follows the command path.
-fn help_topic(argv: &[String]) -> Option<String> {
-    let cmd = argv.first()?.as_str();
-    let (topic, consumed) = match cmd {
-        "child" | "worktree" => {
-            let sub = argv.get(1).map(|s| s.as_str()).unwrap_or("");
-            if matches!(sub, "add" | "rm") {
-                (format!("{cmd} {sub}"), 2)
-            } else {
-                (cmd.to_string(), 1)
-            }
-        }
-        "rex" => {
-            let sub = argv.get(1).map(|s| s.as_str()).unwrap_or("");
-            if matches!(sub, "setup" | "status" | "unlink") {
-                ("rex".to_string(), 2)
-            } else {
-                ("rex".to_string(), 1)
-            }
-        }
-        _ => (cmd.to_string(), 1),
-    };
-    if argv[consumed..].iter().any(|a| a == "--help" || a == "-h") {
-        Some(topic)
-    } else {
-        None
-    }
-}
-
 fn run_help_topic(args: &[String], json_requested: bool) -> Result<i32, (WsError, bool)> {
     let err = |e: WsError| (e, json_requested);
-    let Some(first) = args.first().map(|s| s.as_str()) else {
+    if args.is_empty() {
         println!("{}", usage());
         return Ok(0);
-    };
-    let topic = if matches!(first, "child" | "worktree") {
-        match args.get(1).map(|s| s.as_str()) {
-            Some(sub @ ("add" | "rm")) => format!("{first} {sub}"),
-            _ => first.to_string(),
-        }
-    } else {
-        first.to_string()
-    };
-    match ws_core::command_spec::help_text(&topic) {
-        Some(text) => {
-            println!("{text}");
-            Ok(0)
-        }
-        None => {
-            let suggestion = ws_core::command_spec::suggest_command(&topic)
-                .map(|s| format!("\ndid you mean '{s}'?\n"))
-                .unwrap_or_default();
-            Err(err(WsError::usage(format!(
-                "unknown help topic: {topic}\n{suggestion}\n{}",
-                usage()
-            ))))
+    }
+    // Walk matched tree segments; an unmatched tail is ignored, matching
+    // the historical `ws help child bogus` -> group help behavior.
+    let mut path: Vec<&'static str> = Vec::new();
+    for token in args {
+        match ws_core::command_spec::tree_child_segment(&path, token) {
+            Some(segment) => path.push(segment),
+            None => break,
         }
     }
+    if path.is_empty() {
+        let topic = &args[0];
+        let suggestion = ws_core::command_spec::suggest_command(topic)
+            .map(|s| format!("\ndid you mean '{s}'?\n"))
+            .unwrap_or_default();
+        return Err(err(WsError::usage(format!(
+            "unknown help topic: {topic}\n{suggestion}\n{}",
+            usage()
+        ))));
+    }
+    println!(
+        "{}",
+        ws_core::command_spec::help_text_for_path(&path).expect("matched path has help")
+    );
+    Ok(0)
 }
 
 fn run() -> Result<i32, (WsError, bool)> {
@@ -202,45 +163,69 @@ fn run() -> Result<i32, (WsError, bool)> {
     }
     // Per-command help: `ws <cmd> --help` prints generated help, exit 0,
     // before any dispatch or argument parsing.
-    if let Some(topic) = help_topic(&argv) {
+    if let Some(topic) = ws_core::command_spec::help_topic_for(&argv) {
+        let segments: Vec<&str> = topic.iter().map(|s| s.as_str()).collect();
         println!(
             "{}",
-            ws_core::command_spec::help_text(&topic).unwrap_or_else(usage)
+            ws_core::command_spec::help_text_for_path(&segments).unwrap_or_else(usage)
         );
         return Ok(0);
     }
-    let cmd = argv[0].clone();
-    let rest = &argv[1..];
     macro_rules! map_err {
         ($e:expr) => {
             $e.map_err(err)?
         };
     }
-    // Resolve group subcommands (`child add`, `worktree rm`, ...) to their
-    // registered names. `rex` keeps its bespoke handler in this binary.
-    let (name, args): (String, &[String]) = match cmd.as_str() {
-        "child" | "worktree" => {
-            let Some(sub) = rest.first() else {
-                return Err(err(WsError::usage(format!("usage: ws {cmd} add|rm ..."))));
-            };
-            if !matches!(sub.as_str(), "add" | "rm") {
-                let suggestion = ws_core::command_spec::suggest_from(sub, &["add", "rm"])
-                    .map(|s| format!(" (did you mean '{s}'?)"))
+    // One tree walk resolves the command path; group/unknown diagnostics
+    // keep their historical shapes (rex wording stays core-owned by
+    // `RexAction::from_token`).
+    let res = ws_core::command_spec::resolve_command_path(&argv);
+    let Some(node) = res.node else {
+        let group = res.path.join(" ");
+        let segments: Vec<&str> = ws_core::command_spec::tree_children(&res.path)
+            .iter()
+            .map(|c| c.path[res.path.len()])
+            .collect();
+        if let Some(unknown) = &res.unknown {
+            if res.path.is_empty() {
+                let suggestion = ws_core::command_spec::suggest_command(unknown)
+                    .map(|s| format!("\ndid you mean '{s}'?\n"))
                     .unwrap_or_default();
                 return Err(err(WsError::usage(format!(
-                    "unknown {cmd} command: {sub}{suggestion}"
+                    "unknown command: {unknown}\n{suggestion}\n{}",
+                    usage()
                 ))));
             }
-            (format!("{cmd} {sub}"), &rest[1..])
+            if group == "rex" {
+                return Err(err(ws_core::rex_install::RexAction::from_token(Some(
+                    unknown,
+                ))
+                .unwrap_err()));
+            }
+            let suggestion = ws_core::command_spec::suggest_from(unknown, &segments)
+                .map(|s| format!(" (did you mean '{s}'?)"))
+                .unwrap_or_default();
+            return Err(err(WsError::usage(format!(
+                "unknown {group} command: {unknown}{suggestion}"
+            ))));
         }
-        "rex" => return rex_run(&ctx, rest, json_requested),
-        _ => (cmd.clone(), rest),
+        if group == "rex" {
+            return Err(err(
+                ws_core::rex_install::RexAction::from_token(None).unwrap_err()
+            ));
+        }
+        return Err(err(WsError::usage(format!(
+            "usage: ws {} {} ...",
+            group,
+            segments.join("|")
+        ))));
     };
-    let Some(entry) = ws_core::args::DISPATCH
-        .iter()
-        .find(|d| d.name == name && ws_core::command_spec::find(&name).is_some_and(|c| c.cli))
-    else {
-        let suggestion = ws_core::command_spec::suggest_command(&name)
+    if node.path[0] == "rex" {
+        return rex_run(&ctx, node, res.rest, json_requested);
+    }
+    let name = node.spec.name;
+    let Some(entry) = ws_core::args::DISPATCH.iter().find(|d| d.name == name) else {
+        let suggestion = ws_core::command_spec::suggest_command(name)
             .map(|s| format!("\ndid you mean '{s}'?\n"))
             .unwrap_or_default();
         return Err(err(WsError::usage(format!(
@@ -248,9 +233,10 @@ fn run() -> Result<i32, (WsError, bool)> {
             usage()
         ))));
     };
-    let p = map_err!(ws_core::parse::parse_args(args, &spec_for(&name)));
-    // `path --pick` is terminal UI owned by this binary, not the core.
-    if name == "path" {
+    let p = map_err!(ws_core::parse::parse_args(res.rest, &node.parse_spec()));
+    // `path --pick` is terminal UI owned by this binary, not the core
+    // (the `shell_owned` data flag on the leaf's spec).
+    if node.spec.shell_owned {
         let a = ws_core::args::PathArgs::from_parsed(&p).map_err(err)?;
         if a.pick && a.target.is_some() {
             return Err(err(WsError::usage(
@@ -400,15 +386,25 @@ fn render(outcome: &Outcome, json: bool) {
 /// `ws_core::rex_install`; this binary owns argv, machine locations
 /// (threaded via `InstallPaths` — core never calls `current_exe`),
 /// rendering, and exit codes.
-fn rex_run(ctx: &Context, rest: &[String], json_requested: bool) -> Result<i32, (WsError, bool)> {
+fn rex_run(
+    ctx: &Context,
+    node: &ws_core::command_spec::CommandNode,
+    rest: &[String],
+    json_requested: bool,
+) -> Result<i32, (WsError, bool)> {
     let err = |e: WsError| (e, json_requested);
-    let action = ws_core::rex_install::RexAction::from_token(rest.first().map(|s| s.as_str()))
-        .map_err(err)?;
-    let p = parse_args(&rest[1..], &spec_for("rex")).map_err(err)?;
+    let action = ws_core::rex_install::RexAction::from_token(Some(node.path[1]))
+        .expect("tree leaf segment is a rex action");
+    // Per-leaf flag sets reject `--force` outside setup at parse time;
+    // keep the historical diagnostic wording for that rejection.
+    let p = parse_args(rest, &node.parse_spec()).map_err(|e| {
+        if e.message == "unknown option: --force" || e.message == "unknown option: -f" {
+            err(WsError::usage("unexpected --force"))
+        } else {
+            err(e)
+        }
+    })?;
     p.exactly(0, "arguments").map_err(err)?;
-    if p.has("force") && action != ws_core::rex_install::RexAction::Setup {
-        return Err(err(WsError::usage("unexpected --force")));
-    }
     let json = p.has("json");
     let exe = std::env::current_exe().ok();
     let paths = ws_core::rex_install::InstallPaths {
