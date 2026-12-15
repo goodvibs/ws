@@ -453,8 +453,8 @@ pub struct Registration {
     pub owned: bool,
 }
 
-/// All registrations in `entries` resolving to `target` under `parent`.
-pub fn registrations_matching(
+/// Registrations in `entries` resolving to `target` under `parent`.
+fn registrations_matching(
     parent: &Path,
     home: &Path,
     entries: &[RawEntry],
@@ -472,70 +472,107 @@ pub fn registrations_matching(
         .collect()
 }
 
-/// The registration resolving to `target`, if one exists. More than one
-/// match is an `ambiguous` domain error.
-pub fn registration_for(
-    parent: &Path,
-    home: &Path,
-    entries: &[RawEntry],
-    target: &Path,
-) -> WsResult<Option<Registration>> {
-    let matches = registrations_matching(parent, home, entries, target);
-    match matches.len() {
-        0 => Ok(None),
-        1 => Ok(Some(matches.into_iter().next().unwrap())),
-        _ => Err(WsError::ambiguous(
-            format!("ambiguous existing child entry: {}", target.display()),
-            vec![Candidate::entry(target.to_string_lossy().into_owned())],
-        )),
+/// Opaque snapshot of one manifest at one moment: the exact bytes plus
+/// the parsed registrations. Snapshot -> fingerprint -> compare and
+/// snapshot-checked edits all go through this type, so callers anchor
+/// to a token instead of shuttling `(content, registrations)` pairs
+/// and hand-rolling comparisons. The parent spelling the snapshot was
+/// taken under is also the base registrations resolve against.
+#[derive(Debug, Clone)]
+pub struct Snapshot {
+    parent: PathBuf,
+    content: Option<String>,
+    entries: Vec<RawEntry>,
+}
+
+impl Snapshot {
+    /// Read + parse the manifest at `parent` as one step. A parse
+    /// failure surfaces as `invalid_manifest` here, once.
+    pub fn take(parent: &Path) -> WsResult<Self> {
+        let content = read_manifest_content(parent)?;
+        let entries = match &content {
+            Some(text) => parse_manifest(text, &manifest_path(parent))?,
+            None => Vec::new(),
+        };
+        Ok(Self {
+            parent: parent.to_path_buf(),
+            content,
+            entries,
+        })
     }
-}
 
-/// Registrations in the manifest at `parent` resolving to `target`,
-/// reading and parsing the manifest as one step for the caller.
-pub fn matching_registrations(
-    parent: &Path,
-    home: &Path,
-    target: &Path,
-) -> WsResult<Vec<Registration>> {
-    Ok(matching_registrations_snapshot(parent, home, target)?.1)
-}
+    /// Snapshot from an already-read manifest, for callers that loaded
+    /// `ManifestData` themselves and should not read twice.
+    pub fn from_data(parent: &Path, data: Option<ManifestData>) -> Self {
+        match data {
+            Some(d) => Self {
+                parent: parent.to_path_buf(),
+                content: Some(d.content),
+                entries: d.entries,
+            },
+            None => Self {
+                parent: parent.to_path_buf(),
+                content: None,
+                entries: Vec::new(),
+            },
+        }
+    }
 
-/// Like [`matching_registrations`], also returning the exact manifest
-/// snapshot the matching was based on, for a later checked edit.
-pub fn matching_registrations_snapshot(
-    parent: &Path,
-    home: &Path,
-    target: &Path,
-) -> WsResult<(Option<String>, Vec<Registration>)> {
-    let content = read_manifest_content(parent)?;
-    let entries = match &content {
-        Some(text) => parse_manifest(text, &manifest_path(parent))?,
-        None => Vec::new(),
-    };
-    Ok((
-        content,
-        registrations_matching(parent, home, &entries, target),
-    ))
-}
+    pub fn parent(&self) -> &Path {
+        &self.parent
+    }
 
-/// Comparable fingerprint of a registration set, for stale checks across
-/// a multi-step operation.
-pub fn registration_signature(regs: &[Registration]) -> Vec<(String, bool)> {
-    regs.iter().map(|r| (r.raw_path.clone(), r.owned)).collect()
+    pub fn content(&self) -> &Option<String> {
+        &self.content
+    }
+
+    pub fn entries(&self) -> &[RawEntry] {
+        &self.entries
+    }
+
+    /// Whether the manifest on disk is still exactly these bytes. A
+    /// read failure counts as changed — never silently current.
+    pub fn is_current(&self) -> bool {
+        matches!(read_manifest_content(&self.parent), Ok(ref c) if c == &self.content)
+    }
+
+    /// All registrations resolving to `target`.
+    pub fn matching(&self, home: &Path, target: &Path) -> Vec<Registration> {
+        registrations_matching(&self.parent, home, &self.entries, target)
+    }
+
+    /// The one registration resolving to `target`, if any; more than
+    /// one match is an `ambiguous` domain error.
+    pub fn registration_for(&self, home: &Path, target: &Path) -> WsResult<Option<Registration>> {
+        let matches = self.matching(home, target);
+        match matches.len() {
+            0 => Ok(None),
+            1 => Ok(Some(matches.into_iter().next().unwrap())),
+            _ => Err(WsError::ambiguous(
+                format!("ambiguous existing child entry: {}", target.display()),
+                vec![Candidate::entry(target.to_string_lossy().into_owned())],
+            )),
+        }
+    }
+
+    /// Comparable fingerprint of the registrations resolving to
+    /// `target`, for stale checks across a multi-step operation.
+    pub fn fingerprint(&self, home: &Path, target: &Path) -> Vec<(String, bool)> {
+        self.matching(home, target)
+            .iter()
+            .map(|r| (r.raw_path.clone(), r.owned))
+            .collect()
+    }
 }
 
 /// Indices of registrations whose stored `path` equals `raw_path`.
-fn doc_entry_indices(doc: &DocumentMut, raw_path: &str) -> Vec<usize> {
-    match parse_doc_entries(doc) {
-        Ok(entries) => entries
-            .iter()
-            .enumerate()
-            .filter(|(_, e)| e.raw_path == raw_path)
-            .map(|(i, _)| i)
-            .collect(),
-        Err(_) => Vec::new(),
-    }
+fn doc_entry_indices(doc: &DocumentMut, raw_path: &str) -> WsResult<Vec<usize>> {
+    Ok(parse_doc_entries(doc)?
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| e.raw_path == raw_path)
+        .map(|(i, _)| i)
+        .collect())
 }
 
 /// Remove registration `idx`; drop the `children` key entirely when the
@@ -570,7 +607,7 @@ pub fn update_manifest(
     ctx: &Context,
     guard: &crate::locking::WriterGuard,
     parent_canonical: &Path,
-    expected: &Option<String>,
+    expected: &Snapshot,
     mutate: impl FnOnce(&mut DocumentMut) -> WsResult<()>,
 ) -> WsResult<()> {
     // The guard proves the writer lock is held; the manifest lock taken
@@ -579,7 +616,7 @@ pub fn update_manifest(
     let _lock = manifest_lock(ctx, parent_canonical)?;
     let path = manifest_path(parent_canonical);
     let current = read_manifest_content(parent_canonical)?;
-    if current != *expected {
+    if current != *expected.content() {
         return Err(WsError::stale(format!(
             "manifest changed during update: {}; retry",
             path.display()
@@ -639,7 +676,7 @@ fn apply_registration(
     ctx: &Context,
     guard: &crate::locking::WriterGuard,
     parent_canonical: &Path,
-    expected: &Option<String>,
+    expected: &Snapshot,
     match_idx: Option<usize>,
     raw_string: &str,
     owned: bool,
@@ -669,11 +706,7 @@ pub fn register_child(
     child_name: &str,
     owned: bool,
 ) -> WsResult<Child> {
-    let content = read_manifest_content(parent_canonical)?;
-    let entries = match &content {
-        Some(text) => parse_manifest(text, &manifest_path(parent_canonical))?,
-        None => Vec::new(),
-    };
+    let snapshot = Snapshot::take(parent_entry)?;
     if owned {
         let synthetic = Child {
             name: child_name.to_string(),
@@ -694,7 +727,7 @@ pub fn register_child(
         child_entry.to_path_buf()
     };
     let raw_string = paths::path_to_string(&raw_store)?;
-    let prior = registration_for(parent_entry, &ctx.home, &entries, child_entry)?;
+    let prior = snapshot.registration_for(&ctx.home, child_entry)?;
     let match_idx = prior.map(|r| r.index);
     // The record exactly as it will be stored.
     let result = child_record(parent_entry, &ctx.home, &raw_string, owned)?;
@@ -711,7 +744,7 @@ pub fn register_child(
         ctx,
         guard,
         parent_canonical,
-        &content,
+        &snapshot,
         match_idx,
         &raw_string,
         owned,
@@ -719,24 +752,21 @@ pub fn register_child(
     Ok(result.child)
 }
 
-/// Register a canonical target as an owned child of `parent_canonical`
-/// against a caller-verified manifest snapshot (the final step of
-/// worktree add). An existing registration keeps its stored spelling.
+/// Register a canonical target as an owned child of the snapshot's
+/// parent (the final step of worktree add) against the caller's
+/// verified snapshot. An existing registration keeps its stored
+/// spelling.
 pub fn register_owned_child(
     ctx: &Context,
     guard: &crate::locking::WriterGuard,
-    parent_canonical: &Path,
+    snapshot: &Snapshot,
     target_canonical: &Path,
-    content: &Option<String>,
 ) -> WsResult<Child> {
-    let entries = match content {
-        Some(text) => parse_manifest(text, &manifest_path(parent_canonical))?,
-        None => Vec::new(),
-    };
-    let prior = registration_for(parent_canonical, &ctx.home, &entries, target_canonical)?;
+    let parent_canonical = snapshot.parent();
+    let prior = snapshot.registration_for(&ctx.home, target_canonical)?;
     let match_idx = prior.map(|r| r.index);
     let raw_string = match match_idx {
-        Some(idx) => entries[idx].raw_path.clone(),
+        Some(idx) => snapshot.entries()[idx].raw_path.clone(),
         None => match target_canonical.strip_prefix(parent_canonical) {
             Ok(rel) => paths::path_to_string(rel)?,
             Err(_) => paths::path_to_string(target_canonical)?,
@@ -748,7 +778,7 @@ pub fn register_owned_child(
         ctx,
         guard,
         parent_canonical,
-        content,
+        snapshot,
         match_idx,
         &raw_string,
         true,
@@ -756,17 +786,18 @@ pub fn register_owned_child(
     Ok(result.child)
 }
 
-/// Remove the single registration with stored path `raw_path` from the
-/// manifest at `parent_canonical`, snapshot-checked against `expected`.
+/// Remove the single registration with stored path `raw_path` from
+/// the snapshot's manifest, snapshot-checked against `snapshot`.
 pub fn detach_registration(
     ctx: &Context,
     guard: &crate::locking::WriterGuard,
-    parent_canonical: &Path,
-    expected: &Option<String>,
+    snapshot: &Snapshot,
     raw_path: &str,
 ) -> WsResult<()> {
-    update_manifest(ctx, guard, parent_canonical, expected, |doc| {
-        let indices = doc_entry_indices(doc, raw_path);
+    update_manifest(ctx, guard, snapshot.parent(), snapshot, |doc| {
+        // A manifest that no longer parses is a parse error, never a
+        // stale snapshot: propagate it instead of reporting no match.
+        let indices = doc_entry_indices(doc, raw_path)?;
         if indices.len() != 1 {
             return Err(WsError::stale(format!(
                 "selected child registration changed: ({raw_path}); no entry detached"
@@ -876,21 +907,101 @@ mod tests {
     #[test]
     fn registration_for_detects_ambiguity() {
         let parent = temp_root("ambig");
-        let entries = vec![
-            RawEntry {
-                raw_path: "a".to_string(),
-                owned: false,
-            },
-            RawEntry {
-                raw_path: "a".to_string(),
-                owned: true,
-            },
-        ];
+        std::fs::write(
+            parent.join(".ws.toml"),
+            "[[children]]\npath = \"a\"\n[[children]]\npath = \"a\"\nowned = true\n",
+        )
+        .unwrap();
+        let snap = Snapshot::take(&parent).unwrap();
         let target = child_entry_path(&parent, &parent, "a");
-        let err = registration_for(&parent, &parent, &entries, &target).unwrap_err();
+        let err = snap.registration_for(&parent, &target).unwrap_err();
         assert_eq!(err.code, "ambiguous");
-        let none = registration_for(&parent, &parent, &entries, &parent.join("nope")).unwrap();
+        let none = snap
+            .registration_for(&parent, &parent.join("nope"))
+            .unwrap();
         assert!(none.is_none());
+        let _ = std::fs::remove_dir_all(&parent);
+    }
+
+    #[test]
+    fn snapshot_currency_and_fingerprint_track_the_file() {
+        let parent = temp_root("snap");
+        let file = parent.join(".ws.toml");
+        std::fs::write(&file, "[[children]]\npath = \"kid\"\nowned = true\n").unwrap();
+        let snap = Snapshot::take(&parent).unwrap();
+        let target = child_entry_path(&parent, &parent, "kid");
+        assert!(snap.is_current());
+        assert_eq!(
+            snap.fingerprint(&parent, &target),
+            vec![("kid".to_string(), true)]
+        );
+        // An edit makes the token stale; a fresh snapshot's fingerprint
+        // reflects both registrations now resolving to the target.
+        std::fs::write(
+            &file,
+            "[[children]]\npath = \"kid\"\n[[children]]\npath = \"kid\"\n",
+        )
+        .unwrap();
+        assert!(!snap.is_current());
+        let fresh = Snapshot::take(&parent).unwrap();
+        assert!(fresh.is_current());
+        assert_eq!(fresh.matching(&parent, &target).len(), 2);
+        assert_ne!(
+            fresh.fingerprint(&parent, &target),
+            snap.fingerprint(&parent, &target)
+        );
+        // A removed manifest is a currency change, not an error.
+        std::fs::remove_file(&file).unwrap();
+        assert!(!fresh.is_current());
+        let _ = std::fs::remove_dir_all(&parent);
+    }
+
+    fn test_ctx(parent: &Path) -> Context {
+        Context::from_env_pairs(
+            parent.to_path_buf(),
+            [("HOME".to_string(), parent.to_string_lossy().into_owned())],
+        )
+    }
+
+    #[test]
+    fn update_against_went_stale_snapshot_is_stale_then_fresh_succeeds() {
+        let parent = temp_root("stale");
+        let file = parent.join(".ws.toml");
+        std::fs::write(&file, "[[children]]\npath = \"a\"\n").unwrap();
+        let ctx = test_ctx(&parent);
+        let guard = crate::locking::acquire_writer(&ctx).unwrap();
+        let snap = Snapshot::take(&parent).unwrap();
+        std::fs::write(&file, "[[children]]\npath = \"b\"\n").unwrap();
+        let err = detach_registration(&ctx, &guard, &snap, "a").unwrap_err();
+        assert_eq!(err.code, "stale");
+        // The fresh snapshot detaches; removing the last registration
+        // removes the file.
+        let fresh = Snapshot::take(&parent).unwrap();
+        detach_registration(&ctx, &guard, &fresh, "b").unwrap();
+        assert!(!file.exists());
+        let _ = std::fs::remove_dir_all(&parent);
+    }
+
+    #[test]
+    fn detach_surfaces_parse_errors_not_stale() {
+        let parent = temp_root("detachbad");
+        // Bytes are a valid TOML document but not a valid manifest
+        // shape; the snapshot covers exactly these bytes, so the
+        // failure must come back as a parse error, not `stale`.
+        let body = "children = \"bogus\"\n";
+        std::fs::write(parent.join(".ws.toml"), body).unwrap();
+        let ctx = test_ctx(&parent);
+        let guard = crate::locking::acquire_writer(&ctx).unwrap();
+        let snap = Snapshot::from_data(
+            &parent,
+            Some(ManifestData {
+                content: body.to_string(),
+                entries: Vec::new(),
+            }),
+        );
+        assert!(snap.is_current());
+        let err = detach_registration(&ctx, &guard, &snap, "a").unwrap_err();
+        assert_eq!(err.code, "invalid_manifest", "{}", err.message);
         let _ = std::fs::remove_dir_all(&parent);
     }
 

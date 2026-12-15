@@ -204,7 +204,7 @@ struct Node {
     path: PathBuf,
     id: paths::Identity,
     kind: Kind,
-    manifest_content: Option<String>,
+    snapshot: manifest::Snapshot,
     edges: Vec<ChildEntry>,
     disposable: bool,
     git: Option<git::CheckoutInspection>,
@@ -215,7 +215,7 @@ struct Node {
 struct Authorizer {
     parent_key: PathBuf,
     parent_id: paths::Identity,
-    content: Option<String>,
+    snapshot: manifest::Snapshot,
     selected: ChildEntry,
 }
 
@@ -279,20 +279,17 @@ fn collect_node(
         }
         k
     };
-    let (content, edges, disposable) = if kind == Kind::Symlink {
-        (None, Vec::new(), false)
+    let (snapshot, edges, disposable) = if kind == Kind::Symlink {
+        (manifest::Snapshot::from_data(key, None), Vec::new(), false)
     } else {
-        let data = manifest::read_manifest(key)?;
-        let (content, entries) = match &data {
-            Some(d) => (Some(d.content.clone()), d.entries.clone()),
-            None => (None, Vec::new()),
-        };
-        let disposable = match &content {
-            Some(c) => manifest::is_disposable(c),
-            None => false,
-        };
+        let snapshot = manifest::Snapshot::from_data(key, manifest::read_manifest(key)?);
+        let disposable = snapshot
+            .content()
+            .as_ref()
+            .map(|c| manifest::is_disposable(c))
+            .unwrap_or(false);
         let mut edges = Vec::new();
-        for e in &entries {
+        for e in snapshot.entries() {
             edges.push(manifest::child_record(
                 key,
                 &ctx.home,
@@ -300,7 +297,7 @@ fn collect_node(
                 e.owned,
             )?);
         }
-        (content, edges, disposable)
+        (snapshot, edges, disposable)
     };
     if !recursive && !edges.is_empty() {
         return Err(WsError::with_details(
@@ -318,7 +315,7 @@ fn collect_node(
         path: key.to_path_buf(),
         id,
         kind,
-        manifest_content: content,
+        snapshot,
         edges,
         disposable,
         git,
@@ -452,11 +449,8 @@ fn revalidate(ctx: &Context, plan: &Plan, done: &[PathBuf]) -> WsResult<()> {
     if let Some(auth) = &plan.authorizer {
         paths::check_ancestors(&auth.parent_key)?;
         paths::writable_dir(&auth.parent_key)?;
-        let current = manifest::read_manifest_content(&auth.parent_key)
-            .ok()
-            .flatten();
         if paths::identity_of(&auth.parent_key).as_ref() != Some(&auth.parent_id)
-            || current != auth.content
+            || !auth.snapshot.is_current()
         {
             return Err(WsError::stale(format!(
                 "parent or registration changed during removal: ({})",
@@ -495,8 +489,7 @@ fn revalidate(ctx: &Context, plan: &Plan, done: &[PathBuf]) -> WsResult<()> {
         if node.kind == Kind::Symlink {
             continue;
         }
-        let current = manifest::read_manifest_content(&node.path).ok().flatten();
-        if current != node.manifest_content {
+        if !node.snapshot.is_current() {
             return Err(WsError::stale(format!(
                 "manifest changed during removal: ({})",
                 node.path.display()
@@ -637,7 +630,7 @@ fn detach_selected(
 ) -> WsResult<()> {
     let _ = plan;
     let raw = auth.selected.child.raw_path.clone();
-    manifest::detach_registration(ctx, guard, &auth.parent_key, &auth.content, &raw)
+    manifest::detach_registration(ctx, guard, &auth.snapshot, &raw)
 }
 
 fn execute_plan(
@@ -909,7 +902,7 @@ pub fn worktree_remove(ctx: &Context, args: &WorktreeRmArgs) -> WsResult<Outcome
 
 struct SelectedChild {
     entry: ChildEntry,
-    content: Option<String>,
+    snapshot: manifest::Snapshot,
 }
 
 fn find_child(
@@ -919,11 +912,8 @@ fn find_child(
     hint_entry: Option<&Path>,
     hint_canonical: Option<&Path>,
 ) -> WsResult<SelectedChild> {
-    let content = manifest::read_manifest_content(parent_canonical)?;
-    let raw_entries = match &content {
-        Some(text) => manifest::parse_manifest(text, &manifest::manifest_path(parent_canonical))?,
-        None => Vec::new(),
-    };
+    let snapshot = manifest::Snapshot::take(parent_canonical)?;
+    let raw_entries = snapshot.entries();
     if raw_entries.is_empty() {
         return Err(WsError::not_found(format!(
             "workspace has no children: ({})",
@@ -934,7 +924,7 @@ fn find_child(
         return Err(WsError::invalid_path("child reference must not be empty"));
     }
     let mut records: Vec<ChildEntry> = Vec::new();
-    for e in &raw_entries {
+    for e in raw_entries {
         records.push(manifest::child_record(
             parent_canonical,
             &ctx.home,
@@ -988,7 +978,7 @@ fn find_child(
             let rec = records[tier[0]].clone();
             return Ok(SelectedChild {
                 entry: rec,
-                content,
+                snapshot,
             });
         }
         if tier.len() > 1 {
@@ -1059,7 +1049,7 @@ fn build_child_plan(
     let authorizer = Authorizer {
         parent_key: parent_key.clone(),
         parent_id,
-        content: selected.content.clone(),
+        snapshot: selected.snapshot.clone(),
         selected: selected.entry.clone(),
     };
     if !delete {

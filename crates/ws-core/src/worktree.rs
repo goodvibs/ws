@@ -291,20 +291,22 @@ pub fn worktree_add(ctx: &Context, args: &WorktreeAddArgs) -> WsResult<Outcome> 
             target.display()
         )));
     }
-    let prior_entries: Vec<manifest::Registration> = match &parent_canonical {
-        Some(parent) => manifest::matching_registrations(parent, &ctx.home, &target)?,
-        None => Vec::new(),
+    let prior: Option<manifest::Snapshot> = match &parent_canonical {
+        Some(parent) => Some(manifest::Snapshot::take(parent)?),
+        None => None,
     };
-    if prior_entries.len() > 1 {
-        return Err(WsError::ambiguous(
-            format!("ambiguous existing child entry: {}", target.display()),
-            vec![Candidate::entry(target.to_string_lossy().into_owned())],
-        ));
-    }
-    if let Some(parent) = &parent_canonical {
-        if let Some(prior) = prior_entries.first() {
-            let rec = manifest::child_record(parent, &ctx.home, &prior.raw_path, true)?;
-            manifest::assert_owned(&ctx.home, parent, parent, &rec.child)?;
+    if let Some(prior_snap) = &prior {
+        if prior_snap.matching(&ctx.home, &target).len() > 1 {
+            return Err(WsError::ambiguous(
+                format!("ambiguous existing child entry: {}", target.display()),
+                vec![Candidate::entry(target.to_string_lossy().into_owned())],
+            ));
+        }
+        if let Some(parent) = &parent_canonical {
+            if let Some(prior_reg) = prior_snap.registration_for(&ctx.home, &target)? {
+                let rec = manifest::child_record(parent, &ctx.home, &prior_reg.raw_path, true)?;
+                manifest::assert_owned(&ctx.home, parent, parent, &rec.child)?;
+            }
         }
     }
 
@@ -347,19 +349,17 @@ pub fn worktree_add(ctx: &Context, args: &WorktreeAddArgs) -> WsResult<Outcome> 
         }
         includes::copy_includes(&main, &target, &cfg.include_file)?;
         let rec = make_record(ctx, &cfg, &target, None, None, false)?;
-        if let Some(parent) = &parent_canonical {
+        if let (Some(parent), Some(prior_snap)) = (&parent_canonical, &prior) {
             registering = true;
-            let (current_content, current_prior) =
-                manifest::matching_registrations_snapshot(parent, &ctx.home, &target)?;
-            let prior_sig = manifest::registration_signature(&prior_entries);
-            let current_sig = manifest::registration_signature(&current_prior);
-            if current_sig != prior_sig {
+            let current = manifest::Snapshot::take(parent)?;
+            if current.fingerprint(&ctx.home, &target) != prior_snap.fingerprint(&ctx.home, &target)
+            {
                 return Err(WsError::stale(format!(
                     "child registration changed during add: {}; retry",
                     target.display()
                 )));
             }
-            manifest::register_owned_child(ctx, &writer, parent, &target, &current_content)?;
+            manifest::register_owned_child(ctx, &writer, &current, &target)?;
         }
         Ok(rec)
     })();
@@ -369,12 +369,11 @@ pub fn worktree_add(ctx: &Context, args: &WorktreeAddArgs) -> WsResult<Outcome> 
         Err(err) => {
             let cleanup_result: WsResult<()> = (|| {
                 if registering {
-                    if let Some(parent) = &parent_canonical {
-                        let registrations =
-                            manifest::matching_registrations(parent, &ctx.home, &target)?;
-                        let current = manifest::registration_signature(&registrations);
-                        let prior_sig = manifest::registration_signature(&prior_entries);
-                        if current != prior_sig {
+                    if let (Some(parent), Some(prior_snap)) = (&parent_canonical, &prior) {
+                        let current = manifest::Snapshot::take(parent)?;
+                        if current.fingerprint(&ctx.home, &target)
+                            != prior_snap.fingerprint(&ctx.home, &target)
+                        {
                             return Err(WsError::io(format!(
                                 "parent registration changed; kept registered worktree ({}) and branch ({branch})",
                                 target.display()
