@@ -297,52 +297,26 @@ fn concurrent_first_use_and_reserve_converge() {
     assert_eq!(statuses, vec!["create", "wait"]);
 }
 
+/// Producer-side vocabulary check only. The Lua consumer side is
+/// covered behaviorally by `integrations/rex/tests/ws_client_test.lua`
+/// (open/claim/replay/release flows against the stubbed store), so
+/// this test no longer greps ws.lua source text; it pins that the
+/// helper still implements every op and produces every status the
+/// behavioral tests drive.
 #[test]
-fn lua_adapter_uses_only_the_shared_store_vocabulary() {
+fn helper_produces_the_shared_store_vocabulary() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let lua = std::fs::read_to_string(root.join("integrations/rex/ws.lua")).unwrap();
     let src = std::fs::read_to_string(root.join("crates/ws-rex/src/main.rs")).unwrap();
     assert!(src.contains("STORE_OPS") && src.contains("STORE_STATUSES"));
     for op in [
         "token", "revision", "snapshot", "reserve", "record", "release", "forget",
     ] {
         assert!(
-            lua.contains(&format!("\"{op}\"")),
-            "ws.lua must name store op {op}"
-        );
-        assert!(
             src.contains(&format!("\"{op}\"")),
             "helper must implement op {op}"
         );
     }
-    let vocab = ["ok", "retry", "create", "wait", "uncertain"];
-    let mut seen: Vec<String> = Vec::new();
-    for marker in ["status == \"", "status ~= \""] {
-        let mut rest = lua.as_str();
-        while let Some(pos) = rest.find(marker) {
-            let after = &rest[pos + marker.len()..];
-            let end = after.find('"').unwrap();
-            seen.push(after[..end].to_string());
-            rest = after;
-        }
-    }
-    assert!(!seen.is_empty(), "expected Lua status branches to check");
-    // Lua-internal flow statuses from its choose() helper are not
-    // helper statuses; everything else must be in the shared vocabulary.
-    let lua_internal = ["ambiguous", "select", "absent"];
-    for status in &seen {
-        assert!(
-            vocab.contains(&status.as_str()) || lua_internal.contains(&status.as_str()),
-            "Lua branches on unknown status {status}"
-        );
-    }
-    for expected in ["create", "wait", "uncertain", "retry"] {
-        assert!(
-            seen.iter().any(|s| s == expected),
-            "Lua must branch on store status {expected}"
-        );
-    }
-    for status in vocab {
+    for status in ["ok", "retry", "create", "wait", "uncertain"] {
         assert!(
             src.contains(&format!("\"{status}\"")),
             "helper must produce status {status}"

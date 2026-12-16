@@ -79,12 +79,24 @@ records live in `docs/rust-rewrite.md`, `docs/rust-mutations.md`, and
   - R2.4 deferred: routing-walk unification only; `COMMANDS`/
     `SIGMETAS`/`DISPATCH` stay generated projections, and the
     unfiltered `parse_spec` stays as the test-corpus surface.
-  - R2.5 deferred pending contract: `finish_create`'s ≤1s replay of
-    an unconfirmed creation (`integrations/rex/ws.lua`) contradicts
-    the no-duplicate-RPC acceptance case in `docs/rust-rex.md`;
-    resolve that discrepancy explicitly before any claim-decision
-    move, and replace the source-grep contract test with real
-    cross-boundary open cases.
+  - R2.5 Rex replay resolved (Branch B, doc amend + harden):
+    evidence — Rex 0.1.0-preview.27 / api 31 `session.create`
+    schema promises an `idempotency_key` repeat of an earlier
+    successful call (same method/principal, a short time later)
+    creates nothing and returns the earlier response; a
+    disposable-server probe confirmed same-key repeats at 0s and
+    5s returned the same session while a new key created a new
+    one. `finish_create` therefore keeps exactly one same-action,
+    same-payload replay, hardened to transport-uncertain attempts
+    only (threw or returned error; malformed responses go to
+    recovery) and bounded to <2s wall time. `docs/rust-rex.md`
+    amended to distinguish this from cross-call speculative
+    creates. Open/claim/replay behavior is pinned by behavioral
+    cases in `integrations/rex/tests/ws_client_test.lua`; the
+    source-grep contract test shrank to producer-side vocabulary.
+    The claim-decision move itself stays deferred until a
+    follow-up shows the Lua-side loop (live-ID collection, bounded
+    retries, picker revalidation) can move without loss.
   - R2.6 stopped: the Workspace display table (`WORKSPACE_FIELDS`,
     5c5cc92) is retained; revisit only if serializer churn continues.
   - Sequencing: R2.1 → gate → checkpoint → R2.3 → gate. Success is

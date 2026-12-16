@@ -201,6 +201,9 @@ local state = {
   ws_calls = {},
   helper_ops = {},
   rpc_calls = {},
+  rpc_payloads = {},
+  reserve_queue = {},
+  create_queue = {},
 }
 
 local function reset()
@@ -210,6 +213,9 @@ local function reset()
   state.ws_calls = {}
   state.helper_ops = {}
   state.rpc_calls = {}
+  state.rpc_payloads = {}
+  state.reserve_queue = {}
+  state.create_queue = {}
 end
 
 local function ok_json(t)
@@ -232,6 +238,14 @@ function rex.exec(cmd, opts)
       return ok_json({ forgotten = true })
     elseif op == "record" then
       return ok_json({ status = "ok" })
+    elseif op == "token" then
+      return ok_json({ token = "tok-new" })
+    elseif op == "reserve" then
+      local r = table.remove(state.reserve_queue, 1)
+      assert(r, "no scripted reserve result")
+      return ok_json(r)
+    elseif op == "release" then
+      return ok_json({ released = true })
     end
     return { ok = false, code = 1, stdout = "", stderr = "unexpected helper op " .. tostring(op) }
   end
@@ -249,8 +263,9 @@ function rex.exec(cmd, opts)
   }
 end
 
-function rex.call(method, _args)
+function rex.call(method, args)
   table.insert(state.rpc_calls, method)
+  table.insert(state.rpc_payloads, { method = method, args = args })
   if method == "server.status" then
     return {
       instance_id = "srv1",
@@ -261,6 +276,13 @@ function rex.call(method, _args)
     return { sessions = state.live }
   elseif method == "session.attach" or method == "session.destroy" then
     return {}
+  elseif method == "session.create" then
+    local r = table.remove(state.create_queue, 1)
+    assert(r, "no scripted session.create response")
+    if r.throw then error(r.throw, 0) end
+    if r.err ~= nil then return nil, r.err end
+    if r.malformed then return {} end
+    return r.result
   end
   return nil, "unexpected rpc " .. method
 end
@@ -312,6 +334,26 @@ local function ops_seen(op)
     end
   end
   return false
+end
+
+local function rpc_count(method)
+  local n = 0
+  for _, m in ipairs(state.rpc_calls) do
+    if m == method then
+      n = n + 1
+    end
+  end
+  return n
+end
+
+local function create_keys()
+  local keys = {}
+  for _, p in ipairs(state.rpc_payloads) do
+    if p.method == "session.create" then
+      table.insert(keys, p.args and p.args.idempotency_key)
+    end
+  end
+  return keys
 end
 
 -- 1. list: argv assembly and success decode ------------------------------------
@@ -398,6 +440,116 @@ check(
   "close delegates missing-path resolution to core --lenient"
 )
 check(closed.session_destroyed == true, "close destroys the mapped session at the resolved path")
+
+-- 7. open: confirmed create records the exact ID -------------------------------
+
+reset()
+state.ws_queue = { { stdout = "/ws1\n" } }
+state.reserve_queue = { { status = "create", token = "tok-1" } }
+state.create_queue = {
+  { result = { session_id = "s-new", initial_windows = { { window_id = "w1" } } } },
+}
+local opened_ok, opened = pcall(M.open, nil, "/ws1", {}, OPTS)
+check(opened_ok and opened.session_id == "s-new" and opened.existing == false,
+  "open creates and returns the confirmed session")
+check(rpc_count("session.create") == 1, "confirmed create issues exactly one RPC")
+check(create_keys()[1] == "tok-1", "create payload carries the claim token as idempotency_key")
+check(ops_seen("record"), "confirmed create records the exact ID")
+
+-- 8. open: definite rejection releases the claim, no replay --------------------
+
+reset()
+state.ws_queue = { { stdout = "/ws1\n" } }
+state.reserve_queue = { { status = "create", token = "tok-1" } }
+state.create_queue = { { err = { code = "conflict" } } }
+local rejected_ok = pcall(M.open, nil, "/ws1", {}, OPTS)
+check(not rejected_ok, "definite rejection fails the open")
+check(ops_seen("release"), "definite rejection releases the claim")
+check(rpc_count("session.create") == 1, "definite rejection is never replayed")
+
+-- 9. open: ack lost (first attempt throws), same-key replay confirms ---------
+
+reset()
+state.ws_queue = { { stdout = "/ws1\n" } }
+state.reserve_queue = { { status = "create", token = "tok-1" } }
+state.create_queue = {
+  { throw = "connection lost" },
+  { result = { session_id = "s-replayed" } },
+}
+opened_ok, opened = pcall(M.open, nil, "/ws1", {}, OPTS)
+check(opened_ok and opened.session_id == "s-replayed", "ack-loss replay returns the created session")
+check(rpc_count("session.create") == 2, "ack-loss replays exactly once")
+local keys = create_keys()
+check(keys[1] == "tok-1" and keys[2] == "tok-1", "replay reuses the same idempotency_key")
+
+-- 10. open: ack lost twice -> recovery, no further replay ---------------------
+
+reset()
+state.ws_queue = { { stdout = "/ws1\n" } }
+state.reserve_queue = { { status = "create", token = "tok-1" } }
+state.create_queue = { { throw = "lost" }, { throw = "lost again" } }
+local recover_ok, recover_err = pcall(M.open, nil, "/ws1", {}, OPTS)
+check(not recover_ok, "double ack-loss fails the open")
+check(tostring(recover_err):find("Unconfirmed session.create", 1, true) ~= nil,
+  "double ack-loss reports the unconfirmed create")
+check(tostring(recover_err):find("Create token: tok-1", 1, true) ~= nil,
+  "recovery output carries the claim token")
+check(tostring(recover_err):find("workspace_session_associate", 1, true) ~= nil,
+  "recovery output carries the associate step")
+check(rpc_count("session.create") == 2, "ack-loss replays at most once")
+
+-- 11. open: malformed success response is never replayed ----------------------
+
+reset()
+state.ws_queue = { { stdout = "/ws1\n" } }
+state.reserve_queue = { { status = "create", token = "tok-1" } }
+state.create_queue = { { malformed = true } }
+local malformed_ok = pcall(M.open, nil, "/ws1", {}, OPTS)
+check(not malformed_ok, "malformed create response fails the open")
+check(rpc_count("session.create") == 1, "malformed response is not replayed")
+
+-- 12. open: wait then create converges ----------------------------------------
+
+reset()
+state.ws_queue = { { stdout = "/ws1\n" } }
+state.reserve_queue = { { status = "wait" }, { status = "create", token = "tok-2" } }
+state.create_queue = { { result = { session_id = "s-wait" } } }
+opened_ok, opened = pcall(M.open, nil, "/ws1", {}, OPTS)
+check(opened_ok and opened.session_id == "s-wait", "wait loops until the claim can create")
+check(rpc_count("session.create") == 1, "wait convergence issues one create")
+
+-- 13. open: uncertain claim -> recovery, no create ----------------------------
+
+reset()
+state.ws_queue = { { stdout = "/ws1\n" } }
+state.reserve_queue = { { status = "uncertain", token = "tok-u" } }
+local uncertain_ok, uncertain_err = pcall(M.open, nil, "/ws1", {}, OPTS)
+check(not uncertain_ok, "uncertain claim fails the open")
+check(tostring(uncertain_err):find("unknown outcome", 1, true) ~= nil,
+  "uncertain claim reports the unknown outcome")
+check(tostring(uncertain_err):find("tok-u", 1, true) ~= nil, "uncertain recovery carries the claim token")
+check(rpc_count("session.create") == 0, "uncertain claim issues no create")
+
+-- 14. open: retry loops to a create --------------------------------------------
+
+reset()
+state.ws_queue = { { stdout = "/ws1\n" } }
+state.reserve_queue = { { status = "retry" }, { status = "create", token = "tok-3" } }
+state.create_queue = { { result = { session_id = "s-retry" } } }
+opened_ok, opened = pcall(M.open, nil, "/ws1", {}, OPTS)
+check(opened_ok and opened.session_id == "s-retry", "retry loops back to a fresh claim decision")
+
+-- 15. open: existing mapped session is selected, nothing created ---------------
+
+reset()
+state.mappings = { { path = "/ws1", session_id = "s1", label = "ws1" } }
+state.live = { { session_id = "s1", label = "ws1" } }
+state.ws_queue = { { stdout = "/ws1\n" } }
+opened_ok, opened = pcall(M.open, nil, "/ws1", {}, OPTS)
+check(opened_ok and opened.existing == true and opened.session_id == "s1",
+  "mapped live session is selected")
+check(not ops_seen("reserve"), "selecting an existing session never reserves")
+check(rpc_count("session.create") == 0, "selecting an existing session creates nothing")
 
 if failures > 0 then
   print(failures .. " check(s) failed")

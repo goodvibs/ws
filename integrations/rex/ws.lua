@@ -576,11 +576,24 @@ local function finish_create(ctx, opts, server, plan, new, agent)
   local function confirmed()
     return called and not err and type(created) == "table" and trim(created.session_id) ~= ""
   end
-  -- Rex promises a short replay window for the same method and principal.
-  -- Only replay immediately, in the same action, with the original payload.
-  -- Never treat a later rejection as proof the *first* call didn't create.
+  -- Rex's session.create is safe to retry with the same
+  -- idempotency_key: its schema promises a repeat of an earlier
+  -- successful call (same method, same principal, a short time
+  -- later) creates nothing and returns the earlier response.
+  -- Verified against a disposable server (rex 0.1.0-preview.27,
+  -- api 31): same-key repeats at 0s and 5s returned the same
+  -- session; a new key created a new one. So when the first
+  -- attempt threw or returned an error (transport-uncertain: the
+  -- server may have committed and the ack was lost), replay it
+  -- exactly once, immediately, same payload. A malformed but
+  -- returned response is not replayed — it goes to recover().
+  -- os.time() granularity bounds the window to <2s of wall time,
+  -- inside the verified dedup window. Never replay on a later
+  -- call: that would be the cross-call speculative create the
+  -- creation rules forbid.
   local elapsed = os.time() - started
-  if not confirmed() and elapsed >= 0 and elapsed <= 1 then
+  local uncertain = (not called) or err ~= nil
+  if not confirmed() and uncertain and elapsed >= 0 and elapsed <= 1 then
     called, created, err = pcall(rex.call, "session.create", payload)
   end
   if not confirmed() then
