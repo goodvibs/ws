@@ -72,10 +72,23 @@ records live in `docs/rust-rewrite.md`, `docs/rust-mutations.md`, and
     `inspect_checkout` (verified removal) stay distinct questions.
     Tracking snapshot/restore pairing in worktree cleanup remains a
     separate follow-up slice. `FakeGitRunner` records dir/argv/locks.
-  - R2.2 deferred, reframed: only the typed selected-entry vs
-    resolved-directory distinction (per `docs/rust-rewrite.md`) is in
-    scope for any follow-up; the lexical, alias-resolving, no-follow,
-    and canonical implementations must not be merged.
+  - R2.2 stopped at spike gate (2026-12-15 audit): `SelectedTarget
+    {entry, canonical}` already is the distinct selected-vs-resolved
+    pair `docs/rust-rewrite.md` asks for, constructed in the one
+    `discovery::selection` site. The repeated
+    `normalize_lexical → check_ancestors → identity_of` sequences in
+    removal are per-pass revalidation observations (C6 freshness),
+    not selection-time sequencing a wrapper type can absorb, and
+    `removal_key`'s canonical-parent-plus-final-name algorithm is
+    deliberately not a resolved directory for symlink entries.
+    Wrapping `entry`/`canonical` in further newtypes would add
+    `.as_path()` noise at ~15 consumer sites without deleting any
+    sequencing or observed confusion. The five implementations
+    (lexical `child_entry_path`, alias-resolving `selection`,
+    no-follow `identity_of`, canonical reservation `dir_id`,
+    follow-metadata `same_file`) remain permanently separate.
+    Revisit only with a concrete confusion bug or a caller
+    sequence that is genuinely selection-time.
   - R2.4 deferred: routing-walk unification only; `COMMANDS`/
     `SIGMETAS`/`DISPATCH` stay generated projections, and the
     unfiltered `parse_spec` stays as the test-corpus surface.
