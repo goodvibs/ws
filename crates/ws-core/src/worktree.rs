@@ -118,8 +118,7 @@ fn cleanup_partial(
     target: &Path,
     branch: &str,
     created_oid: &Option<String>,
-    before: &[(String, Vec<String>)],
-    after: &[(String, Vec<String>)],
+    tracking: Option<&git::TrackingSnapshot>,
 ) -> WsResult<()> {
     let registered = git::worktree_list(ctx, main)?;
     if registered.iter().any(|w| w.path == target) {
@@ -147,23 +146,8 @@ fn cleanup_partial(
         }
         git::delete_ref(ctx, main, &reference, oid)?;
         // Restore tracking keys this run changed (only if still as we left them).
-        if !after.is_empty() {
-            let current = git::tracking_snapshot(ctx, main, branch);
-            for (i, (key, old_values)) in before.iter().enumerate() {
-                let after_entry = &after[i];
-                if *old_values == after_entry.1 {
-                    continue;
-                }
-                if current.get(i).map(|c| &c.1) != Some(&after_entry.1) {
-                    return Err(WsError::io(format!(
-                        "tracking configuration changed; kept ({key})"
-                    )));
-                }
-                git::config_unset_all(ctx, main, key);
-                for v in old_values {
-                    git::config_add(ctx, main, key, v)?;
-                }
-            }
+        if let Some(tracking) = tracking {
+            tracking.restore_if_unchanged(ctx, main)?;
         }
     }
     for d in reserved.iter().rev() {
@@ -370,15 +354,14 @@ pub fn worktree_add(ctx: &Context, args: &WorktreeAddArgs) -> WsResult<Outcome> 
         }
     }
 
-    let before = if local {
-        Vec::new()
+    let mut tracking = if local {
+        None
     } else {
-        git::tracking_snapshot(ctx, &main, &branch)
+        Some(git::TrackingSnapshot::capture(ctx, &main, &branch))
     };
     let writer = crate::locking::acquire_writer(ctx)?;
     let mut reserved: Vec<Reserved> = Vec::new();
     let mut created_oid: Option<String> = None;
-    let mut after: Vec<(String, Vec<String>)> = Vec::new();
     let mut registering = false;
 
     let attempt = (|| -> WsResult<Workspace> {
@@ -394,7 +377,9 @@ pub fn worktree_add(ctx: &Context, args: &WorktreeAddArgs) -> WsResult<Outcome> 
             let oid = start_oid.clone().unwrap();
             git::create_branch(ctx, &main, &branch, &oid)?;
             created_oid = Some(oid);
-            after = git::tracking_snapshot(ctx, &main, &branch);
+            if let Some(tracking) = tracking.as_mut() {
+                tracking.record_after(ctx, &main);
+            }
         }
         git::add_worktree(ctx, &main, &target, &branch)?;
         if reserved
@@ -448,8 +433,7 @@ pub fn worktree_add(ctx: &Context, args: &WorktreeAddArgs) -> WsResult<Outcome> 
                     &target,
                     &branch,
                     &created_oid,
-                    &before,
-                    &after,
+                    tracking.as_ref(),
                 )
             })();
             match cleanup_result {

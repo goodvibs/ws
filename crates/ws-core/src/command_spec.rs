@@ -324,24 +324,17 @@ pub fn resolve_command_path(argv: &[String]) -> Resolution<'_> {
 /// The help topic for argv when a `--help`/`-h` token follows the command
 /// path: the matched tree path, or the first token when nothing matched
 /// (so callers can render the unknown-topic diagnostic themselves).
+/// Delegates the walk to [`resolve_command_path`] — the one routing
+/// walk — and only adds the help-token test on its rest.
 pub fn help_topic_for(argv: &[String]) -> Option<Vec<String>> {
-    let mut path: Vec<&'static str> = Vec::new();
-    for token in argv {
-        match tree_child_segment(&path, token) {
-            Some(segment) => path.push(segment),
-            None => break,
-        }
-    }
-    if !argv[path.len()..]
-        .iter()
-        .any(|a| a == "--help" || a == "-h")
-    {
+    let res = resolve_command_path(argv);
+    if !res.rest.iter().any(|a| a == "--help" || a == "-h") {
         return None;
     }
-    if path.is_empty() {
+    if res.path.is_empty() {
         return argv.first().cloned().map(|first| vec![first]);
     }
-    Some(path.iter().map(|s| s.to_string()).collect())
+    Some(res.path.iter().map(|s| s.to_string()).collect())
 }
 
 pub fn find(name: &str) -> Option<&'static CommandSpec> {

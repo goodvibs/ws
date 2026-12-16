@@ -352,8 +352,73 @@ fn parse_worktree_list(text: &str, dir: &Path) -> WsResult<Vec<WorktreeRegistrat
     Ok(result)
 }
 
+/// Before/after snapshot of one branch's tracking config
+/// (`branch.<branch>.{remote,merge,rebase}`), owning the
+/// capture → record-after → restore-if-unchanged sequence that
+/// worktree-add rollback needs. Callers state only the branch;
+/// pairing before/after/current entries by key, deciding which
+/// keys this run changed, and refusing to restore over external
+/// drift all live here.
+#[derive(Debug, Clone)]
+pub struct TrackingSnapshot {
+    branch: String,
+    before: Vec<(String, Vec<String>)>,
+    after: Option<Vec<(String, Vec<String>)>>,
+}
+
+impl TrackingSnapshot {
+    /// Capture the branch's tracking values before this run creates
+    /// or resets the branch.
+    pub fn capture(ctx: &Context, dir: &Path, branch: &str) -> Self {
+        Self {
+            branch: branch.to_string(),
+            before: tracking_snapshot(ctx, dir, branch),
+            after: None,
+        }
+    }
+
+    /// Record the tracking values as this run left them (after
+    /// branch creation), the baseline restore is allowed to expect.
+    pub fn record_after(&mut self, ctx: &Context, dir: &Path) {
+        self.after = Some(tracking_snapshot(ctx, dir, &self.branch));
+    }
+
+    /// Restore the captured values for keys this run changed, but
+    /// only while current values still equal the recorded
+    /// after-state. A key that drifted externally aborts with
+    /// `io` naming the kept key, before that key is touched.
+    /// No-op when [`TrackingSnapshot::record_after`] was never
+    /// called.
+    pub fn restore_if_unchanged(&self, ctx: &Context, dir: &Path) -> WsResult<()> {
+        let Some(after) = &self.after else {
+            return Ok(());
+        };
+        let current = tracking_snapshot(ctx, dir, &self.branch);
+        for (key, old_values) in &self.before {
+            let after_values = tracking_lookup(after, key);
+            if after_values == Some(old_values) {
+                continue;
+            }
+            if tracking_lookup(&current, key) != after_values {
+                return Err(WsError::io(format!(
+                    "tracking configuration changed; kept ({key})"
+                )));
+            }
+            config_unset_all(ctx, dir, key);
+            for v in old_values {
+                config_add(ctx, dir, key, v)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn tracking_lookup<'a>(entries: &'a [(String, Vec<String>)], key: &str) -> Option<&'a Vec<String>> {
+    entries.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+}
+
 /// Snapshot `branch.<branch>.{remote,merge,rebase}` local config values.
-pub fn tracking_snapshot(ctx: &Context, dir: &Path, branch: &str) -> Vec<(String, Vec<String>)> {
+fn tracking_snapshot(ctx: &Context, dir: &Path, branch: &str) -> Vec<(String, Vec<String>)> {
     ["remote", "merge", "rebase"]
         .iter()
         .map(|suffix| {
@@ -696,7 +761,7 @@ pub fn remove_created_worktree(
 
 /// Unset every local config value for `key` (result deliberately ignored,
 /// mirroring the tracking-restore cleanup path).
-pub fn config_unset_all(ctx: &Context, dir: &Path, key: &str) {
+fn config_unset_all(ctx: &Context, dir: &Path, key: &str) {
     let _ = run(
         ctx,
         Some(dir),
@@ -706,7 +771,7 @@ pub fn config_unset_all(ctx: &Context, dir: &Path, key: &str) {
 }
 
 /// Append one local config value for `key`.
-pub fn config_add(ctx: &Context, dir: &Path, key: &str, value: &str) -> WsResult<()> {
+fn config_add(ctx: &Context, dir: &Path, key: &str, value: &str) -> WsResult<()> {
     let out = run(
         ctx,
         Some(dir),
@@ -1118,6 +1183,142 @@ mod tests {
         let calls = fake.calls();
         assert_eq!(calls.len(), 2);
         assert!(calls[1].no_optional_locks);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tracking_snapshot_restore_discipline() {
+        let dir = temp_dir("tracking");
+        // One snapshot = three `config --get-all` calls in
+        // remote/merge/rebase order. Empty value lists answer with
+        // failure (key absent), as real git does.
+        fn snap(specs: [&[&str]; 3]) -> Vec<GitOutput> {
+            specs
+                .iter()
+                .map(|values| {
+                    if values.is_empty() {
+                        GitOutput::new(1, "", "")
+                    } else {
+                        GitOutput::new(0, &format!("{}\n", values.join("\n")), "")
+                    }
+                })
+                .collect()
+        }
+        fn args_of(call: &RecordedGitCall) -> Vec<String> {
+            call.args
+                .iter()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect()
+        }
+        fn ctx_with(dir: &Path, outputs: Vec<GitOutput>) -> (Arc<FakeGitRunner>, Context) {
+            let (fake, runner) = FakeGitRunner::recording_arc(outputs);
+            let ctx = Context::from_env_pairs(
+                dir.to_path_buf(),
+                [("HOME".to_string(), dir.to_string_lossy().into_owned())],
+            )
+            .with_git_runner(runner);
+            (fake, ctx)
+        }
+        let writes = |calls: &[RecordedGitCall]| {
+            calls
+                .iter()
+                .filter(|c| {
+                    let a = args_of(c);
+                    a.iter().any(|x| x == "--unset-all" || x == "--add")
+                })
+                .count()
+        };
+
+        // (a) record_after never called: restore runs zero commands.
+        let (fake, ctx) = ctx_with(&dir, snap([&[], &[], &[]]));
+        let tracking = TrackingSnapshot::capture(&ctx, &dir, "feat");
+        tracking.restore_if_unchanged(&ctx, &dir).unwrap();
+        assert_eq!(fake.calls().len(), 3);
+
+        // (b) before == after for every key: no unset/add calls.
+        let same = [&["origin"][..], &["refs/heads/main"][..], &[][..]];
+        let mut outputs = snap(same);
+        outputs.extend(snap(same));
+        outputs.extend(snap(same));
+        let (fake, ctx) = ctx_with(&dir, outputs);
+        let mut tracking = TrackingSnapshot::capture(&ctx, &dir, "feat");
+        tracking.record_after(&ctx, &dir);
+        tracking.restore_if_unchanged(&ctx, &dir).unwrap();
+        assert_eq!(fake.calls().len(), 9);
+        assert_eq!(writes(&fake.calls()), 0);
+
+        // (c) before empty, after gains a remote, current == after:
+        // unset-all only, no adds.
+        let mut outputs = snap([&[], &[], &[]]);
+        outputs.extend(snap([&["origin"], &[], &[]]));
+        outputs.extend(snap([&["origin"], &[], &[]]));
+        let (fake, ctx) = ctx_with(&dir, outputs);
+        let mut tracking = TrackingSnapshot::capture(&ctx, &dir, "feat");
+        tracking.record_after(&ctx, &dir);
+        tracking.restore_if_unchanged(&ctx, &dir).unwrap();
+        let calls = fake.calls();
+        assert_eq!(calls.len(), 10);
+        assert_eq!(
+            args_of(&calls[9]),
+            vec!["config", "--local", "--unset-all", "branch.feat.remote"]
+        );
+        assert_eq!(writes(&calls), 1);
+
+        // (d) multi-value before, one key changed, current == after:
+        // unset then re-add in original order; unchanged key untouched.
+        let before = [
+            &["origin", "upstream"][..],
+            &["refs/heads/main"][..],
+            &[][..],
+        ];
+        let after = [&["fork"][..], &["refs/heads/main"][..], &[][..]];
+        let mut outputs = snap(before);
+        outputs.extend(snap(after));
+        outputs.extend(snap(after));
+        let (fake, ctx) = ctx_with(&dir, outputs);
+        let mut tracking = TrackingSnapshot::capture(&ctx, &dir, "feat");
+        tracking.record_after(&ctx, &dir);
+        tracking.restore_if_unchanged(&ctx, &dir).unwrap();
+        let calls = fake.calls();
+        assert_eq!(calls.len(), 12);
+        assert_eq!(
+            args_of(&calls[9]),
+            vec!["config", "--local", "--unset-all", "branch.feat.remote"]
+        );
+        assert_eq!(
+            args_of(&calls[10]),
+            vec!["config", "--local", "--add", "branch.feat.remote", "origin"]
+        );
+        assert_eq!(
+            args_of(&calls[11]),
+            vec![
+                "config",
+                "--local",
+                "--add",
+                "branch.feat.remote",
+                "upstream"
+            ]
+        );
+
+        // (e) current drifted from after: io error naming the key,
+        // and that key is not unset.
+        let mut outputs = snap([&["origin"], &[], &[]]);
+        outputs.extend(snap([&["fork"], &[], &[]]));
+        outputs.extend(snap([&["evil"], &[], &[]]));
+        let (fake, ctx) = ctx_with(&dir, outputs);
+        let mut tracking = TrackingSnapshot::capture(&ctx, &dir, "feat");
+        tracking.record_after(&ctx, &dir);
+        let err = tracking.restore_if_unchanged(&ctx, &dir).unwrap_err();
+        assert_eq!(err.code.as_str(), "io");
+        assert!(
+            err.message
+                .contains("tracking configuration changed; kept (branch.feat.remote)"),
+            "{}",
+            err.message
+        );
+        assert_eq!(fake.calls().len(), 9);
+        assert_eq!(writes(&fake.calls()), 0);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
