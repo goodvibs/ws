@@ -232,6 +232,37 @@ pub struct StatusArgs {
 )]
 pub struct DoctorArgs {}
 
+/// Which completion candidate set `complete` returns. A distinct
+/// concept from the workspace [`Kind`]: the three documented selectors
+/// the Nushell wrappers pass. Parsed strictly ([`crate::parse`]'s
+/// `FromText` impl, on both front-door parsers): an unknown selector
+/// is an error, never a silent fall-through to targets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompletionKind {
+    Targets,
+    Groups,
+    Kinds,
+}
+
+impl CompletionKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            CompletionKind::Targets => "targets",
+            CompletionKind::Groups => "groups",
+            CompletionKind::Kinds => "kinds",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "targets" => Some(CompletionKind::Targets),
+            "groups" => Some(CompletionKind::Groups),
+            "kinds" => Some(CompletionKind::Kinds),
+            _ => None,
+        }
+    }
+}
+
 #[derive(NuArgs, Debug, Clone, PartialEq)]
 #[nu_command(
     name = "complete",
@@ -240,7 +271,7 @@ pub struct DoctorArgs {}
 )]
 pub struct CompleteArgs {
     #[arg(positional, help = "Completion kind: targets, groups, or kinds")]
-    pub kind: String,
+    pub kind: CompletionKind,
 }
 
 /// Arguments of `ws rex setup|status|unlink`. The subcommand token is
@@ -495,6 +526,37 @@ mod tests {
         let a = CompleteArgs::from_parsed(&cli("complete", &["targets"])).unwrap();
         let b = CompleteArgs::from_values(&values(&["targets"], &[])).unwrap();
         assert_eq!(a, b);
+    }
+
+    /// `CompletionKind` is strict on both parsers: the three documented
+    /// selectors parse to their variants, and an unknown selector is a
+    /// usage error on both paths (no silent fall-through to targets).
+    #[test]
+    fn completion_kind_parses_strictly_on_both_parsers() {
+        for (spelling, expected) in [
+            ("targets", CompletionKind::Targets),
+            ("groups", CompletionKind::Groups),
+            ("kinds", CompletionKind::Kinds),
+        ] {
+            assert_eq!(CompletionKind::parse(spelling), Some(expected));
+            assert_eq!(expected.as_str(), spelling);
+            let a = CompleteArgs::from_parsed(&cli("complete", &[spelling])).unwrap();
+            let b = CompleteArgs::from_values(&values(&[spelling], &[])).unwrap();
+            assert_eq!(a.kind, expected);
+            assert_eq!(b.kind, expected);
+        }
+        assert_eq!(CompletionKind::parse("bogus"), None);
+        let e = CompleteArgs::from_parsed(&cli("complete", &["bogus"])).unwrap_err();
+        assert!(
+            e.message
+                .contains("invalid completion kind 'bogus' (expected: targets, groups, kinds)"),
+            "{e:?}"
+        );
+        let e = CompleteArgs::from_values(&values(&["bogus"], &[])).unwrap_err();
+        assert_eq!(
+            e.message(),
+            "invalid completion kind 'bogus' (expected: targets, groups, kinds)"
+        );
     }
 
     /// `group` is a generated mutual-exclusion constraint: the same

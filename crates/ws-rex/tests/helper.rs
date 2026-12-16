@@ -13,6 +13,10 @@ struct Fx {
 }
 
 fn call_at(state: &Path, home: &Path, op: &str, req: Value) -> Result<Value, String> {
+    call_raw_at(state, home, op, &req.to_string())
+}
+
+fn call_raw_at(state: &Path, home: &Path, op: &str, raw: &str) -> Result<Value, String> {
     let mut child = Command::new(env!("CARGO_BIN_EXE_ws-rex-helper"))
         .arg(op)
         .env("XDG_STATE_HOME", state)
@@ -26,7 +30,7 @@ fn call_at(state: &Path, home: &Path, op: &str, req: Value) -> Result<Value, Str
         .stdin
         .as_mut()
         .unwrap()
-        .write_all(req.to_string().as_bytes())
+        .write_all(raw.as_bytes())
         .unwrap();
     let out = child.wait_with_output().unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
@@ -58,6 +62,9 @@ impl Fx {
     fn call(&self, op: &str, req: Value) -> Result<Value, String> {
         call_at(&self.state(), &self.root, op, req)
     }
+    fn call_raw(&self, op: &str, raw: &str) -> Result<Value, String> {
+        call_raw_at(&self.state(), &self.root, op, raw)
+    }
     fn revision(&self, server: &str) -> i64 {
         self.call("revision", json!({"server": server})).unwrap()["revision"]
             .as_i64()
@@ -68,6 +75,10 @@ impl Fx {
 #[test]
 fn token_does_not_create_registry() {
     let fx = Fx::new();
+    // Malformed stdin is drained leniently, like the legacy check.
+    let malformed = fx.call_raw("token", "not json {{{").unwrap();
+    assert_eq!(malformed["token"].as_str().unwrap().len(), 36);
+    assert!(!fx.registry().exists());
     let out = fx.call("token", json!({})).unwrap();
     let token = out["token"].as_str().unwrap();
     assert_eq!(token.len(), 36);
@@ -105,11 +116,13 @@ fn reserve_record_snapshot_forget_flow() {
             json!({"server": server, "path": "/ws/a", "session_id": "s1", "token": "nope"})
         )
         .is_err());
-    fx.call(
-        "record",
-        json!({"server": server, "path": "/ws/a", "session_id": "s1", "token": token}),
-    )
-    .unwrap();
+    let recorded = fx
+        .call(
+            "record",
+            json!({"server": server, "path": "/ws/a", "session_id": "s1", "token": token}),
+        )
+        .unwrap();
+    assert_eq!(recorded["status"], "ok");
     let rev3 = fx.revision(server);
     let snap = fx.call("snapshot", json!({"server": server, "revision": rev3, "live": [{"session_id": "s1", "label": "A"}]})).unwrap();
     assert_eq!(snap["status"], "ok");
@@ -170,6 +183,7 @@ fn release_and_reclaim() {
             json!({"server": server, "path": "/ws/b", "token": "nope"}),
         )
         .unwrap();
+    assert_eq!(wrong["status"], "ok");
     assert_eq!(wrong["released"], false);
     let right = fx
         .call(
@@ -177,6 +191,7 @@ fn release_and_reclaim() {
             json!({"server": server, "path": "/ws/b", "token": token}),
         )
         .unwrap();
+    assert_eq!(right["status"], "ok");
     assert_eq!(right["released"], true);
     let rev2 = fx.revision(server);
     let res2 = fx
@@ -237,7 +252,8 @@ fn validation_errors() {
     assert!(fx
         .call("snapshot", json!({"server": "s", "revision": rev}))
         .is_err());
-    assert!(fx.call("bogus", json!({})).is_err());
+    let err = fx.call("bogus", json!({})).unwrap_err();
+    assert!(err.contains("unknown storage operation: bogus"), "{err}");
     assert!(fx
         .call(
             "record",
@@ -297,29 +313,65 @@ fn concurrent_first_use_and_reserve_converge() {
     assert_eq!(statuses, vec!["create", "wait"]);
 }
 
-/// Producer-side vocabulary check only. The Lua consumer side is
-/// covered behaviorally by `integrations/rex/tests/ws_client_test.lua`
-/// (open/claim/replay/release flows against the stubbed store), so
-/// this test no longer greps ws.lua source text; it pins that the
-/// helper still implements every op and produces every status the
-/// behavioral tests drive.
+/// Behavioral wire-vocabulary contract for the two reserve statuses
+/// no other test drives. Spellings here are hardcoded independently
+/// of the producer's enums on purpose: they pin the exact JSON the
+/// Lua adapter branches on (`retry` = loop with a fresh revision,
+/// `uncertain` = stop and recover by hand). The remaining ops and
+/// statuses (`token`, `revision`, `snapshot`, `record`, `release`,
+/// `forget`; `create`/`wait`/`ok`) are pinned by the flow tests
+/// above against the same literals, and the Lua consumer side is
+/// covered by `integrations/rex/tests/ws_client_test.lua`.
 #[test]
-fn helper_produces_the_shared_store_vocabulary() {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let src = std::fs::read_to_string(root.join("crates/ws-rex/src/main.rs")).unwrap();
-    assert!(src.contains("STORE_OPS") && src.contains("STORE_STATUSES"));
-    for op in [
-        "token", "revision", "snapshot", "reserve", "record", "release", "forget",
-    ] {
-        assert!(
-            src.contains(&format!("\"{op}\"")),
-            "helper must implement op {op}"
-        );
-    }
-    for status in ["ok", "retry", "create", "wait", "uncertain"] {
-        assert!(
-            src.contains(&format!("\"{status}\"")),
-            "helper must produce status {status}"
-        );
-    }
+fn reserve_retry_and_uncertain_wire_statuses() {
+    let fx = Fx::new();
+    let server = "srv";
+
+    // A recorded mapping blocks a new claim and leaves no pending
+    // claim row at the current revision: reserve reports `retry`.
+    let recorded = fx
+        .call(
+            "record",
+            json!({"server": server, "path": "/ws/mapped", "session_id": "s1"}),
+        )
+        .unwrap();
+    assert_eq!(recorded["status"], "ok");
+    let rev = fx.revision(server);
+    let res = fx
+        .call(
+            "reserve",
+            json!({"server": server, "path": "/ws/mapped", "revision": rev}),
+        )
+        .unwrap();
+    assert_eq!(res["status"], "retry");
+    assert!(res.get("token").is_none());
+
+    // A claim aged past the freshness window reports `uncertain`
+    // (with the pending token), never `wait` or `retry`. Age the
+    // stored claim directly instead of sleeping.
+    let rev = fx.revision(server);
+    let created = fx
+        .call(
+            "reserve",
+            json!({"server": server, "path": "/ws/aged", "revision": rev}),
+        )
+        .unwrap();
+    assert_eq!(created["status"], "create");
+    let token = created["token"].as_str().unwrap().to_string();
+    let conn = rusqlite::Connection::open(fx.registry()).unwrap();
+    conn.execute(
+        "UPDATE claims SET created = unixepoch() - 16 WHERE path = '/ws/aged'",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+    let rev = fx.revision(server);
+    let res = fx
+        .call(
+            "reserve",
+            json!({"server": server, "path": "/ws/aged", "revision": rev}),
+        )
+        .unwrap();
+    assert_eq!(res["status"], "uncertain");
+    assert_eq!(res["token"], token);
 }

@@ -17,15 +17,115 @@ type Res<T> = Result<T, String>;
 
 const ADAPTER: &str = "rex";
 
-/// Store vocabulary shared with the Lua adapter
-/// (`integrations/rex/ws.lua`): operation names accepted on argv and
-/// status strings returned in JSON. `tests/helper.rs` contract-tests
-/// that Lua references only these spellings, so renaming one breaks a
-/// build instead of a session at runtime.
-pub const STORE_OPS: &[&str] = &[
-    "token", "revision", "snapshot", "reserve", "record", "release", "forget",
-];
-pub const STORE_STATUSES: &[&str] = &["ok", "retry", "create", "wait", "uncertain"];
+/// Store operations accepted on argv, shared with the Lua adapter
+/// (`integrations/rex/ws.lua`). The enum is the single vocabulary:
+/// argv is parsed into it once in `run()`, dispatch matches it
+/// exhaustively, and `as_str()` is the only spelling source.
+/// `tests/helper.rs` pins the wire behavior against independently
+/// hardcoded strings, so renaming a spelling breaks a test instead
+/// of a session at runtime.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoreOp {
+    Token,
+    Revision,
+    Snapshot,
+    Reserve,
+    Record,
+    Release,
+    Forget,
+}
+
+impl StoreOp {
+    /// Every operation, for pinning tests.
+    pub const ALL: [StoreOp; 7] = [
+        StoreOp::Token,
+        StoreOp::Revision,
+        StoreOp::Snapshot,
+        StoreOp::Reserve,
+        StoreOp::Record,
+        StoreOp::Release,
+        StoreOp::Forget,
+    ];
+
+    /// The stable argv spelling.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            StoreOp::Token => "token",
+            StoreOp::Revision => "revision",
+            StoreOp::Snapshot => "snapshot",
+            StoreOp::Reserve => "reserve",
+            StoreOp::Record => "record",
+            StoreOp::Release => "release",
+            StoreOp::Forget => "forget",
+        }
+    }
+}
+
+impl std::str::FromStr for StoreOp {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s {
+            "token" => Ok(StoreOp::Token),
+            "revision" => Ok(StoreOp::Revision),
+            "snapshot" => Ok(StoreOp::Snapshot),
+            "reserve" => Ok(StoreOp::Reserve),
+            "record" => Ok(StoreOp::Record),
+            "release" => Ok(StoreOp::Release),
+            "forget" => Ok(StoreOp::Forget),
+            _ => Err(format!("unknown storage operation: {s}")),
+        }
+    }
+}
+
+impl std::fmt::Display for StoreOp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Status strings returned in JSON, shared with the Lua adapter.
+/// Emitted only via `as_str()` at the response sites, so a misspelled
+/// status cannot be coined as a fresh literal; the exhaustive
+/// `as_str()` match is the single spelling source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoreStatus {
+    Ok,
+    Retry,
+    Create,
+    Wait,
+    Uncertain,
+}
+
+impl StoreStatus {
+    /// Every status, for pinning tests.
+    pub const ALL: [StoreStatus; 5] = [
+        StoreStatus::Ok,
+        StoreStatus::Retry,
+        StoreStatus::Create,
+        StoreStatus::Wait,
+        StoreStatus::Uncertain,
+    ];
+
+    /// The stable JSON spelling. `uncertain` is deliberately distinct
+    /// from `retry`: the Lua adapter treats retry as loopable and
+    /// uncertain as a recover-by-hand outcome.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            StoreStatus::Ok => "ok",
+            StoreStatus::Retry => "retry",
+            StoreStatus::Create => "create",
+            StoreStatus::Wait => "wait",
+            StoreStatus::Uncertain => "uncertain",
+        }
+    }
+}
+
+impl std::fmt::Display for StoreStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
 
 fn main() {
     std::process::exit(match run() {
@@ -38,13 +138,13 @@ fn main() {
 }
 
 fn run() -> Res<i32> {
-    let op = std::env::args()
+    // Parse the operation once, before touching stdin: an unknown op
+    // fails with the historical diagnostic and no input is consumed.
+    let op: StoreOp = std::env::args()
         .nth(1)
-        .ok_or("missing operation argument")?;
-    if !STORE_OPS.contains(&op.as_str()) {
-        return Err(format!("unknown storage operation: {op}"));
-    }
-    if op == "token" {
+        .ok_or("missing operation argument")?
+        .parse()?;
+    if op == StoreOp::Token {
         // Drain stdin without requiring valid JSON, like the legacy check:
         // the legacy script parsed stdin first, but callers only rely on the
         // token; be lenient and ignore malformed/empty stdin here.
@@ -63,7 +163,7 @@ fn run() -> Res<i32> {
         .as_object()
         .ok_or("request must be a JSON object")?
         .clone();
-    let out = dispatch(&op, &req)?;
+    let out = dispatch(op, &req)?;
     println!(
         "{}",
         serde_json::to_string(&out).map_err(|e| e.to_string())?
@@ -233,9 +333,14 @@ fn req_i64(req: &Map<String, Value>, key: &str) -> Res<i64> {
         .ok_or_else(|| format!("request field {key} must be an integer"))
 }
 
-fn dispatch(op: &str, req: &Map<String, Value>) -> Res<Value> {
+fn dispatch(op: StoreOp, req: &Map<String, Value>) -> Res<Value> {
+    // Exhaustive over the typed op: no wildcard, no string matching.
+    // `Token` is handled in `run()` before stdin is read as JSON, so
+    // it never reaches dispatch; the arm errors defensively instead
+    // of being silently callable.
     match op {
-        "revision" => {
+        StoreOp::Token => Err("token operation handled before dispatch".into()),
+        StoreOp::Revision => {
             let server = req_str(req, "server")?.to_string();
             let lineage = req
                 .get("lineage")
@@ -263,26 +368,26 @@ fn dispatch(op: &str, req: &Map<String, Value>) -> Res<Value> {
             })?;
             Ok(json!({"revision": rev}))
         }
-        "snapshot" => {
+        StoreOp::Snapshot => {
             let server = req_str(req, "server")?.to_string();
             let rev = req_i64(req, "revision")?;
             let live = live_list(req.get("live"))?;
             snapshot(&server, rev, &live)
         }
-        "reserve" => {
+        StoreOp::Reserve => {
             let server = req_str(req, "server")?.to_string();
             let path = absolute(req_str(req, "path")?)?;
             let rev = req_i64(req, "revision")?;
             reserve(&server, &path, rev)
         }
-        "record" => {
+        StoreOp::Record => {
             let server = req_str(req, "server")?.to_string();
             let path = absolute(req_str(req, "path")?)?;
             let sid = req_str(req, "session_id")?.to_string();
             let token = req.get("token").and_then(Value::as_str).map(str::to_string);
             record(&server, &path, &sid, token.as_deref())
         }
-        "release" => {
+        StoreOp::Release => {
             let server = req_str(req, "server")?.to_string();
             let path = absolute(req_str(req, "path")?)?;
             let token = req_str(req, "token")?.to_string();
@@ -299,9 +404,9 @@ fn dispatch(op: &str, req: &Map<String, Value>) -> Res<Value> {
                     .map_err(|e| e.to_string())?;
                 Ok(rows.next().map_err(|e| e.to_string())?.is_some())
             })?;
-            Ok(json!({"status": "ok", "released": released}))
+            Ok(json!({"status": StoreStatus::Ok.as_str(), "released": released}))
         }
-        "forget" => {
+        StoreOp::Forget => {
             let server = req_str(req, "server")?.to_string();
             let path = absolute(req_str(req, "path")?)?;
             let sid = req_str(req, "session_id")?.to_string();
@@ -318,9 +423,8 @@ fn dispatch(op: &str, req: &Map<String, Value>) -> Res<Value> {
                     .map_err(|e| e.to_string())?;
                 Ok(rows.next().map_err(|e| e.to_string())?.is_some())
             })?;
-            Ok(json!({"status": "ok", "forgotten": forgotten}))
+            Ok(json!({"status": StoreStatus::Ok.as_str(), "forgotten": forgotten}))
         }
-        other => Err(format!("unknown storage operation: {other}")),
     }
 }
 
@@ -427,7 +531,7 @@ fn snapshot(server: &str, rev: i64, live: &[Value]) -> Res<Value> {
     // Zero rows means the revision guard failed (another connection changed
     // state). One null row means "no mappings", which is a valid ok result.
     if rows.is_empty() {
-        return Ok(json!({"status": "retry"}));
+        return Ok(json!({"status": StoreStatus::Retry.as_str()}));
     }
     let label_of: std::collections::HashMap<&str, &str> = labels
         .iter()
@@ -442,7 +546,7 @@ fn snapshot(server: &str, rev: i64, live: &[Value]) -> Res<Value> {
             _ => None,
         })
         .collect();
-    Ok(json!({"status": "ok", "revision": current, "mappings": mappings}))
+    Ok(json!({"status": StoreStatus::Ok.as_str(), "revision": current, "mappings": mappings}))
 }
 
 fn reserve(server: &str, path: &str, rev: i64) -> Res<Value> {
@@ -467,7 +571,7 @@ fn reserve(server: &str, path: &str, rev: i64) -> Res<Value> {
         }
     })?;
     if claimed.is_some() {
-        return Ok(json!({"status": "create", "token": token}));
+        return Ok(json!({"status": StoreStatus::Create.as_str(), "token": token}));
     }
     let pending: Option<(String, i64)> = run_sql(|| -> Res<Option<(String, i64)>> {
         let mut stmt = conn
@@ -490,13 +594,13 @@ fn reserve(server: &str, path: &str, rev: i64) -> Res<Value> {
         }
     })?;
     let Some((pending_token, age)) = pending else {
-        return Ok(json!({"status": "retry"}));
+        return Ok(json!({"status": StoreStatus::Retry.as_str()}));
     };
     // Age affects only what we report. A crashed creator never loses its claim.
     if !(0..15).contains(&age) {
-        return Ok(json!({"status": "uncertain", "token": pending_token}));
+        return Ok(json!({"status": StoreStatus::Uncertain.as_str(), "token": pending_token}));
     }
-    Ok(json!({"status": "wait"}))
+    Ok(json!({"status": StoreStatus::Wait.as_str()}))
 }
 
 fn record(server: &str, path: &str, sid: &str, token: Option<&str>) -> Res<Value> {
@@ -528,5 +632,5 @@ fn record(server: &str, path: &str, sid: &str, token: Option<&str>) -> Res<Value
             "reservation token mismatch or session already mapped to a different path".into(),
         );
     }
-    Ok(json!({"status": "ok"}))
+    Ok(json!({"status": StoreStatus::Ok.as_str()}))
 }

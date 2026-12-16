@@ -132,12 +132,71 @@ pub fn fnv1a_hex(s: &str) -> String {
     format!("{hash:016x}")
 }
 
+/// Filesystem entry classification from `symlink_metadata`, normalized
+/// to one closed vocabulary so callers match variants instead of
+/// re-deriving (and re-spelling) the taxonomy at each site. Internal
+/// only — never serialized. `Other` covers sockets/FIFOs/devices and,
+/// in the symlink-collapsing contexts below, symlinks themselves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntryType {
+    Dir,
+    File,
+    Symlink,
+    Other,
+}
+
+impl EntryType {
+    /// The lowercase diagnostic spelling.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            EntryType::Dir => "dir",
+            EntryType::File => "file",
+            EntryType::Symlink => "symlink",
+            EntryType::Other => "other",
+        }
+    }
+
+    /// Classify a `FileType` for contexts whose policy has no symlink
+    /// category (the non-unix identity arm and include destinations):
+    /// symlinks collapse into `Other`, exactly as the former
+    /// string checks (`is_dir`/`is_file`/else) classified them.
+    pub fn from_file_type_collapsing_symlink(ft: &std::fs::FileType) -> Self {
+        if ft.is_dir() {
+            EntryType::Dir
+        } else if ft.is_file() {
+            EntryType::File
+        } else {
+            EntryType::Other
+        }
+    }
+}
+
+impl From<std::fs::FileType> for EntryType {
+    fn from(ft: std::fs::FileType) -> Self {
+        if ft.is_symlink() {
+            EntryType::Symlink
+        } else if ft.is_dir() {
+            EntryType::Dir
+        } else if ft.is_file() {
+            EntryType::File
+        } else {
+            EntryType::Other
+        }
+    }
+}
+
+impl std::fmt::Display for EntryType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Directory identity from `symlink_metadata` (no following).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Identity {
     pub dev: u64,
     pub ino: u64,
-    pub ty: String,
+    pub ty: EntryType,
     pub link_target: Option<OsString>,
 }
 
@@ -146,19 +205,10 @@ pub fn identity_of(p: &Path) -> Option<Identity> {
     use std::os::unix::fs::MetadataExt;
     let md = std::fs::symlink_metadata(p).ok()?;
     let ft = md.file_type();
-    let ty = if ft.is_symlink() {
-        "symlink"
-    } else if ft.is_dir() {
-        "dir"
-    } else if ft.is_file() {
-        "file"
-    } else {
-        "other"
-    };
     Some(Identity {
         dev: md.dev(),
         ino: md.ino(),
-        ty: ty.to_string(),
+        ty: EntryType::from(ft),
         link_target: if ft.is_symlink() {
             std::fs::read_link(p).ok().map(|t| t.into_os_string())
         } else {
@@ -173,13 +223,9 @@ pub fn identity_of(p: &Path) -> Option<Identity> {
     Some(Identity {
         dev: 0,
         ino: 0,
-        ty: if md.is_dir() {
-            "dir".into()
-        } else if md.is_file() {
-            "file".into()
-        } else {
-            "other".into()
-        },
+        // No symlink category on this arm (preserved policy): links
+        // collapse into Other, as the former is_dir/is_file checks did.
+        ty: EntryType::from_file_type_collapsing_symlink(&md.file_type()),
         link_target: None,
     })
 }
@@ -283,6 +329,56 @@ mod tests {
         assert!(!is_direct_name(".."));
         assert!(!is_direct_name("~x"));
         assert!(!is_direct_name("a/b"));
+    }
+
+    #[test]
+    fn entry_type_classification_and_spellings() {
+        assert_eq!(EntryType::Dir.as_str(), "dir");
+        assert_eq!(EntryType::File.as_str(), "file");
+        assert_eq!(EntryType::Symlink.as_str(), "symlink");
+        assert_eq!(EntryType::Other.as_str(), "other");
+        assert_eq!(EntryType::Dir.to_string(), "dir");
+
+        let root = std::env::temp_dir().join(format!(
+            "ws-paths-entry-type-{}-{}",
+            std::process::id(),
+            fnv1a_hex("entry-type-test")
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("dir")).unwrap();
+        std::fs::write(root.join("file"), "x").unwrap();
+        let classify =
+            |p: &Path| EntryType::from(std::fs::symlink_metadata(p).unwrap().file_type());
+        assert_eq!(classify(&root.join("dir")), EntryType::Dir);
+        assert_eq!(classify(&root.join("file")), EntryType::File);
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.join("dir"), root.join("link-dir")).unwrap();
+            std::os::unix::fs::symlink(root.join("file"), root.join("link-file")).unwrap();
+            std::os::unix::fs::symlink(root.join("missing"), root.join("link-dangling")).unwrap();
+            // Full classification distinguishes links by their own type...
+            assert_eq!(classify(&root.join("link-dir")), EntryType::Symlink);
+            assert_eq!(classify(&root.join("link-file")), EntryType::Symlink);
+            assert_eq!(classify(&root.join("link-dangling")), EntryType::Symlink);
+            // ...while the collapsing policy folds every link into Other.
+            for link in ["link-dir", "link-file", "link-dangling"] {
+                let ft = std::fs::symlink_metadata(root.join(link))
+                    .unwrap()
+                    .file_type();
+                assert_eq!(
+                    EntryType::from_file_type_collapsing_symlink(&ft),
+                    EntryType::Other
+                );
+            }
+            // Identity carries the full classification for links.
+            assert_eq!(
+                identity_of(&root.join("link-dir")).unwrap().ty,
+                EntryType::Symlink
+            );
+        }
+        assert_eq!(identity_of(&root.join("dir")).unwrap().ty, EntryType::Dir);
+        assert_eq!(identity_of(&root.join("file")).unwrap().ty, EntryType::File);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

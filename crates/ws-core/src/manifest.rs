@@ -28,17 +28,9 @@ pub fn manifest_path(parent: &Path) -> PathBuf {
     parent.join(MANIFEST_NAME)
 }
 
-fn entry_type(p: &Path) -> Option<&'static str> {
+fn entry_type(p: &Path) -> Option<paths::EntryType> {
     let ft = std::fs::symlink_metadata(p).ok()?.file_type();
-    Some(if ft.is_symlink() {
-        "symlink"
-    } else if ft.is_dir() {
-        "dir"
-    } else if ft.is_file() {
-        "file"
-    } else {
-        "other"
-    })
+    Some(paths::EntryType::from(ft))
 }
 
 /// Read the exact manifest bytes: `Ok(None)` when absent. Private:
@@ -47,7 +39,7 @@ fn read_content(parent: &Path) -> WsResult<Option<String>> {
     let path = manifest_path(parent);
     match entry_type(&path) {
         None => Ok(None),
-        Some("file") => {
+        Some(paths::EntryType::File) => {
             let bytes = std::fs::read(&path).map_err(|e| {
                 WsError::invalid_manifest(format!("invalid manifest ({}): {e}", path.display()))
             })?;
@@ -227,7 +219,7 @@ pub fn assert_owned(
     for (idx, comp) in comps.iter().skip(1).enumerate() {
         match comp {
             std::path::Component::ParentDir => {
-                if entry_type(&prefix) != Some("dir") {
+                if entry_type(&prefix) != Some(paths::EntryType::Dir) {
                     return Err(WsError::ownership(format!(
                         "unsafe traversal in owned child path: {}",
                         spelling.display()
@@ -252,7 +244,7 @@ pub fn assert_owned(
                     continue;
                 }
                 if let Some(t) = entry_type(&prefix) {
-                    if t != "dir" {
+                    if t != paths::EntryType::Dir {
                         return Err(WsError::ownership(format!(
                             "unsafe intermediate ({t}) in owned child path: {}",
                             prefix.display()

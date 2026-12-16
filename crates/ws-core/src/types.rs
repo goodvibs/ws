@@ -173,10 +173,41 @@ pub struct Child {
     pub missing: bool,
 }
 
+/// Which part of a `status` report a row describes. Serializes to the
+/// stable spellings end users query in Nushell pipelines (`self` for
+/// the workspace row itself); like [`Kind`], the string form is a
+/// serialization edge only — core logic compares the enum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StatusRole {
+    #[serde(rename = "self")]
+    Workspace,
+    Child,
+}
+
+impl StatusRole {
+    /// Every role, for wire-spelling pinning tests.
+    pub const ALL: [StatusRole; 2] = [StatusRole::Workspace, StatusRole::Child];
+
+    /// The stable wire spelling.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            StatusRole::Workspace => "self",
+            StatusRole::Child => "child",
+        }
+    }
+}
+
+impl std::fmt::Display for StatusRole {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// One row of `status`: the workspace itself, then its direct children.
 #[derive(Debug, Clone, Serialize)]
 pub struct StatusRow {
-    pub role: String,
+    pub role: StatusRole,
     pub name: String,
     pub path: String,
     pub kind: Kind,
@@ -198,10 +229,60 @@ pub struct Check {
     pub message: String,
 }
 
+/// The closed vocabulary of removal outcomes reported by [`Effect`].
+/// Serializes to the stable snake-case spellings used in JSON, Nushell
+/// records, and Lua matching; like [`Kind`], the string form is a
+/// serialization edge only — core logic compares the enum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EffectKind {
+    RemoveDir,
+    RemoveWorktree,
+    UnlinkAlias,
+    DetachChild,
+}
+
+impl EffectKind {
+    /// Every effect kind, for wire-spelling pinning tests.
+    pub const ALL: [EffectKind; 4] = [
+        EffectKind::RemoveDir,
+        EffectKind::RemoveWorktree,
+        EffectKind::UnlinkAlias,
+        EffectKind::DetachChild,
+    ];
+
+    /// The stable wire spelling.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            EffectKind::RemoveDir => "remove_dir",
+            EffectKind::RemoveWorktree => "remove_worktree",
+            EffectKind::UnlinkAlias => "unlink_alias",
+            EffectKind::DetachChild => "detach_child",
+        }
+    }
+
+    /// Whether this effect consumed the entry's directory contents.
+    /// Exhaustive on purpose: a new variant must be classified here
+    /// deliberately, because preview `consumes_contents`, partial-failure
+    /// `uncertain`, and removal summaries all depend on it.
+    pub fn is_physical(&self) -> bool {
+        match self {
+            EffectKind::RemoveDir | EffectKind::RemoveWorktree => true,
+            EffectKind::UnlinkAlias | EffectKind::DetachChild => false,
+        }
+    }
+}
+
+impl std::fmt::Display for EffectKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// A confirmed (or previewed) filesystem/Git outcome of a removal.
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct Effect {
-    pub kind: String,
+    pub kind: EffectKind,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent: Option<String>,
     pub path: String,
@@ -210,9 +291,9 @@ pub struct Effect {
 }
 
 impl Effect {
-    pub fn new(kind: &str, path: String) -> Self {
+    pub fn new(kind: EffectKind, path: String) -> Self {
         Effect {
-            kind: kind.to_string(),
+            kind,
             parent: None,
             path,
             raw_path: None,
@@ -220,14 +301,14 @@ impl Effect {
     }
     pub fn detach(entry: String, parent: String, raw_path: String) -> Self {
         Effect {
-            kind: "detach_child".to_string(),
+            kind: EffectKind::DetachChild,
             parent: Some(parent),
             path: entry,
             raw_path: Some(raw_path),
         }
     }
     pub fn is_physical(&self) -> bool {
-        self.kind == "remove_dir" || self.kind == "remove_worktree"
+        self.kind.is_physical()
     }
 }
 
@@ -314,6 +395,60 @@ mod tests {
         assert_eq!(Kind::parse("bogus"), Kind::Default);
         assert!(Kind::Repo.is_checkout());
         assert!(!Kind::Default.is_checkout());
+    }
+
+    /// The enum is the wire contract: spellings (JSON/Nu serialization
+    /// and `Display`) and the physical classification are pinned exactly.
+    #[test]
+    fn effect_kind_wire_spellings_and_physical_classification() {
+        let expected = [
+            (EffectKind::RemoveDir, "remove_dir", true),
+            (EffectKind::RemoveWorktree, "remove_worktree", true),
+            (EffectKind::UnlinkAlias, "unlink_alias", false),
+            (EffectKind::DetachChild, "detach_child", false),
+        ];
+        assert_eq!(EffectKind::ALL.len(), expected.len());
+        for (kind, spelling, physical) in expected {
+            assert_eq!(kind.as_str(), spelling);
+            assert_eq!(kind.to_string(), spelling);
+            assert_eq!(kind.is_physical(), physical);
+            assert_eq!(
+                serde_json::to_string(&kind).unwrap(),
+                format!("\"{spelling}\"")
+            );
+            let effect = Effect::new(kind, "/p".to_string());
+            assert_eq!(effect.is_physical(), physical);
+            let rendered = serde_json::to_value(&effect).unwrap();
+            assert_eq!(rendered["kind"], spelling);
+        }
+        // Detach records carry parent/raw_path; plain effects omit them.
+        let detach = Effect::detach("/entry".into(), "/parent".into(), "kid".into());
+        let rendered = serde_json::to_value(&detach).unwrap();
+        assert_eq!(rendered["kind"], "detach_child");
+        assert_eq!(rendered["parent"], "/parent");
+        assert_eq!(rendered["raw_path"], "kid");
+        let plain = serde_json::to_value(Effect::new(EffectKind::RemoveDir, "/p".into())).unwrap();
+        assert!(plain.get("parent").is_none());
+        assert!(plain.get("raw_path").is_none());
+    }
+
+    /// Role spellings are a user-facing wire contract (Nushell pipelines
+    /// query `role == 'self'`), pinned independently of the enum shape.
+    #[test]
+    fn status_role_wire_spellings_pinned() {
+        let expected = [
+            (StatusRole::Workspace, "self"),
+            (StatusRole::Child, "child"),
+        ];
+        assert_eq!(StatusRole::ALL.len(), expected.len());
+        for (role, spelling) in expected {
+            assert_eq!(role.as_str(), spelling);
+            assert_eq!(role.to_string(), spelling);
+            assert_eq!(
+                serde_json::to_string(&role).unwrap(),
+                format!("\"{spelling}\"")
+            );
+        }
     }
 
     #[test]

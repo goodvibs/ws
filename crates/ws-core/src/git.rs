@@ -805,6 +805,15 @@ pub struct TrackedFile {
     pub path: PathBuf,
 }
 
+impl TrackedFile {
+    /// Whether this entry is a submodule (gitlink, index mode `160000`).
+    /// The raw mode stays on the struct for diagnostics; removal policy
+    /// asks this predicate instead of comparing mode strings itself.
+    pub fn is_submodule(&self) -> bool {
+        self.mode == "160000"
+    }
+}
+
 /// Tracked files with index modes, parsed once here so cleanliness
 /// policy never re-reads raw `ls-files` rows.
 pub fn tracked_files(ctx: &Context, dir: &Path) -> WsResult<Vec<TrackedFile>> {
@@ -1000,6 +1009,18 @@ mod tests {
             std::env::temp_dir().join(format!("ws-git-test-{}-{n}-{label}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn tracked_file_is_submodule_only_for_gitlink_mode() {
+        let entry = |mode: &str| TrackedFile {
+            mode: mode.to_string(),
+            path: PathBuf::from("p"),
+        };
+        assert!(entry("160000").is_submodule());
+        for mode in ["100644", "100755", "120000", "040000", ""] {
+            assert!(!entry(mode).is_submodule(), "mode {mode}");
+        }
     }
 
     #[test]

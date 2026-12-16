@@ -157,6 +157,14 @@ impl FromText for Kind {
     }
 }
 
+impl FromText for crate::args::CompletionKind {
+    fn from_text(s: &str) -> Result<Self, String> {
+        crate::args::CompletionKind::parse(s).ok_or_else(|| {
+            format!("invalid completion kind '{s}' (expected: targets, groups, kinds)")
+        })
+    }
+}
+
 /// The CLI entry point into a generated parser, with bridge errors
 /// converted to domain errors. (The bridge trait itself only knows
 /// `from_source`/`from_values`; `Parsed` is `ws`-owned.)

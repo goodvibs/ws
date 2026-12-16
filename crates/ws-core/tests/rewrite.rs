@@ -15,7 +15,8 @@ use ws_core::context::Context;
 use ws_core::discovery::make_record;
 use ws_core::error::{WsError, WsResult};
 use ws_core::types::{
-    Check, Child, ChildRmOutcome, Kind, Outcome, RemovalOutcome, StatusRow, Workspace,
+    Check, Child, ChildRmOutcome, EffectKind, Kind, Outcome, RemovalOutcome, StatusRole, StatusRow,
+    Workspace,
 };
 
 /// Test-local unwrappers over the typed handlers: each takes the
@@ -279,7 +280,7 @@ fn alias_record_and_unlink_preview_leave_target_alone() {
     match outcome {
         RemovalOutcome::Preview(p) => {
             assert_eq!(p.actions.len(), 1);
-            assert_eq!(p.actions[0].kind, "unlink_alias");
+            assert_eq!(p.actions[0].kind, EffectKind::UnlinkAlias);
             assert_eq!(p.actions[0].path, alias.to_string_lossy());
             assert!(!p.consumes_contents);
         }
@@ -299,7 +300,7 @@ fn alias_record_and_unlink_preview_leave_target_alone() {
         RemovalOutcome::Done(r) => {
             assert_eq!(r.kind, Kind::Symlink);
             assert_eq!(r.effects.len(), 1);
-            assert_eq!(r.effects[0].kind, "unlink_alias");
+            assert_eq!(r.effects[0].kind, EffectKind::UnlinkAlias);
         }
         _ => panic!("expected done"),
     }
@@ -691,8 +692,8 @@ fn removal_requires_recursive_and_preview_orders_children_first() {
     match outcome {
         RemovalOutcome::Preview(p) => {
             assert_eq!(p.actions.len(), 2);
-            assert_eq!(p.actions[0].kind, "remove_worktree");
-            assert_eq!(p.actions[1].kind, "remove_dir");
+            assert_eq!(p.actions[0].kind, EffectKind::RemoveWorktree);
+            assert_eq!(p.actions[1].kind, EffectKind::RemoveDir);
             assert!(p.consumes_contents);
         }
         _ => panic!("expected preview"),
@@ -800,7 +801,7 @@ fn removal_unregistered_clone_is_ordinary_content() {
         RemovalOutcome::Preview(p) => {
             assert!(p.consumes_contents);
             assert_eq!(p.actions.len(), 1);
-            assert_eq!(p.actions[0].kind, "remove_dir");
+            assert_eq!(p.actions[0].kind, EffectKind::RemoveDir);
         }
         _ => panic!("expected preview"),
     }
@@ -942,7 +943,7 @@ fn child_rm_detach_then_delete_owned() {
         ChildRmOutcome::Done(r) => {
             assert!(!r.deleted);
             assert_eq!(r.effects.len(), 1);
-            assert_eq!(r.effects[0].kind, "detach_child");
+            assert_eq!(r.effects[0].kind, EffectKind::DetachChild);
         }
         _ => panic!("expected done"),
     }
@@ -972,8 +973,11 @@ fn child_rm_detach_then_delete_owned() {
     match outcome {
         ChildRmOutcome::Done(r) => {
             assert!(r.deleted);
-            assert!(r.effects.iter().any(|e| e.kind == "remove_worktree"));
-            assert!(r.effects.iter().any(|e| e.kind == "detach_child"));
+            assert!(r
+                .effects
+                .iter()
+                .any(|e| e.kind == EffectKind::RemoveWorktree));
+            assert!(r.effects.iter().any(|e| e.kind == EffectKind::DetachChild));
         }
         _ => panic!("expected done"),
     }
@@ -1272,12 +1276,15 @@ fn child_delete_partial_when_detach_fails_then_retry_detaches() {
         details
             .completed
             .iter()
-            .any(|c| c.kind == "remove_worktree"),
+            .any(|c| c.kind == EffectKind::RemoveWorktree),
         "{:?}",
         details.completed
     );
     assert!(
-        details.pending.iter().any(|c| c.kind == "detach_child"),
+        details
+            .pending
+            .iter()
+            .any(|c| c.kind == EffectKind::DetachChild),
         "{:?}",
         details.pending
     );
@@ -1326,7 +1333,7 @@ fn status_missing_child_is_marked() {
         },
     )
     .unwrap();
-    let child = rows.iter().find(|r| r.role == "child").unwrap();
+    let child = rows.iter().find(|r| r.role == StatusRole::Child).unwrap();
     assert!(child.missing);
     assert_eq!(child.kind, Kind::Missing);
 }

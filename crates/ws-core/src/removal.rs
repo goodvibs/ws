@@ -11,8 +11,8 @@ use crate::git;
 use crate::manifest::{self, ChildEntry};
 use crate::paths;
 use crate::types::{
-    Child, ChildRmOutcome, ChildRmResult, Effect, Kind, Outcome, Preview, RemovalOutcome,
-    RemovalResult,
+    Child, ChildRmOutcome, ChildRmResult, Effect, EffectKind, Kind, Outcome, Preview,
+    RemovalOutcome, RemovalResult,
 };
 use std::path::{Path, PathBuf};
 
@@ -110,7 +110,7 @@ fn covered(path: &Path, roots: &[PathBuf]) -> bool {
 /// be moved aside for Git's own final check.
 fn check_clean(ctx: &Context, dir: &Path, roots: &[PathBuf], disposable: bool) -> WsResult<bool> {
     for tracked in git::tracked_files(ctx, dir)? {
-        if tracked.mode == "160000" {
+        if tracked.is_submodule() {
             return Err(WsError::git_refused(format!(
                 "worktree contains a submodule; use --force: ({})",
                 dir.display()
@@ -268,13 +268,13 @@ fn collect_node(
             key.display()
         )));
     };
-    if id.ty != "dir" && id.ty != "symlink" {
+    if id.ty != paths::EntryType::Dir && id.ty != paths::EntryType::Symlink {
         return Err(WsError::not_found(format!(
             "workspace directory does not exist: ({})",
             key.display()
         )));
     }
-    let kind = if id.ty == "symlink" {
+    let kind = if id.ty == paths::EntryType::Symlink {
         Kind::Symlink
     } else {
         let k = git::classify_checkout(ctx, key)?;
@@ -616,9 +616,18 @@ fn gate(
 
 fn node_effect(node: &Node) -> Effect {
     match node.kind {
-        Kind::Worktree => Effect::new("remove_worktree", node.path.to_string_lossy().into_owned()),
-        Kind::Symlink => Effect::new("unlink_alias", node.path.to_string_lossy().into_owned()),
-        _ => Effect::new("remove_dir", node.path.to_string_lossy().into_owned()),
+        Kind::Worktree => Effect::new(
+            EffectKind::RemoveWorktree,
+            node.path.to_string_lossy().into_owned(),
+        ),
+        Kind::Symlink => Effect::new(
+            EffectKind::UnlinkAlias,
+            node.path.to_string_lossy().into_owned(),
+        ),
+        _ => Effect::new(
+            EffectKind::RemoveDir,
+            node.path.to_string_lossy().into_owned(),
+        ),
     }
 }
 
@@ -1352,7 +1361,7 @@ mod tests {
             id: paths::Identity {
                 dev: 0,
                 ino: 0,
-                ty: "dir".to_string(),
+                ty: paths::EntryType::Dir,
                 link_target: None,
             },
             kind,

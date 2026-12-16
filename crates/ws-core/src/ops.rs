@@ -1,7 +1,9 @@
 //! Read operations and the simpler mutations: list/info/path/create,
 //! child add, status, doctor.
 
-use crate::args::{ChildAddArgs, CreateArgs, DoctorArgs, InfoArgs, ListArgs, PathArgs, StatusArgs};
+use crate::args::{
+    ChildAddArgs, CompletionKind, CreateArgs, DoctorArgs, InfoArgs, ListArgs, PathArgs, StatusArgs,
+};
 use crate::config::{inspect_config, load_config};
 use crate::context::Context;
 use crate::discovery::{make_record, resolve_target, resolve_workspace, select_target, Discovery};
@@ -9,7 +11,7 @@ use crate::error::{WsError, WsResult};
 use crate::git;
 use crate::manifest;
 use crate::paths;
-use crate::types::{Check, Child, Kind, Outcome, StatusRow, Workspace};
+use crate::types::{Check, Child, Kind, Outcome, StatusRole, StatusRow, Workspace};
 use std::path::{Path, PathBuf};
 
 /// Deduplicated workspace rows: first representative by group order, then
@@ -138,14 +140,18 @@ pub fn child_add(ctx: &Context, args: &ChildAddArgs) -> WsResult<Outcome> {
 // ---------------------------------------------------------------------------
 // status
 
-fn status_row(ctx: &Context, role: &str, rec: &Workspace, child: Option<&Child>) -> StatusRow {
+fn status_row(ctx: &Context, rec: &Workspace, child: Option<&Child>) -> StatusRow {
     let (name, path, kind, owned, missing) = match child {
         Some(c) => (c.name.clone(), c.path.clone(), c.kind, c.owned, c.missing),
         None => (rec.name.clone(), rec.path.clone(), rec.kind, false, false),
     };
     let gs = git::status_info(ctx, Path::new(&path), kind);
     StatusRow {
-        role: role.to_string(),
+        role: if child.is_some() {
+            StatusRole::Child
+        } else {
+            StatusRole::Workspace
+        },
         name,
         path,
         kind,
@@ -162,10 +168,10 @@ fn status_row(ctx: &Context, role: &str, rec: &Workspace, child: Option<&Child>)
 
 pub fn workspace_status(ctx: &Context, args: &StatusArgs) -> WsResult<Outcome> {
     let rec = crate::discovery::resolve_workspace(ctx, args.target.as_deref())?;
-    let mut rows = vec![status_row(ctx, "self", &rec, None)];
+    let mut rows = vec![status_row(ctx, &rec, None)];
     if let Some(children) = &rec.children {
         for c in children {
-            rows.push(status_row(ctx, "child", &rec, Some(c)));
+            rows.push(status_row(ctx, &rec, Some(c)));
         }
     }
     Ok(Outcome::Statuses(rows))
@@ -348,10 +354,10 @@ pub fn doctor(ctx: &Context, _args: &DoctorArgs) -> WsResult<Outcome> {
 /// Completion candidates for a `--completion` kind argument (Nushell only
 /// as a command; the enumeration logic is core logic).
 pub fn complete(ctx: &Context, args: &crate::args::CompleteArgs) -> WsResult<Outcome> {
-    let items = match args.kind.as_str() {
-        "groups" => crate::discovery::group_completions(ctx),
-        "kinds" => Kind::ALL.iter().map(|k| k.as_str().to_string()).collect(),
-        _ => crate::discovery::target_completions(ctx),
+    let items = match args.kind {
+        CompletionKind::Groups => crate::discovery::group_completions(ctx),
+        CompletionKind::Kinds => Kind::ALL.iter().map(|k| k.as_str().to_string()).collect(),
+        CompletionKind::Targets => crate::discovery::target_completions(ctx),
     };
     Ok(Outcome::Completions(items))
 }

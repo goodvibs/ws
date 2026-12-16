@@ -444,7 +444,9 @@ impl Serializer for KeySerializer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ws_core::types::{Check, Child, ChildRmResult, Effect, Kind, Preview, StatusRow};
+    use ws_core::types::{
+        Check, Child, ChildRmResult, Effect, EffectKind, Kind, Preview, StatusRole, StatusRow,
+    };
 
     fn span() -> Span {
         Span { start: 0, end: 0 }
@@ -472,7 +474,7 @@ mod tests {
     #[test]
     fn status_row_keys_in_declaration_order() {
         let row = StatusRow {
-            role: "self".to_string(),
+            role: StatusRole::Workspace,
             name: "w".to_string(),
             path: "/p".to_string(),
             kind: Kind::Repo,
@@ -499,7 +501,19 @@ mod tests {
             _ => unreachable!(),
         };
         assert_eq!(rec.get("kind"), Some(&Value::string("repo", span())));
+        assert_eq!(rec.get("role"), Some(&Value::string("self", span())));
         assert_eq!(rec.get("error"), Some(&Value::nothing(span())));
+        // The other role serializes to its own wire spelling.
+        let child_row = StatusRow {
+            role: StatusRole::Child,
+            ..row
+        };
+        let v = to_value(&child_row, span()).unwrap();
+        let rec = match &v {
+            Value::Record { val, .. } => val,
+            _ => unreachable!(),
+        };
+        assert_eq!(rec.get("role"), Some(&Value::string("child", span())));
     }
 
     #[test]
@@ -527,7 +541,7 @@ mod tests {
     fn preview_and_effect_skip_absent_fields() {
         let p = Preview {
             target: "work/x".to_string(),
-            actions: vec![Effect::new("remove_dir", "/p".to_string())],
+            actions: vec![Effect::new(EffectKind::RemoveDir, "/p".to_string())],
             consumes_contents: true,
         };
         let v = to_value(&p, span()).unwrap();

@@ -196,7 +196,7 @@ pub fn outcome(outcome: &Outcome) -> String {
                         None => "unknown",
                     };
                     vec![
-                        r.role.clone(),
+                        r.role.to_string(),
                         r.name.clone(),
                         r.kind.as_str().to_string(),
                         dirty.to_string(),
@@ -606,7 +606,7 @@ USAGE:
     #[test]
     fn status_missing_keeps_path() {
         let row = ws_core::types::StatusRow {
-            role: "self".to_string(),
+            role: ws_core::types::StatusRole::Workspace,
             name: "w".to_string(),
             path: "/gone".to_string(),
             kind: ws_core::types::Kind::Repo,
@@ -628,7 +628,10 @@ USAGE:
     fn preview_renders_dry_run_block() {
         let p = Preview {
             target: "work/x".to_string(),
-            actions: vec![ws_core::types::Effect::new("remove_dir", "/p".to_string())],
+            actions: vec![ws_core::types::Effect::new(
+                ws_core::types::EffectKind::RemoveDir,
+                "/p".to_string(),
+            )],
             consumes_contents: true,
         };
         assert_eq!(

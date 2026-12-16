@@ -354,6 +354,7 @@ impl From<std::io::Error> for WsError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::EffectKind;
 
     #[test]
     fn constructor_codes_and_usage() {
@@ -415,8 +416,8 @@ mod tests {
     #[test]
     fn partial_with_message_preserves_cause_and_effects() {
         let cause = WsError::io("disk went away");
-        let done = Effect::new("remove_dir", "/a".to_string());
-        let pending = Effect::new("remove_dir", "/b".to_string());
+        let done = Effect::new(EffectKind::RemoveDir, "/a".to_string());
+        let pending = Effect::new(EffectKind::RemoveDir, "/b".to_string());
         let err = WsError::partial_with_message(
             cause,
             "removal stopped: disk went away; completed: /a; pending: /b",

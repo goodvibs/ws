@@ -337,19 +337,16 @@ fn copy_item(src: &Path, repo: &Path, target: &Path) -> WsResult<()> {
             return Ok(());
         }
     }
-    let kind = if src_ft.is_symlink() {
-        "symlink"
-    } else if src_ft.is_dir() {
-        "dir"
-    } else if src_ft.is_file() {
-        "file"
-    } else {
-        return Err(WsError::io(format!(
-            "unsupported or missing worktree include: {}",
-            src.display()
-        )));
+    let kind = match paths::EntryType::from(src_ft) {
+        paths::EntryType::Other => {
+            return Err(WsError::io(format!(
+                "unsupported or missing worktree include: {}",
+                src.display()
+            )));
+        }
+        kind => kind,
     };
-    if kind == "symlink" {
+    if kind == paths::EntryType::Symlink {
         let text = std::fs::read_link(src)
             .map_err(|e| WsError::io(format!("cannot read include link {}: {e}", src.display())))?;
         let text_s = text.to_string_lossy().into_owned();
@@ -362,14 +359,16 @@ fn copy_item(src: &Path, repo: &Path, target: &Path) -> WsResult<()> {
         }
     }
     if let Some(dm) = &dst_md {
-        let dst_kind = if dm.is_dir() {
-            "dir"
-        } else if dm.is_file() {
-            "file"
-        } else {
-            "other"
-        };
-        let ok = (kind == "dir" && dst_kind == "dir") || (kind != "dir" && dst_kind == "file");
+        // Destination policy has no symlink category (a symlink dest
+        // already returned above): links and specials collapse to Other.
+        let dst_kind = paths::EntryType::from_file_type_collapsing_symlink(&dm.file_type());
+        use paths::EntryType;
+        let ok = matches!(
+            (kind, dst_kind),
+            (EntryType::Dir, EntryType::Dir)
+                | (EntryType::File, EntryType::File)
+                | (EntryType::Symlink, EntryType::File)
+        );
         if !ok {
             return Err(WsError::already_exists(format!(
                 "worktree include type collision: {} -> {}",
@@ -378,7 +377,7 @@ fn copy_item(src: &Path, repo: &Path, target: &Path) -> WsResult<()> {
             )));
         }
     }
-    if kind == "dir" {
+    if kind == paths::EntryType::Dir {
         if dst_md.is_none() {
             std::fs::create_dir(&dest)
                 .map_err(|e| WsError::io(format!("could not create {}: {e}", dest.display())))?;
@@ -397,7 +396,7 @@ fn copy_item(src: &Path, repo: &Path, target: &Path) -> WsResult<()> {
             // Never overwrite the inode behind an existing hard link.
             std::fs::remove_file(&dest)?;
         }
-        if kind == "symlink" {
+        if kind == paths::EntryType::Symlink {
             let text = std::fs::read_link(src)?;
             #[cfg(unix)]
             std::os::unix::fs::symlink(&text, &dest)?;
