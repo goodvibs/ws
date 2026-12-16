@@ -30,6 +30,8 @@ def error-code [action: closure] {
 }
 
 def main [] {
+    # Freshly built binaries (for `ws --version` / rex delegation below).
+    let debug_bin = ($env.FILE_PWD | path dirname | path join target debug)
     isolated 'rust interfaces' {
         let root = ($env.HOME | path dirname)
         let group = ($root | path join group)
@@ -40,6 +42,8 @@ def main [] {
         # doctor sees a valid config
         let checks = (ws doctor)
         assert (($checks | where check == config | first | get ok) == true)
+        # records keep struct declaration order (direct serializer)
+        assert equal ($checks | columns) [check target ok message]
 
         # create + discovery + typed records (native datetime)
         let task = (ws create task --group g)
@@ -104,6 +108,17 @@ def main [] {
         assert ($repo | path join file.txt | path exists)
         let branches = (^git -C $repo branch --list feat/x | complete | get stdout)
         assert (($branches | str contains 'feat/x'))
+
+        # module entry point: bare `ws` is nu module help, not CLI usage;
+        # --version agrees with the binary; rex wrappers delegate to it
+        let bare = (ws)
+        assert (($bare | describe) starts-with 'string')
+        assert ($bare | str contains 'doctor')
+        assert (not ($bare | str contains 'USAGE:'))
+        with-env {PATH: ($env.PATH | prepend $debug_bin | uniq)} {
+            assert equal (ws --version) (^ws --version | str trim)
+            assert equal (error-code { ws rex status }) io
+        }
     }
     print 'rust interfaces: ok'
 }

@@ -1,12 +1,13 @@
-# Public Nushell interface for `ws`.
+# Workspace manager for Nushell: discovered groups and pins, `.ws.toml`
+# children, git worktrees, and guarded removal — returned as structured
+# values by the native plugin for Nushell itself to render.
 #
-# Register the plugin before parsing this module:
-#   plugin add nu_plugin_ws   (or your installed path to it)
-#   use ws
+# Register the plugin once (`plugin add nu_plugin_ws`); this module is
+# then autoloaded. The standalone `ws` binary shares the same core for
+# non-Nushell shells; the `rex` lifecycle commands below delegate to it.
 #
-# All commands delegate to the native plugin (`ws-core-*`), which shares the
-# Rust core with the standalone `ws` CLI. Only shell-owned behavior lives
-# here: `cd`, scoped `exec`, and the interactive picker.
+# Shell-owned extras live here: `cd`, scoped `exec`, the interactive
+# picker behind `path --pick`, and the `rex` wrappers.
 
 use complete.nu [complete-targets complete-groups complete-kinds]
 
@@ -49,6 +50,8 @@ def run-in-workspace [rec: record, action: closure] {
 }
 
 # GENERATED-BEGIN: mechanical wrappers from the ws-core registry (codegen.rs). Do not edit by hand; regenerate with: cargo run -p ws-gen -- mod-nu
+const WS_VERSION = "0.2.0"
+
 # List discovered workspaces
 export def list [
     --group (-g): string@complete-groups  # Filter by configured group name
@@ -126,6 +129,52 @@ export def doctor []: nothing -> list<record> {
     ws-core-doctor
 }
 # GENERATED-END
+
+# Show module help, or the ws version with --version.
+export def main [
+    --version (-V)  # Print the ws version and exit
+] {
+    if $version {
+        return $WS_VERSION
+    }
+    help modules ws
+}
+
+# Run one `ws rex` lifecycle action through the binary, returning its
+# JSON result as a record; failures keep the stable domain error code.
+def rex-call [action: string, config?: string, force?: bool]: nothing -> record {
+    mut args = [$action]
+    if $config != null { $args = $args ++ ["--config" $config] }
+    if $force == true { $args = $args ++ ["--force"] }
+    let result = (^ws rex ...$args --json | complete)
+    if $result.exit_code != 0 {
+        let err = ($result.stderr | from json)
+        error make {msg: $err.message, code: $err.code}
+    }
+    $result.stdout | from json
+}
+
+# Manage the optional Rex integration link.
+export def "rex setup" [
+    --config: string  # Rex entry file path
+    --force           # Replace a foreign file or link
+]: nothing -> record {
+    rex-call setup $config $force
+}
+
+# Manage the optional Rex integration link.
+export def "rex status" [
+    --config: string  # Rex entry file path
+]: nothing -> record {
+    rex-call status $config
+}
+
+# Manage the optional Rex integration link.
+export def "rex unlink" [
+    --config: string  # Rex entry file path
+]: nothing -> record {
+    rex-call unlink $config
+}
 
 # Resolve a workspace target to its canonical path (defaults to PWD, or --pick to fuzzy-select).
 export def path [

@@ -27,7 +27,7 @@ fn plugin_name(meta: &SigMeta) -> String {
 /// registered command except shell-owned ones (`path` — handwritten, it
 /// owns `--pick`) and `complete` (Nu-internal, no public wrapper).
 pub fn mod_nu_region() -> String {
-    let mut out = String::new();
+    let mut out = format!("const WS_VERSION = \"{}\"\n", env!("CARGO_PKG_VERSION"));
     for meta in SIGMETAS
         .iter()
         .filter(|m| !m.cli_name.is_empty() && !is_shell_owned(m))
