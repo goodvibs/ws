@@ -1,41 +1,48 @@
-//! Generated shell surfaces, derived from the command registry.
+//! Generated shell surfaces, derived from the structural descriptors.
 //!
 //! The mechanical `mod.nu` wrappers and the Rex Lua adapter's `ws` argv
-//! table are emitted from `SIGMETAS` (the same metadata the plugin builds
-//! signatures from) by these functions. `cargo run -p ws-gen` regenerates
-//! the checked-in marked regions; the tests below pin them byte-for-byte.
+//! table are emitted from each descriptor's signature metadata (the
+//! same metadata the plugin builds signatures from) by these
+//! functions. `cargo run -p ws-gen` regenerates the checked-in marked
+//! regions; the tests below pin them byte-for-byte.
 
-use crate::command_spec::{nu_return_for, COMMANDS, PLUGIN_PREFIX, SIGMETAS};
+use crate::args::DESCRIPTORS;
+use crate::command_spec::{CommandDescriptor, PLUGIN_PREFIX};
 use nu_bridge::{SigMeta, SigShape};
-
-/// `shell_owned` is a `ws` assembly policy (see `CommandSpec`), joined
-/// onto signature metadata by CLI name for wrapper generation.
-fn is_shell_owned(meta: &SigMeta) -> bool {
-    COMMANDS
-        .iter()
-        .find(|s| s.cli_name == meta.cli_name)
-        .is_some_and(|s| s.shell_owned)
-}
 
 /// Full plugin command name for a wrapper call: registry prefix +
 /// canonical slug (the same rule the bridge applies at registration).
-fn plugin_name(meta: &SigMeta) -> String {
-    format!("{PLUGIN_PREFIX}{}", meta.name)
+fn plugin_name(desc: &CommandDescriptor) -> String {
+    format!("{PLUGIN_PREFIX}{}", desc.spec.slug)
 }
 
 /// The generated region of `nu/ws/mod.nu`: pass-through wrappers for every
-/// registered command except shell-owned ones (`path` — handwritten, it
-/// owns `--pick`) and `complete` (Nu-internal, no public wrapper).
+/// registered command except `complete` (Nu-internal, no public wrapper).
+/// Shell-owned commands (`path`, which owns `--pick` in the shell)
+/// contribute their *noninteractive* surface here as a private helper
+/// (`ws-core-path-value`, derived from the signature metadata — the
+/// transport-only `pick`/`lenient` flags are `nu = false`, so they are
+/// absent); the hand-written shell section composes the interactive
+/// override on that helper instead of duplicating flags. Everything
+/// generation needs — exposure, shell ownership, return shape — is
+/// read structurally from each descriptor; no table is joined by name.
 pub fn mod_nu_region() -> String {
     let mut out = format!("const WS_VERSION = \"{}\"\n", env!("CARGO_PKG_VERSION"));
-    for meta in SIGMETAS
-        .iter()
-        .filter(|m| !m.cli_name.is_empty() && !is_shell_owned(m))
-    {
+    for desc in DESCRIPTORS.iter().filter(|d| d.spec.cli) {
         if !out.is_empty() {
             out.push('\n');
         }
-        out.push_str(&wrapper(meta));
+        let meta = desc.sigmeta.expect("registered commands carry sigmeta");
+        if desc.spec.shell_owned {
+            let head = format!("def {PLUGIN_PREFIX}{}-value", desc.spec.slug);
+            let comment = format!(
+                "{} (noninteractive surface; the shell composes interactive overrides on it)",
+                meta.description
+            );
+            out.push_str(&wrapper_as(desc, meta, &head, &comment));
+        } else {
+            out.push_str(&wrapper(desc, meta));
+        }
     }
     out
 }
@@ -54,12 +61,16 @@ fn completion_suffix(completion: Option<&'static str>) -> String {
     }
 }
 
-fn wrapper(meta: &SigMeta) -> String {
+fn wrapper(desc: &CommandDescriptor, meta: &SigMeta) -> String {
     let name = if meta.cli_name.contains(' ') {
         format!("\"{}\"", meta.cli_name)
     } else {
         meta.cli_name.to_string()
     };
+    wrapper_as(desc, meta, &format!("export def {name}"), meta.description)
+}
+
+fn wrapper_as(desc: &CommandDescriptor, meta: &SigMeta, head: &str, comment: &str) -> String {
     let mut params: Vec<(String, &str)> = Vec::new();
     let mut call_args: Vec<String> = Vec::new();
     for p in meta.positionals {
@@ -88,22 +99,22 @@ fn wrapper(meta: &SigMeta) -> String {
         params.push((head, f.description));
         call_args.push(format!("--{}=${var}", f.long));
     }
-    let target = plugin_name(meta);
+    let target = plugin_name(desc);
     let call = if call_args.is_empty() {
         target
     } else {
         format!("{} {}", target, call_args.join(" "))
     };
-    let mut out = format!("# {}\n", meta.description);
+    let mut out = format!("# {comment}\n");
     if params.is_empty() {
         out.push_str(&format!(
-            "export def {name} []: nothing -> {} {{\n    {call}\n}}",
-            nu_return_for(meta.cli_name, meta.output)
+            "{head} []: nothing -> {} {{\n    {call}\n}}",
+            desc.nu_return
         ));
         return out;
     }
     let width = params.iter().map(|(t, _)| t.len()).max().unwrap_or(0);
-    out.push_str(&format!("export def {name} [\n"));
+    out.push_str(&format!("{head} [\n"));
     for (text, comment) in &params {
         if comment.is_empty() {
             out.push_str(&format!("    {text}\n"));
@@ -113,7 +124,7 @@ fn wrapper(meta: &SigMeta) -> String {
     }
     out.push_str(&format!(
         "]: nothing -> {} {{\n    {call}\n}}",
-        nu_return_for(meta.cli_name, meta.output)
+        desc.nu_return
     ));
     out
 }
@@ -124,9 +135,11 @@ fn wrapper(meta: &SigMeta) -> String {
 pub fn rex_lua_region() -> String {
     let mut cmds = String::from("local WS_COMMANDS = {\n");
     let mut flags = String::from("local WS_FLAGS = {\n");
-    for meta in SIGMETAS.iter().filter(|m| !m.cli_name.is_empty()) {
-        let key = meta.cli_name.replace(' ', "_");
-        let argv: Vec<String> = meta
+    for desc in DESCRIPTORS.iter().filter(|d| d.spec.cli) {
+        let meta = desc.sigmeta.expect("registered commands carry sigmeta");
+        let key = desc.spec.cli_name.replace(' ', "_");
+        let argv: Vec<String> = desc
+            .spec
             .cli_name
             .split(' ')
             .map(|part| format!("\"{part}\""))

@@ -1,9 +1,6 @@
 //! Read operations and the simpler mutations: list/info/path/create,
 //! child add, status, doctor.
 
-use crate::args::{
-    ChildAddArgs, CompletionKind, CreateArgs, DoctorArgs, InfoArgs, ListArgs, PathArgs, StatusArgs,
-};
 use crate::config::{inspect_config, load_config};
 use crate::context::Context;
 use crate::discovery::{make_record, resolve_target, resolve_workspace, select_target, Discovery};
@@ -11,14 +8,19 @@ use crate::error::{WsError, WsResult};
 use crate::git;
 use crate::manifest;
 use crate::paths;
-use crate::types::{Check, Child, Kind, Outcome, StatusRole, StatusRow, Workspace};
+use crate::requests::{
+    ChildAddRequest, CreateRequest, DoctorRequest, InfoRequest, ListRequest, PathRequest,
+    StatusRequest,
+};
+use crate::types::{Check, Child, CompletionKind, Kind, StatusRole, StatusRow, Workspace};
 use std::path::{Path, PathBuf};
 
 /// Deduplicated workspace rows: first representative by group order, then
 /// entry name, then pins; final sort by case-insensitive name, then path.
-pub fn list_workspaces(ctx: &Context, args: &ListArgs) -> WsResult<Outcome> {
+pub fn list_workspaces(ctx: &Context, args: &ListRequest) -> WsResult<Vec<Workspace>> {
     let disc = Discovery::build(ctx, args.group.as_deref())?;
-    let mut seen: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    let mut seen: std::collections::HashSet<paths::CanonicalPath> =
+        std::collections::HashSet::new();
     let mut rows: Vec<Workspace> = Vec::new();
     for e in disc.dirs() {
         let Some(canonical) = &e.canonical else {
@@ -31,7 +33,7 @@ pub fn list_workspaces(ctx: &Context, args: &ListArgs) -> WsResult<Outcome> {
             ctx,
             disc.cfg(),
             &e.entry.entry,
-            Some(canonical),
+            Some(canonical.as_path()),
             e.entry.group.clone(),
             false,
         )?);
@@ -45,29 +47,34 @@ pub fn list_workspaces(ctx: &Context, args: &ListArgs) -> WsResult<Outcome> {
             .cmp(&b.name.to_lowercase())
             .then_with(|| a.path.cmp(&b.path))
     });
-    Ok(Outcome::Workspaces(rows))
+    Ok(rows)
 }
 
-pub fn info(ctx: &Context, args: &InfoArgs) -> WsResult<Outcome> {
-    Ok(Outcome::Workspace(resolve_workspace(
-        ctx,
-        args.target.as_deref(),
-    )?))
+pub fn info(ctx: &Context, args: &InfoRequest) -> WsResult<Workspace> {
+    resolve_workspace(ctx, args.target.as_deref())
 }
 
 /// Canonical path for a target (defaults to the caller cwd).
-pub fn resolve_path(ctx: &Context, args: &PathArgs) -> WsResult<Outcome> {
-    if args.lenient {
-        let resolved = crate::discovery::resolve_path_lenient(ctx, args.target.as_deref())?;
-        return Ok(Outcome::Text(resolved.to_string_lossy().into_owned()));
-    }
+pub fn resolve_path(ctx: &Context, args: &PathRequest) -> WsResult<String> {
     let (_, sel) = resolve_target(ctx, args.target.as_deref(), false)?;
-    Ok(Outcome::Text(
-        sel.canonical_required()?.to_string_lossy().into_owned(),
-    ))
+    Ok(sel
+        .canonical_required()?
+        .as_path()
+        .to_string_lossy()
+        .into_owned())
 }
 
-pub fn create_workspace(ctx: &Context, args: &CreateArgs) -> WsResult<Outcome> {
+/// Absent-workspace identity resolution: the canonical identity of a
+/// target whose directory may already be deleted (close-after-delete),
+/// canonicalizing the surviving prefix and re-appending any missing
+/// tail. A distinct operation from strict [`resolve_path`], selected
+/// explicitly by adapters — never a permissive flag on it.
+pub fn resolve_absent_workspace_identity(ctx: &Context, args: &PathRequest) -> WsResult<String> {
+    let resolved = crate::discovery::resolve_absent_workspace_path(ctx, args.target.as_deref())?;
+    Ok(resolved.to_string_lossy().into_owned())
+}
+
+pub fn create_workspace(ctx: &Context, args: &CreateRequest) -> WsResult<Workspace> {
     let cfg = load_config(ctx)?;
     let name_or_path = args.name_or_path.as_str();
     let group = args.group.as_deref();
@@ -88,7 +95,7 @@ pub fn create_workspace(ctx: &Context, args: &CreateArgs) -> WsResult<Outcome> {
         }
         root.join(clean)
     } else {
-        paths::absolutize_lexical(&paths::expand_tilde(clean, &ctx.home), &ctx.cwd)
+        paths::absolutize_lexical(&paths::expand_tilde(clean, ctx.home()), &ctx.cwd)
     };
     if paths::entry_exists(&target) {
         return Err(WsError::already_exists(format!(
@@ -105,13 +112,11 @@ pub fn create_workspace(ctx: &Context, args: &CreateArgs) -> WsResult<Outcome> {
             return Err(e);
         }
     }
-    Ok(Outcome::Workspace(make_record(
-        ctx, &cfg, &target, None, None, false,
-    )?))
+    make_record(ctx, &cfg, &target, None, None, false)
 }
 
 /// Register `target` under `parent` (defaults to caller cwd) in `.ws.toml`.
-pub fn child_add(ctx: &Context, args: &ChildAddArgs) -> WsResult<Outcome> {
+pub fn child_add(ctx: &Context, args: &ChildAddRequest) -> WsResult<Child> {
     let (cfg, parent_sel) = resolve_target(ctx, args.parent.as_deref(), false)?;
     let parent_entry = parent_sel.entry.clone();
     let parent_canonical = parent_sel.canonical_required()?;
@@ -121,11 +126,11 @@ pub fn child_add(ctx: &Context, args: &ChildAddArgs) -> WsResult<Outcome> {
     if parent_canonical == child_canonical {
         return Err(WsError::invalid_path(format!(
             "workspace cannot be a child of itself: {}",
-            parent_canonical.display()
+            parent_canonical
         )));
     }
     let guard = crate::locking::acquire_writer(ctx)?;
-    Ok(Outcome::Child(manifest::register_child(
+    manifest::register_child(
         ctx,
         &guard,
         &parent_entry,
@@ -134,7 +139,7 @@ pub fn child_add(ctx: &Context, args: &ChildAddArgs) -> WsResult<Outcome> {
         &child_canonical,
         &child_sel.name,
         args.owned,
-    )?))
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -166,7 +171,7 @@ fn status_row(ctx: &Context, rec: &Workspace, child: Option<&Child>) -> StatusRo
     }
 }
 
-pub fn workspace_status(ctx: &Context, args: &StatusArgs) -> WsResult<Outcome> {
+pub fn workspace_status(ctx: &Context, args: &StatusRequest) -> WsResult<Vec<StatusRow>> {
     let rec = crate::discovery::resolve_workspace(ctx, args.target.as_deref())?;
     let mut rows = vec![status_row(ctx, &rec, None)];
     if let Some(children) = &rec.children {
@@ -174,7 +179,7 @@ pub fn workspace_status(ctx: &Context, args: &StatusArgs) -> WsResult<Outcome> {
             rows.push(status_row(ctx, &rec, Some(c)));
         }
     }
-    Ok(Outcome::Statuses(rows))
+    Ok(rows)
 }
 
 // ---------------------------------------------------------------------------
@@ -244,7 +249,12 @@ fn workspace_checks(roots: Vec<PathBuf>, has_git: bool, ctx: &Context) -> Vec<Ch
             let child = &c.child;
             let edge_label = format!("{} -> {}", canonical.display(), child.raw_path);
             if child.owned {
-                if let Err(e) = manifest::assert_owned(&ctx.home, &canonical, &canonical, child) {
+                // Doctor canonicalized `canonical` itself above, so it
+                // is honestly both the entry spelling and the canonical
+                // observation here.
+                let entry = paths::EntryPath::new(canonical.clone());
+                let canon = paths::CanonicalPath::new(canonical.clone());
+                if let Err(e) = manifest::assert_owned(ctx.home(), &entry, &canon, child) {
                     checks.push(check("ownership", edge_label.clone(), false, e.message));
                 }
             }
@@ -263,7 +273,7 @@ fn workspace_checks(roots: Vec<PathBuf>, has_git: bool, ctx: &Context) -> Vec<Ch
     checks
 }
 
-pub fn doctor(ctx: &Context, _args: &DoctorArgs) -> WsResult<Outcome> {
+pub fn doctor(ctx: &Context, _args: &DoctorRequest) -> WsResult<Vec<Check>> {
     let insp = inspect_config(ctx);
     let valid = insp.errors.is_empty();
     let message = if !valid {
@@ -273,7 +283,7 @@ pub fn doctor(ctx: &Context, _args: &DoctorArgs) -> WsResult<Outcome> {
     } else {
         "config file not found (using empty defaults)".to_string()
     };
-    let git_path_env = ctx.env.get("PATH").map(std::ffi::OsString::from);
+    let git_path_env = ctx.env_value("PATH").map(std::ffi::OsString::from);
     // One PATH source (the call's collected env) decides both the
     // availability check and the reported binary path.
     let has_git = git::git_binary_path(git_path_env.as_deref(), &ctx.cwd).is_some();
@@ -320,7 +330,7 @@ pub fn doctor(ctx: &Context, _args: &DoctorArgs) -> WsResult<Outcome> {
             .as_ref()
             .and_then(|d| d.lookup(pin))
             .and_then(|e| e.canonical.clone());
-        let is_dir = resolved.as_ref().is_some_and(|c| c.is_dir());
+        let is_dir = resolved.as_ref().is_some_and(|c| c.as_path().is_dir());
         checks.push(check(
             "pin",
             pin.to_string_lossy().into_owned(),
@@ -348,16 +358,16 @@ pub fn doctor(ctx: &Context, _args: &DoctorArgs) -> WsResult<Outcome> {
         }
     }
     checks.extend(workspace_checks(roots, has_git, ctx));
-    Ok(Outcome::Checks(checks))
+    Ok(checks)
 }
 
 /// Completion candidates for a `--completion` kind argument (Nushell only
 /// as a command; the enumeration logic is core logic).
-pub fn complete(ctx: &Context, args: &crate::args::CompleteArgs) -> WsResult<Outcome> {
+pub fn complete(ctx: &Context, args: &crate::requests::CompleteRequest) -> WsResult<Vec<String>> {
     let items = match args.kind {
         CompletionKind::Groups => crate::discovery::group_completions(ctx),
         CompletionKind::Kinds => Kind::ALL.iter().map(|k| k.as_str().to_string()).collect(),
         CompletionKind::Targets => crate::discovery::target_completions(ctx),
     };
-    Ok(Outcome::Completions(items))
+    Ok(items)
 }

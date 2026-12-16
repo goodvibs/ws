@@ -70,6 +70,10 @@ fn completion_target(arg: &nu_protocol::engine::ArgType<'_>) -> CompletionArg {
 pub struct Hooks<Ctx, E, Out> {
     /// Build the per-call context from the engine (environment, cwd).
     pub build_ctx: fn(&EngineInterface) -> Ctx,
+    /// Map an argument-collection failure into the domain error type.
+    /// Supplied by the host so the bridge needs no `From<Error>`
+    /// bound on `E` (hosts own that policy at their boundary).
+    pub bridge_error: fn(Error) -> E,
     /// Map a handler (or converted argument) error to a labeled error.
     pub map_error: fn(E) -> LabeledError,
     /// Render a handler outcome as a native Nushell value.
@@ -99,7 +103,7 @@ pub fn cmd<A, Ctx, E, Out, P>(
 where
     A: NuArgs + HandleArgs<Ctx, Outcome = Out, Error = E> + 'static + Sync,
     Ctx: 'static,
-    E: From<Error> + 'static,
+    E: 'static,
     Out: 'static,
     P: Plugin + Send + Sync + 'static,
 {
@@ -115,7 +119,7 @@ impl<A, Ctx, E, Out, P> SimplePluginCommand for GenericCmd<A, Ctx, E, Out, P>
 where
     A: NuArgs + HandleArgs<Ctx, Outcome = Out, Error = E> + 'static + Sync,
     Ctx: 'static,
-    E: From<Error> + 'static,
+    E: 'static,
     Out: 'static,
     P: Plugin + Send + Sync + 'static,
 {
@@ -142,7 +146,8 @@ where
     ) -> Result<Value, LabeledError> {
         let ctx = (self.hooks.build_ctx)(engine);
         let values = CallValues::from(call);
-        let args = A::from_values(&values).map_err(|e| (self.hooks.map_error)(E::from(e)))?;
+        let args = A::from_values(&values)
+            .map_err(|e| (self.hooks.map_error)((self.hooks.bridge_error)(e)))?;
         let outcome = args.handle(&ctx).map_err(self.hooks.map_error)?;
         (self.hooks.render)(&outcome, call.head)
     }

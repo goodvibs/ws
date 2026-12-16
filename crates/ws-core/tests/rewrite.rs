@@ -7,96 +7,66 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use ws_core::args::{
-    ChildAddArgs, ChildRmArgs, CreateArgs, DoctorArgs, InfoArgs, ListArgs, PathArgs, RmArgs,
-    StatusArgs, WorktreeAddArgs, WorktreeRmArgs,
-};
 use ws_core::context::Context;
 use ws_core::discovery::make_record;
 use ws_core::error::{WsError, WsResult};
+use ws_core::requests::{
+    ChildAddRequest as ChildAddArgs, ChildRmRequest as ChildRmArgs, CreateRequest as CreateArgs,
+    DoctorRequest as DoctorArgs, InfoRequest as InfoArgs, ListRequest as ListArgs,
+    PathRequest as PathArgs, RmRequest as RmArgs, StatusRequest as StatusArgs,
+    WorktreeAddRequest as WorktreeAddArgs, WorktreeRmRequest as WorktreeRmArgs,
+};
 use ws_core::types::{
-    Check, Child, ChildRmOutcome, EffectKind, Kind, Outcome, RemovalOutcome, StatusRole, StatusRow,
+    Check, Child, ChildRmOutcome, EffectKind, Kind, RemovalOutcome, StatusRole, StatusRow,
     Workspace,
 };
 
-/// Test-local unwrappers over the typed handlers: each takes the
-/// command's real args struct and only peels the `Outcome` into the
-/// shape a given test asserts on.
+/// Test-local wrappers over the typed core operations: each takes
+/// the command's domain request and returns the concrete result
+/// shape a given test asserts on (no erased outcome to peel).
 fn list_workspaces(ctx: &Context, args: &ListArgs) -> WsResult<Vec<Workspace>> {
-    match ws_core::ops::list_workspaces(ctx, args)? {
-        Outcome::Workspaces(rows) => Ok(rows),
-        _ => unreachable!(),
-    }
+    ws_core::ops::list_workspaces(ctx, args)
 }
 
 fn info(ctx: &Context, args: &InfoArgs) -> WsResult<Workspace> {
-    match ws_core::ops::info(ctx, args)? {
-        Outcome::Workspace(rec) => Ok(rec),
-        _ => unreachable!(),
-    }
+    ws_core::ops::info(ctx, args)
 }
 
 fn resolve_path(ctx: &Context, args: &PathArgs) -> WsResult<PathBuf> {
-    match ws_core::ops::resolve_path(ctx, args)? {
-        Outcome::Text(s) => Ok(PathBuf::from(s)),
-        _ => unreachable!(),
-    }
+    let text = ws_core::ops::resolve_path(ctx, args)?;
+    Ok(PathBuf::from(text))
 }
 
 fn create_workspace(ctx: &Context, args: &CreateArgs) -> WsResult<Workspace> {
-    match ws_core::ops::create_workspace(ctx, args)? {
-        Outcome::Workspace(rec) => Ok(rec),
-        _ => unreachable!(),
-    }
+    ws_core::ops::create_workspace(ctx, args)
 }
 
 fn child_add(ctx: &Context, args: &ChildAddArgs) -> WsResult<Child> {
-    match ws_core::ops::child_add(ctx, args)? {
-        Outcome::Child(child) => Ok(child),
-        _ => unreachable!(),
-    }
+    ws_core::ops::child_add(ctx, args)
 }
 
 fn workspace_status(ctx: &Context, args: &StatusArgs) -> WsResult<Vec<StatusRow>> {
-    match ws_core::ops::workspace_status(ctx, args)? {
-        Outcome::Statuses(rows) => Ok(rows),
-        _ => unreachable!(),
-    }
+    ws_core::ops::workspace_status(ctx, args)
 }
 
 fn doctor(ctx: &Context, args: &DoctorArgs) -> Vec<Check> {
-    match ws_core::ops::doctor(ctx, args).unwrap() {
-        Outcome::Checks(checks) => checks,
-        _ => unreachable!(),
-    }
+    ws_core::ops::doctor(ctx, args).unwrap()
 }
 
 fn remove_workspace(ctx: &Context, args: &RmArgs) -> WsResult<RemovalOutcome> {
-    match ws_core::removal::remove_workspace(ctx, args)? {
-        Outcome::Removal(outcome) => Ok(outcome),
-        _ => unreachable!(),
-    }
+    ws_core::removal::remove_workspace(ctx, args)
 }
 
 fn worktree_remove(ctx: &Context, args: &WorktreeRmArgs) -> WsResult<RemovalOutcome> {
-    match ws_core::removal::worktree_remove(ctx, args)? {
-        Outcome::Removal(outcome) => Ok(outcome),
-        _ => unreachable!(),
-    }
+    ws_core::removal::worktree_remove(ctx, args)
 }
 
 fn child_remove(ctx: &Context, args: &ChildRmArgs) -> WsResult<ChildRmOutcome> {
-    match ws_core::removal::child_remove(ctx, args)? {
-        Outcome::ChildRm(outcome) => Ok(outcome),
-        _ => unreachable!(),
-    }
+    ws_core::removal::child_remove(ctx, args)
 }
 
 fn worktree_add(ctx: &Context, args: &WorktreeAddArgs) -> WsResult<Workspace> {
-    match ws_core::worktree::worktree_add(ctx, args)? {
-        Outcome::Workspace(rec) => Ok(rec),
-        _ => unreachable!(),
-    }
+    ws_core::worktree::worktree_add(ctx, args)
 }
 
 struct Fixture {
@@ -218,8 +188,7 @@ fn config_symlink_valid_then_dangling_is_invalid() {
     let link = fx.root.join("link.toml");
     #[cfg(unix)]
     std::os::unix::fs::symlink(&target, &link).unwrap();
-    let mut ctx = fx.ctx.clone();
-    ctx.config_path = link.clone();
+    let ctx = fx.ctx.clone().with_config_path(link.clone());
     assert!(list_workspaces(
         &ctx,
         &ListArgs {
@@ -340,8 +309,6 @@ fn two_aliases_one_row_but_bare_name_is_ambiguous() {
             &fx.ctx,
             &PathArgs {
                 target: Some("work/dup".into()),
-                pick: false,
-                lenient: false,
             },
         )
         .unwrap();
@@ -349,8 +316,6 @@ fn two_aliases_one_row_but_bare_name_is_ambiguous() {
             &fx.ctx,
             &PathArgs {
                 target: Some("work/dup2".into()),
-                pick: false,
-                lenient: false,
             },
         )
         .unwrap();
@@ -1113,10 +1078,9 @@ fn status_plain_dirty_and_git_failure() {
 #[test]
 fn doctor_reports_invalid_config_but_runs() {
     let fx = Fixture::new();
-    let mut ctx = fx.ctx.clone();
     let bad_cfg = fx.root.join("bad.toml");
     std::fs::write(&bad_cfg, "groups = 5\n").unwrap();
-    ctx.config_path = bad_cfg;
+    let ctx = fx.ctx.clone().with_config_path(bad_cfg);
     let checks = doctor(&ctx, &DoctorArgs {});
     assert!(checks.iter().any(|c| c.check == "config" && !c.ok));
     assert!(checks.iter().any(|c| c.check == "binary"));
@@ -1254,9 +1218,9 @@ fn child_delete_partial_when_detach_fails_then_retry_detaches() {
     let fx = Fixture::new();
     let (_repo, parent, wt) = make_task_with_owned_worktree(&fx);
     // Break manifest locking deterministically: state/locks is a file.
-    let locks = fx.ctx.state_dir.join("locks");
+    let locks = fx.ctx.state_dir().join("locks");
     let _ = std::fs::remove_dir_all(&locks);
-    std::fs::create_dir_all(&fx.ctx.state_dir).unwrap();
+    std::fs::create_dir_all(fx.ctx.state_dir()).unwrap();
     std::fs::write(&locks, "not a directory").unwrap();
     let e = child_remove(
         &fx.ctx,
@@ -1343,15 +1307,14 @@ fn writer_lock_fails_closed_when_state_dir_unusable() {
     let fx = Fixture::new();
     let bad_state = fx.root.join("state-file");
     std::fs::write(&bad_state, "not a dir").unwrap();
-    let mut ctx = fx.ctx.clone();
-    ctx.state_dir = bad_state;
+    let ctx = fx.ctx.clone().with_state_dir(bad_state);
     assert!(ws_core::locking::writer_lock(&ctx).is_err());
 }
 
 #[test]
 fn writer_lock_blocks_until_released() {
     let fx = Fixture::new();
-    let held = ws_core::locking::FileLock::acquire(&fx.ctx.state_dir.join("writer.lock")).unwrap();
+    let held = ws_core::locking::writer_lock(&fx.ctx).unwrap();
     let ctx = fx.ctx.clone();
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {

@@ -16,6 +16,11 @@ pub struct GitOutput {
     pub code: Option<i32>,
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
+    /// True when the process could not be launched at all (spawn
+    /// failure), as opposed to Git running and exiting nonzero.
+    /// `code` remains `Some(127)` for compatibility with existing
+    /// failure handling; this flag is the internal distinction.
+    pub launch_failed: bool,
 }
 
 impl GitOutput {
@@ -24,6 +29,7 @@ impl GitOutput {
             code: Some(code),
             stdout: stdout.as_bytes().to_vec(),
             stderr: stderr.as_bytes().to_vec(),
+            launch_failed: false,
         }
     }
     pub fn success(&self) -> bool {
@@ -86,11 +92,13 @@ impl GitRunner for SubprocessGitRunner {
                 code: o.status.code(),
                 stdout: o.stdout,
                 stderr: o.stderr,
+                launch_failed: false,
             },
             Err(e) => GitOutput {
                 code: Some(127),
                 stdout: Vec::new(),
                 stderr: format!("could not run git: {e}").into_bytes(),
+                launch_failed: true,
             },
         }
     }
@@ -106,29 +114,84 @@ pub struct RecordedGitCall {
     pub no_optional_locks: bool,
 }
 
-/// Deterministic runner for tests: returns queued outputs in order,
-/// then empty successes, recording every call so tests can assert
-/// directory choice, argv, and the locks flag instead of trusting
-/// that the right Git command ran somewhere.
+/// One expected invocation for [`FakeGitRunner`]. Unset matchers do
+/// not constrain the call; set matchers must match exactly.
+#[derive(Debug, Clone)]
+pub struct ExpectedGitCall {
+    /// `None`: any directory. `Some(None)`: no directory.
+    /// `Some(Some(p))`: exactly `p`.
+    pub dir: Option<Option<PathBuf>>,
+    pub args: Option<Vec<OsString>>,
+    pub no_optional_locks: Option<bool>,
+    pub output: GitOutput,
+}
+
+impl ExpectedGitCall {
+    pub fn new(output: GitOutput) -> Self {
+        ExpectedGitCall {
+            dir: None,
+            args: None,
+            no_optional_locks: None,
+            output,
+        }
+    }
+
+    pub fn dir(mut self, dir: &Path) -> Self {
+        self.dir = Some(Some(dir.to_path_buf()));
+        self
+    }
+
+    pub fn args(mut self, args: &[&str]) -> Self {
+        self.args = Some(args.iter().map(OsString::from).collect());
+        self
+    }
+
+    pub fn locks(mut self, no_optional_locks: bool) -> Self {
+        self.no_optional_locks = Some(no_optional_locks);
+        self
+    }
+}
+
+/// Strict deterministic runner for tests: expectations are consumed
+/// in order, any unexpected invocation (including calls past the end
+/// of the queue) panics, and mismatched directory/argv/locks-flag
+/// expectations panic with both sides shown. Recording remains
+/// available for assertions after the fact. This replaces the old
+/// exhausted-queue-implicit-success behavior, under which an
+/// unexpected Git mutation could silently pass a test.
 pub struct FakeGitRunner {
-    outputs: Mutex<VecDeque<GitOutput>>,
+    expectations: Mutex<VecDeque<ExpectedGitCall>>,
     calls: Arc<Mutex<Vec<RecordedGitCall>>>,
 }
 
 impl FakeGitRunner {
     pub fn new(outputs: Vec<GitOutput>) -> Self {
+        Self::with_expectations(
+            outputs
+                .into_iter()
+                .map(ExpectedGitCall::new)
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    pub fn with_expectations(expectations: Vec<ExpectedGitCall>) -> Self {
         FakeGitRunner {
-            outputs: Mutex::new(outputs.into()),
+            expectations: Mutex::new(expectations.into()),
             calls: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
+    /// Strict empty fake: any Git invocation panics.
     pub fn succeeding() -> Self {
         Self::new(Vec::new())
     }
 
     pub fn arc(outputs: Vec<GitOutput>) -> Arc<dyn GitRunner> {
         Arc::new(Self::new(outputs))
+    }
+
+    pub fn arc_expectations(expectations: Vec<ExpectedGitCall>) -> Arc<dyn GitRunner> {
+        Arc::new(Self::with_expectations(expectations))
     }
 
     /// A recording fake plus its runner handle: keep the first to
@@ -140,23 +203,71 @@ impl FakeGitRunner {
         (fake, runner)
     }
 
+    pub fn recording_arc_expectations(
+        expectations: Vec<ExpectedGitCall>,
+    ) -> (Arc<FakeGitRunner>, Arc<dyn GitRunner>) {
+        let fake = Arc::new(Self::with_expectations(expectations));
+        let runner: Arc<dyn GitRunner> = fake.clone();
+        (fake, runner)
+    }
+
     pub fn calls(&self) -> Vec<RecordedGitCall> {
         self.calls.lock().unwrap().clone()
+    }
+
+    pub fn remaining(&self) -> usize {
+        self.expectations.lock().unwrap().len()
+    }
+
+    /// Fail if scripted expectations were never consumed (the code
+    /// under test made fewer Git calls than the test intended).
+    pub fn assert_finished(&self) {
+        let remaining = self.remaining();
+        assert!(
+            remaining == 0,
+            "FakeGitRunner: {remaining} unconsumed expectation(s) remain"
+        );
     }
 }
 
 impl GitRunner for FakeGitRunner {
     fn run(&self, dir: Option<&Path>, args: &[OsString], no_optional_locks: bool) -> GitOutput {
-        self.calls.lock().unwrap().push(RecordedGitCall {
+        let call = RecordedGitCall {
             dir: dir.map(|d| d.to_path_buf()),
             args: args.to_vec(),
             no_optional_locks,
-        });
-        self.outputs
+        };
+        self.calls.lock().unwrap().push(call.clone());
+        let expected = self
+            .expectations
             .lock()
             .unwrap()
             .pop_front()
-            .unwrap_or_else(|| GitOutput::new(0, "", ""))
+            .unwrap_or_else(|| {
+                panic!(
+                    "FakeGitRunner: unexpected git call (no expectations left): dir={:?} args={:?} no_optional_locks={}",
+                    call.dir, call.args, call.no_optional_locks
+                )
+            });
+        if let Some(want_dir) = &expected.dir {
+            assert_eq!(
+                &call.dir, want_dir,
+                "FakeGitRunner: git call directory mismatch"
+            );
+        }
+        if let Some(want_args) = &expected.args {
+            assert_eq!(
+                &call.args, want_args,
+                "FakeGitRunner: git call argv mismatch"
+            );
+        }
+        if let Some(want_locks) = expected.no_optional_locks {
+            assert_eq!(
+                call.no_optional_locks, want_locks,
+                "FakeGitRunner: git call --no-optional-locks mismatch"
+            );
+        }
+        expected.output
     }
 }
 
@@ -1101,7 +1212,10 @@ mod tests {
         let common = dir.join("common");
         let main = dir.join("main");
         let target = dir.join("wt");
-        let (fake, runner) = FakeGitRunner::recording_arc(Vec::new());
+        let (fake, runner) = FakeGitRunner::recording_arc(vec![
+            GitOutput::new(0, "", ""),
+            GitOutput::new(0, "", ""),
+        ]);
         let ctx = Context::from_env_pairs(
             dir.clone(),
             [("HOME".to_string(), dir.to_string_lossy().into_owned())],
@@ -1175,7 +1289,10 @@ mod tests {
     #[test]
     fn fake_runner_records_dir_argv_and_locks_flag() {
         let dir = temp_dir("record");
-        let (fake, runner) = FakeGitRunner::recording_arc(vec![GitOutput::new(0, "", "")]);
+        let (fake, runner) = FakeGitRunner::recording_arc(vec![
+            GitOutput::new(0, "", ""),
+            GitOutput::new(0, "", ""),
+        ]);
         let ctx = Context::from_env_pairs(
             dir.clone(),
             [("HOME".to_string(), dir.to_string_lossy().into_owned())],
@@ -1205,6 +1322,49 @@ mod tests {
         assert_eq!(calls.len(), 2);
         assert!(calls[1].no_optional_locks);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[should_panic(expected = "unexpected git call")]
+    fn fake_runner_panics_on_unexpected_call() {
+        let fake = FakeGitRunner::succeeding();
+        let _ = fake.run(None, &[OsString::from("status")], false);
+    }
+
+    #[test]
+    #[should_panic(expected = "argv mismatch")]
+    fn fake_runner_panics_on_argv_mismatch() {
+        let fake =
+            FakeGitRunner::with_expectations(vec![
+                ExpectedGitCall::new(GitOutput::new(0, "", "")).args(&["status"])
+            ]);
+        let _ = fake.run(None, &[OsString::from("fetch")], false);
+    }
+
+    #[test]
+    fn fake_runner_expectations_match_and_finish() {
+        let dir = temp_dir("expect");
+        let (fake, runner) = FakeGitRunner::recording_arc_expectations(vec![ExpectedGitCall::new(
+            GitOutput::new(0, "", ""),
+        )
+        .dir(&dir)
+        .args(&["show-ref", "--verify", "--quiet", "--", "refs/heads/main"])
+        .locks(false)]);
+        let ctx = Context::from_env_pairs(
+            dir.clone(),
+            [("HOME".to_string(), dir.to_string_lossy().into_owned())],
+        )
+        .with_git_runner(runner);
+        assert!(has_ref(&ctx, &dir, "refs/heads/main").unwrap());
+        fake.assert_finished();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[should_panic(expected = "unconsumed expectation")]
+    fn fake_runner_assert_finished_flags_leftovers() {
+        let fake = FakeGitRunner::new(vec![GitOutput::new(0, "", "")]);
+        fake.assert_finished();
     }
 
     #[test]
@@ -1273,6 +1433,7 @@ mod tests {
         let mut outputs = snap([&[], &[], &[]]);
         outputs.extend(snap([&["origin"], &[], &[]]));
         outputs.extend(snap([&["origin"], &[], &[]]));
+        outputs.push(GitOutput::new(0, "", "")); // the single unset-all
         let (fake, ctx) = ctx_with(&dir, outputs);
         let mut tracking = TrackingSnapshot::capture(&ctx, &dir, "feat");
         tracking.record_after(&ctx, &dir);
@@ -1296,6 +1457,11 @@ mod tests {
         let mut outputs = snap(before);
         outputs.extend(snap(after));
         outputs.extend(snap(after));
+        outputs.extend([
+            GitOutput::new(0, "", ""), // unset-all
+            GitOutput::new(0, "", ""), // re-add origin
+            GitOutput::new(0, "", ""), // re-add upstream
+        ]);
         let (fake, ctx) = ctx_with(&dir, outputs);
         let mut tracking = TrackingSnapshot::capture(&ctx, &dir, "feat");
         tracking.record_after(&ctx, &dir);

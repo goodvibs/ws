@@ -5,6 +5,7 @@ members = [
     "crates/nu-bridge-derive",
     "crates/ws-gen",
     "crates/ws-core",
+    "crates/ws-commands",
     "crates/ws-cli",
     "crates/ws-nu",
     "crates/ws-rex",

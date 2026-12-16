@@ -203,6 +203,7 @@ local state = {
   rpc_calls = {},
   rpc_payloads = {},
   reserve_queue = {},
+  prepare_queue = {},
   create_queue = {},
 }
 
@@ -215,6 +216,7 @@ local function reset()
   state.rpc_calls = {}
   state.rpc_payloads = {}
   state.reserve_queue = {}
+  state.prepare_queue = {}
   state.create_queue = {}
 end
 
@@ -226,11 +228,26 @@ local rex = {}
 
 function rex.exec(cmd, opts)
   local bin = cmd[1]
-  if bin == "/fake/helper" then
+  if bin == "/fake/helper" or bin == "/fake/helper2" then
     -- Helper protocol: argv {helper, op}, stdin JSON carries server + args.
+    -- "/fake/helper2" additionally speaks the coordinator protocol:
+    -- probe advertises it, and prepare_open pops scripted outcomes.
+    -- (The adapter caches the probe result per binary, so the legacy
+    -- tests above keep exercising the fallback flow on "/fake/helper".)
     local op = cmd[2]
     table.insert(state.helper_ops, op)
-    if op == "revision" then
+    if bin == "/fake/helper2" and op == "probe" then
+      return ok_json({ protocol = 2, status = "ok",
+        operations = { "probe", "prepare_open", "settle_create", "reconcile_claim" } })
+    elseif bin == "/fake/helper2" and op == "prepare_open" then
+      local r = table.remove(state.prepare_queue, 1)
+      assert(r, "no scripted prepare_open result")
+      return ok_json(r)
+    elseif bin == "/fake/helper2" and op == "settle_create" then
+      return ok_json({ status = "ok" })
+    elseif bin == "/fake/helper2" and op == "reconcile_claim" then
+      return ok_json({ status = "ok", released = true, verdict = "rejected" })
+    elseif op == "revision" then
       return ok_json({ revision = 1 })
     elseif op == "snapshot" then
       return ok_json({ status = "ok", revision = 1, mappings = state.mappings })
@@ -304,6 +321,7 @@ _G.rex = rex
 local M = dofile(here .. "/../ws.lua")
 
 local OPTS = { ws_bin = "/fake/ws", store_bin = "/fake/helper" }
+local OPTS2 = { ws_bin = "/fake/ws", store_bin = "/fake/helper2" }
 local failures = 0
 
 local function check(cond, label)
@@ -550,6 +568,68 @@ check(opened_ok and opened.existing == true and opened.session_id == "s1",
   "mapped live session is selected")
 check(not ops_seen("reserve"), "selecting an existing session never reserves")
 check(rpc_count("session.create") == 0, "selecting an existing session creates nothing")
+
+-- 16. coordinator open: prepare authorizes, settle records ------------
+
+reset()
+state.ws_queue = { { stdout = "/ws1\n" } }
+state.prepare_queue = { { status = "create", token = "tok-c1" } }
+state.create_queue = { { result = { session_id = "s-coord" } } }
+opened_ok, opened = pcall(M.open, nil, "/ws1", {}, OPTS2)
+check(opened_ok and opened.session_id == "s-coord", "coordinator open creates under the prepared claim")
+check(ops_seen("probe"), "coordinator availability probed without side effects")
+check(ops_seen("prepare_open"), "coordinator prepares the open")
+check(ops_seen("settle_create"), "coordinator settles the confirmed creation")
+check(not ops_seen("reserve") and not ops_seen("record"),
+  "coordinator open never drives reserve/record directly")
+check(create_keys()[1] == "tok-c1", "create carries the coordinator claim token as idempotency key")
+check(rpc_count("session.create") == 1, "coordinator open issues one create")
+
+-- 17. coordinator open: mapped session selected ------------------------
+
+reset()
+state.ws_queue = { { stdout = "/ws1\n" } }
+state.prepare_queue = { { status = "mapped", session_id = "s1", label = "ws1" } }
+opened_ok, opened = pcall(M.open, nil, "/ws1", {}, OPTS2)
+check(opened_ok and opened.existing == true and opened.session_id == "s1",
+  "coordinator mapped session is selected")
+check(rpc_count("session.create") == 0, "coordinator mapping creates nothing")
+
+-- 18. coordinator open: uncertain claim -> recovery, no create ---------
+
+reset()
+state.ws_queue = { { stdout = "/ws1\n" } }
+state.prepare_queue = { { status = "uncertain", token = "tok-cu" } }
+local coord_uncertain_ok, coord_uncertain_err = pcall(M.open, nil, "/ws1", {}, OPTS2)
+check(not coord_uncertain_ok, "coordinator uncertain claim fails the open")
+check(tostring(coord_uncertain_err):find("tok-cu", 1, true) ~= nil,
+  "coordinator uncertain recovery carries the claim token")
+check(rpc_count("session.create") == 0, "coordinator uncertain claim issues no create")
+
+-- 19. coordinator open: conclusive rejection reconciles the claim ------
+
+reset()
+state.ws_queue = { { stdout = "/ws1\n" } }
+state.prepare_queue = { { status = "create", token = "tok-c2" } }
+state.create_queue = { { err = { code = "conflict" } } }
+local coord_reject_ok = pcall(M.open, nil, "/ws1", {}, OPTS2)
+check(not coord_reject_ok, "coordinator rejection fails the open")
+check(ops_seen("reconcile_claim"), "conclusive rejection reconciles via the coordinator")
+check(not ops_seen("release"), "coordinator rejection never releases directly")
+check(rpc_count("session.create") == 1, "conclusive rejection is never replayed")
+
+-- 20. coordinator open: candidates unattended -> ambiguous -------------
+
+reset()
+state.ws_queue = { { stdout = "/ws1\n" } }
+state.prepare_queue = { { status = "candidates", candidates = {
+  { session_id = "s2", label = "b", path = "/ws1" },
+  { session_id = "s1", label = "a", path = "/ws1" },
+} } }
+opened_ok, opened = pcall(M.open, nil, "/ws1", {}, OPTS2)
+check(opened_ok and opened.status == "ambiguous", "coordinator candidates surface as ambiguous unattended")
+check(opened.candidates[1].session_id == "s1", "coordinator candidates are sorted by session id")
+check(rpc_count("session.create") == 0, "ambiguous candidates create nothing")
 
 if failures > 0 then
   print(failures .. " check(s) failed")

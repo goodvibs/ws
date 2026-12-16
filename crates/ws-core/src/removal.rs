@@ -1,8 +1,16 @@
 //! Removal: one planner/executor for `rm`, `worktree rm`, and
-//! `child rm --delete`. Every invocation replans from current disk state;
-//! there is no durable journal, retry receipt, or operation identity.
+//! `child rm --delete`, structured in strata:
+//! - *Plan* — expansion, authorization, and observation: ephemeral
+//!   replanning from current disk state on every invocation (there
+//!   is no durable journal, retry receipt, or operation identity).
+//! - *Verification* — the pre-action gate: per-effect identity,
+//!   ownership, and Git checks immediately before mutation.
+//! - *Execution* — exhaustive closed-effect dispatch with
+//!   centralized completed/pending/uncertain accounting
+//!   ([`EffectLedger`]).
+//! - *Preview* — projection of the planned effects; a preview is
+//!   not an authorization and borrows nothing at execution time.
 
-use crate::args::{ChildRmArgs, RmArgs, WorktreeRmArgs};
 use crate::config::{load_config, Config};
 use crate::context::Context;
 use crate::discovery::select_target;
@@ -10,9 +18,10 @@ use crate::error::{Candidate, WsError, WsResult};
 use crate::git;
 use crate::manifest::{self, ChildEntry};
 use crate::paths;
+use crate::requests::{ChildRmRequest, RmRequest, WorktreeRmRequest};
 use crate::types::{
-    Child, ChildRmOutcome, ChildRmResult, Effect, EffectKind, Kind, Outcome, Preview,
-    RemovalOutcome, RemovalResult,
+    Child, ChildRmOutcome, ChildRmResult, Effect, EffectKind, Kind, Preview, RemovalOutcome,
+    RemovalResult,
 };
 use std::path::{Path, PathBuf};
 
@@ -78,7 +87,7 @@ fn protect(ctx: &Context, cfg: &Config, entry: &Path) -> WsResult<()> {
         )));
     }
     if !link {
-        let mut roots: Vec<PathBuf> = vec![PathBuf::from("/"), ctx.home.clone()];
+        let mut roots: Vec<PathBuf> = vec![PathBuf::from("/"), ctx.home().to_path_buf()];
         for (_, root) in &cfg.groups {
             roots.push(
                 std::fs::canonicalize(root).unwrap_or_else(|_| paths::normalize_lexical(root)),
@@ -100,109 +109,17 @@ fn protect(ctx: &Context, cfg: &Config, entry: &Path) -> WsResult<()> {
 // ---------------------------------------------------------------------------
 // Git inspection for removal.
 
-fn covered(path: &Path, roots: &[PathBuf]) -> bool {
-    roots.iter().any(|r| paths::contains(r, path))
-}
-
-/// Refuse dirty worktrees (without `--force`), allowing untracked entries
-/// only inside planned child actions, and protecting tracked files that a
-/// child action would dirty. Returns whether the disposable manifest must
-/// be moved aside for Git's own final check.
-fn check_clean(ctx: &Context, dir: &Path, roots: &[PathBuf], disposable: bool) -> WsResult<bool> {
-    for tracked in git::tracked_files(ctx, dir)? {
-        if tracked.is_submodule() {
-            return Err(WsError::git_refused(format!(
-                "worktree contains a submodule; use --force: ({})",
-                dir.display()
-            )));
-        }
-        if covered(&tracked.path, roots) {
-            return Err(WsError::git_refused(format!(
-                "child removal would dirty tracked files in worktree: ({})",
-                dir.display()
-            )));
-        }
-    }
-    let mut move_manifest = false;
-    for entry in git::porcelain_status(ctx, dir)? {
-        if entry.is_untracked() && entry.path == ".ws.toml" && disposable {
-            move_manifest = true;
-        } else if !(entry.is_untracked() && covered(&dir.join(&entry.path), roots)) {
-            return Err(WsError::git_refused(format!(
-                "refusing to remove dirty worktree without --force: ({}) ({})",
-                dir.display(),
-                entry.row()
-            )));
-        }
-    }
-    Ok(move_manifest)
-}
-
-fn git_worktree_remove(
-    ctx: &Context,
-    dir: &Path,
-    common: &Path,
-    dir_id: &paths::Identity,
-    move_manifest: bool,
-    force: bool,
-) -> WsResult<()> {
-    let manifest_file = dir.join(".ws.toml");
-    let mut hold: Option<PathBuf> = None;
-    if move_manifest {
-        let n = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.subsec_nanos())
-            .unwrap_or(0);
-        let hold_dir = dir
-            .parent()
-            .unwrap_or(Path::new("/"))
-            .join(format!(".ws-manifest-{}-{n}", std::process::id()));
-        std::fs::create_dir(&hold_dir)
-            .map_err(|e| WsError::io(format!("could not stage manifest aside: {e}")))?;
-        std::fs::rename(&manifest_file, hold_dir.join(".ws.toml")).map_err(|e| {
-            let _ = std::fs::remove_dir(&hold_dir);
-            WsError::io(format!("could not stage manifest aside: {e}"))
-        })?;
-        hold = Some(hold_dir);
-    }
-    if let Err(failure) = git::remove_registered_worktree(ctx, common, dir, force) {
-        if let Some(hold_dir) = &hold {
-            let original_ok = paths::check_ancestors(dir).is_ok()
-                && paths::identity_of(dir).as_ref() == Some(dir_id)
-                && !paths::entry_exists(&manifest_file);
-            if original_ok {
-                let _ = std::fs::rename(hold_dir.join(".ws.toml"), &manifest_file);
-                if !paths::entry_exists(&manifest_file) {
-                    let _ = std::fs::remove_dir(hold_dir);
-                }
-            }
-            return Err(WsError::git_failed(format!(
-                "git worktree remove failed for ({}): {failure}; original manifest preserved in ({})",
-                dir.display(),
-                hold_dir.display()
-            )));
-        }
-        return Err(WsError::git_failed(format!(
-            "git worktree remove failed for ({}): {failure}",
-            dir.display()
-        )));
-    }
-    if let Some(hold_dir) = hold {
-        let _ = std::fs::remove_file(hold_dir.join(".ws.toml"));
-        let _ = std::fs::remove_dir(&hold_dir);
-    }
-    Ok(())
-}
-
 // ---------------------------------------------------------------------------
-// Plan construction.
+// Plan construction (expansion, authorization, observation).
 
 #[derive(Debug, Clone)]
 struct Node {
     path: PathBuf,
     id: paths::Identity,
     kind: Kind,
-    snapshot: manifest::Snapshot,
+    /// Manifest observation: inspected for real directories,
+    /// not-applicable for symlink nodes (never read through the alias).
+    observation: manifest::ManifestObservation,
     edges: Vec<ChildEntry>,
     disposable: bool,
     git: Option<git::CheckoutInspection>,
@@ -286,23 +203,22 @@ fn collect_node(
         }
         k
     };
-    let (snapshot, edges, disposable) = if kind == Kind::Symlink {
-        (manifest::Snapshot::uninspected(key), Vec::new(), false)
+    let observation = if kind == Kind::Symlink {
+        manifest::ManifestObservation::not_applicable(key)
     } else {
-        let snapshot = manifest::Snapshot::take(key)?;
-        let disposable = snapshot.disposable();
-        let edges = snapshot.children(ctx)?;
-        (snapshot, edges, disposable)
+        manifest::ManifestObservation::inspect(key)?
     };
+    let edges = observation.children(ctx)?;
+    let disposable = observation.disposable();
     if !recursive && !edges.is_empty() {
-        return Err(WsError::with_details(
-            crate::error::ErrorCode::Ownership,
+        return Err(WsError::has_children(
             format!(
                 "workspace has {} child registrations; deal with children first or pass --recursive: ({})",
                 edges.len(),
                 key.display()
             ),
-            crate::error::Details::Json(serde_json::json!({ "path": key.to_string_lossy(), "children": edges.len() })),
+            key.to_string_lossy().into_owned(),
+            edges.len(),
         ));
     }
     let git = git::inspect_checkout(ctx, key, kind)?;
@@ -310,7 +226,7 @@ fn collect_node(
         path: key.to_path_buf(),
         id,
         kind,
-        snapshot,
+        observation,
         edges,
         disposable,
         git,
@@ -324,7 +240,7 @@ fn collect_node(
         .map(|n| n.edges.iter().filter(|e| e.child.owned).cloned().collect())
         .unwrap_or_default();
     for edge in &owned_edges {
-        manifest::assert_owned(&ctx.home, key, key, &edge.child)?;
+        assert_owned_at(ctx, key, &edge.child)?;
         let ekey = removal_key(&edge.entry)?;
         if paths::entry_exists(&ekey) {
             collect_node(ctx, cfg, &ekey, recursive, stack, known)?;
@@ -437,9 +353,294 @@ fn order_nodes(nodes: &mut [Node], force: bool) -> WsResult<Vec<usize>> {
     Ok(ordered)
 }
 
+struct SelectedChild {
+    entry: ChildEntry,
+    snapshot: manifest::Snapshot,
+}
+
+fn find_child(
+    ctx: &Context,
+    parent_canonical: &Path,
+    reference: &str,
+    hint_entry: Option<&Path>,
+    hint_canonical: Option<&Path>,
+) -> WsResult<SelectedChild> {
+    let snapshot = manifest::Snapshot::take(parent_canonical)?;
+    if snapshot.entries().is_empty() {
+        return Err(WsError::not_found(format!(
+            "workspace has no children: ({})",
+            parent_canonical.display()
+        )));
+    }
+    if reference.trim().is_empty() {
+        return Err(WsError::invalid_path("child reference must not be empty"));
+    }
+    let records: Vec<ChildEntry> = snapshot.children(ctx)?;
+    let ref_entry = manifest::child_entry_path(parent_canonical, ctx.home(), reference);
+    let ref_canonical = std::fs::canonicalize(&ref_entry)
+        .ok()
+        .or_else(|| hint_canonical.map(|p| p.to_path_buf()));
+    let tiers: Vec<Vec<usize>> = vec![
+        records
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.child.raw_path == reference)
+            .map(|(i, _)| i)
+            .collect(),
+        records
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| {
+                r.entry == ref_entry
+                    || hint_entry
+                        .map(|h| r.entry == paths::normalize_lexical(h))
+                        .unwrap_or(false)
+            })
+            .map(|(i, _)| i)
+            .collect(),
+        records
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| {
+                let base = r
+                    .entry
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                ref_canonical
+                    .as_ref()
+                    .map(|c| r.child.path == c.to_string_lossy())
+                    .unwrap_or(false)
+                    || r.child.name == reference
+                    || base == reference
+            })
+            .map(|(i, _)| i)
+            .collect(),
+    ];
+    for tier in &tiers {
+        if tier.len() == 1 {
+            let rec = records[tier[0]].clone();
+            return Ok(SelectedChild {
+                entry: rec,
+                snapshot,
+            });
+        }
+        if tier.len() > 1 {
+            let candidates: Vec<Candidate> = tier
+                .iter()
+                .map(|&i| Candidate::child_path(records[i].child.path.clone()))
+                .collect();
+            let names: Vec<String> = tier
+                .iter()
+                .map(|&i| records[i].child.path.clone())
+                .collect();
+            return Err(WsError::ambiguous(
+                format!(
+                    "ambiguous child reference '{reference}': ({})",
+                    names.join(", ")
+                ),
+                candidates,
+            ));
+        }
+    }
+    Err(WsError::not_found(format!(
+        "child not found in ({}): ({reference})",
+        parent_canonical.display()
+    )))
+}
+
+fn build_child_plan(
+    ctx: &Context,
+    cfg: &Config,
+    parent_target: Option<&str>,
+    reference: &str,
+    delete: bool,
+    force: bool,
+) -> WsResult<Plan> {
+    let parent_sel = select_target(ctx, cfg, parent_target, false)?;
+    let parent_entry = parent_sel.entry.clone();
+    let parent_canonical = parent_sel.canonical_required()?;
+    if delete && paths::is_symlink_entry(parent_entry.as_path()) {
+        return Err(WsError::invalid_path(format!(
+            "parent must be a real workspace directory: ({}); use the real path",
+            parent_entry
+        )));
+    }
+    let hint = select_target(ctx, cfg, Some(reference), true).ok();
+    let hint_entry = hint.as_ref().map(|h| h.entry.to_path_buf());
+    let hint_canonical = hint
+        .as_ref()
+        .and_then(|h| h.canonical.clone())
+        .map(|c| c.into_path());
+    let selected = find_child(
+        ctx,
+        parent_canonical.as_path(),
+        reference,
+        hint_entry.as_deref(),
+        hint_canonical.as_deref(),
+    )?;
+    let child_before = selected.entry.child.clone();
+    let parent_key =
+        removal_key(parent_entry.as_path()).unwrap_or_else(|_| parent_canonical.to_path_buf());
+    // The manifest snapshot / authorizer are anchored at the real parent.
+    let parent_key = if delete {
+        parent_key
+    } else {
+        parent_canonical.to_path_buf()
+    };
+    let parent_id = paths::identity_of(&parent_key).ok_or_else(|| {
+        WsError::not_found(format!(
+            "parent workspace directory does not exist: ({})",
+            parent_key.display()
+        ))
+    })?;
+    let authorizer = Authorizer {
+        parent_key: parent_key.clone(),
+        parent_id,
+        snapshot: selected.snapshot.clone(),
+        selected: selected.entry.clone(),
+    };
+    if !delete {
+        let mut plan = Plan {
+            cfg: cfg.clone(),
+            root_key: selected.entry.entry.clone(),
+            root_kind: child_before.kind,
+            nodes: Vec::new(),
+            authorizer: Some(authorizer),
+            child_delete: false,
+            child_before: Some(child_before),
+            planned: Vec::new(),
+        };
+        plan.planned = planned_effects(&plan);
+        return Ok(plan);
+    }
+    if !child_before.owned {
+        return Err(WsError::ownership(format!(
+            "refusing to delete non-owned child: ({})",
+            child_before.path
+        )));
+    }
+    manifest::assert_owned(ctx.home(), &parent_entry, &parent_canonical, &child_before)?;
+    let entry_key = removal_key(&selected.entry.entry)?;
+    let present = paths::entry_exists(&entry_key);
+    if present {
+        let mut nodes: Vec<Node> = Vec::new();
+        collect_node(ctx, cfg, &entry_key, false, &mut Vec::new(), &mut nodes)?;
+        let order = order_nodes(&mut nodes, force)?;
+        let ordered: Vec<Node> = order.iter().map(|&i| nodes[i].clone()).collect();
+        let plan = Plan {
+            cfg: cfg.clone(),
+            root_key: entry_key,
+            root_kind: child_before.kind,
+            nodes: ordered,
+            authorizer: Some(authorizer),
+            child_delete: true,
+            child_before: Some(child_before),
+            planned: Vec::new(),
+        };
+        // The authorizer anchor for child deletion is the real parent path.
+        let mut plan = plan;
+        if let Some(auth) = &mut plan.authorizer {
+            auth.parent_key = parent_canonical.to_path_buf();
+            auth.parent_id =
+                paths::identity_of(parent_canonical.as_path()).unwrap_or(auth.parent_id.clone());
+        }
+        // Planned effects are computed once, after the anchor rewiring.
+        plan.planned = planned_effects(&plan);
+        gate(ctx, &plan, &[], force, GateOrder::RevalidateFirst, None)?;
+        Ok(plan)
+    } else {
+        let mut plan = Plan {
+            cfg: cfg.clone(),
+            root_key: entry_key,
+            root_kind: child_before.kind,
+            nodes: Vec::new(),
+            authorizer: Some({
+                let mut a = authorizer;
+                a.parent_key = parent_canonical.to_path_buf();
+                a.parent_id =
+                    paths::identity_of(parent_canonical.as_path()).unwrap_or(a.parent_id.clone());
+                a
+            }),
+            child_delete: true,
+            child_before: Some(child_before),
+            planned: Vec::new(),
+        };
+        plan.planned = planned_effects(&plan);
+        Ok(plan)
+    }
+}
+
+fn build_rm_plan(
+    ctx: &Context,
+    cfg: &Config,
+    target: Option<&str>,
+    recursive: bool,
+    force: bool,
+    worktree_only: bool,
+) -> WsResult<Plan> {
+    let sel = select_target(ctx, cfg, target, true)?;
+    let root_key = removal_key(sel.entry.as_path())?;
+    if worktree_only && paths::is_symlink_entry(&root_key) {
+        return Err(WsError::protected(format!(
+            "refusing worktree removal through a symlink; use the real path: ({})",
+            root_key.display()
+        )));
+    }
+    if !paths::entry_exists(&root_key) {
+        return Err(WsError::not_found(format!(
+            "workspace directory does not exist: ({})",
+            root_key.display()
+        )));
+    }
+    let mut nodes: Vec<Node> = Vec::new();
+    collect_node(ctx, cfg, &root_key, recursive, &mut Vec::new(), &mut nodes)?;
+    let root_kind = nodes
+        .iter()
+        .find(|n| n.path == root_key)
+        .map(|n| n.kind)
+        .unwrap_or(Kind::Default);
+    if worktree_only && root_kind != Kind::Worktree {
+        return Err(WsError::git_refused(format!(
+            "refusing to remove (not a linked git worktree): ({})",
+            root_key.display()
+        )));
+    }
+    let order = order_nodes(&mut nodes, force)?;
+    let ordered: Vec<Node> = order.iter().map(|&i| nodes[i].clone()).collect();
+    let mut plan = Plan {
+        cfg: cfg.clone(),
+        root_key: root_key.clone(),
+        root_kind,
+        nodes: ordered,
+        authorizer: None,
+        child_delete: false,
+        child_before: None,
+        planned: Vec::new(),
+    };
+    // Planned effects are computed once, here, and shared by the
+    // preview and the execution pass.
+    plan.planned = planned_effects(&plan);
+    gate(ctx, &plan, &[], force, GateOrder::RevalidateFirst, None)?;
+    Ok(plan)
+}
+
 // ---------------------------------------------------------------------------
-// The pre-action gate: revalidation + per-action checks, ordered per phase
-// (before the first action and before every action).
+// Verification: the pre-action gate.
+
+/// Ownership assertion at a removal key. The key comes from
+/// `removal_key`, which canonicalizes spellings that exist at plan
+/// time, so one path honestly plays both typed roles here; the
+/// canonical role remains a time-bound observation (revalidate
+/// re-checks identity and manifest currency before every action).
+fn assert_owned_at(ctx: &Context, key: &Path, child: &crate::types::Child) -> WsResult<()> {
+    manifest::assert_owned(
+        ctx.home(),
+        &paths::EntryPath::new(key.to_path_buf()),
+        &paths::CanonicalPath::new(key.to_path_buf()),
+        child,
+    )
+}
 
 fn revalidate(ctx: &Context, plan: &Plan, done: &[PathBuf]) -> WsResult<()> {
     if let Some(auth) = &plan.authorizer {
@@ -454,12 +655,7 @@ fn revalidate(ctx: &Context, plan: &Plan, done: &[PathBuf]) -> WsResult<()> {
             )));
         }
         if !plan.nodes.is_empty() {
-            manifest::assert_owned(
-                &ctx.home,
-                &auth.parent_key,
-                &auth.parent_key,
-                &auth.selected.child,
-            )?;
+            assert_owned_at(ctx, &auth.parent_key, &auth.selected.child)?;
         }
         let fresh = manifest::Snapshot::take(&auth.parent_key)?.children(ctx)?;
         check_references(&plan.nodes, &fresh)?;
@@ -485,7 +681,7 @@ fn revalidate(ctx: &Context, plan: &Plan, done: &[PathBuf]) -> WsResult<()> {
         if node.kind == Kind::Symlink {
             continue;
         }
-        if !node.snapshot.is_current() {
+        if !node.observation.is_current() {
             return Err(WsError::stale(format!(
                 "manifest changed during removal: ({})",
                 node.path.display()
@@ -502,7 +698,7 @@ fn revalidate(ctx: &Context, plan: &Plan, done: &[PathBuf]) -> WsResult<()> {
                 && paths::is_symlink_entry(&ekey)
                 && std::fs::canonicalize(&ekey).is_err();
             if !spent_link {
-                manifest::assert_owned(&ctx.home, &node.path, &node.path, &edge.child)?;
+                assert_owned_at(ctx, &node.path, &edge.child)?;
             }
             if paths::entry_exists(&ekey) && !plan.nodes.iter().any(|n| n.path == ekey) {
                 return Err(WsError::stale(format!(
@@ -513,6 +709,44 @@ fn revalidate(ctx: &Context, plan: &Plan, done: &[PathBuf]) -> WsResult<()> {
         }
     }
     Ok(())
+}
+
+fn covered(path: &Path, roots: &[PathBuf]) -> bool {
+    roots.iter().any(|r| paths::contains(r, path))
+}
+
+/// Refuse dirty worktrees (without `--force`), allowing untracked entries
+/// only inside planned child actions, and protecting tracked files that a
+/// child action would dirty. Returns whether the disposable manifest must
+/// be moved aside for Git's own final check.
+fn check_clean(ctx: &Context, dir: &Path, roots: &[PathBuf], disposable: bool) -> WsResult<bool> {
+    for tracked in git::tracked_files(ctx, dir)? {
+        if tracked.is_submodule() {
+            return Err(WsError::git_refused(format!(
+                "worktree contains a submodule; use --force: ({})",
+                dir.display()
+            )));
+        }
+        if covered(&tracked.path, roots) {
+            return Err(WsError::git_refused(format!(
+                "child removal would dirty tracked files in worktree: ({})",
+                dir.display()
+            )));
+        }
+    }
+    let mut move_manifest = false;
+    for entry in git::porcelain_status(ctx, dir)? {
+        if entry.is_untracked() && entry.path == ".ws.toml" && disposable {
+            move_manifest = true;
+        } else if !(entry.is_untracked() && covered(&dir.join(&entry.path), roots)) {
+            return Err(WsError::git_refused(format!(
+                "refusing to remove dirty worktree without --force: ({}) ({})",
+                dir.display(),
+                entry.row()
+            )));
+        }
+    }
+    Ok(move_manifest)
 }
 
 fn check_action(ctx: &Context, node: &Node, done: &[PathBuf], force: bool) -> WsResult<bool> {
@@ -614,6 +848,253 @@ fn gate(
     Ok(disposable)
 }
 
+// ---------------------------------------------------------------------------
+// Execution: closed-effect dispatch with centralized accounting.
+
+fn git_worktree_remove(
+    ctx: &Context,
+    dir: &Path,
+    common: &Path,
+    dir_id: &paths::Identity,
+    move_manifest: bool,
+    force: bool,
+) -> WsResult<()> {
+    let manifest_file = dir.join(".ws.toml");
+    let mut hold: Option<PathBuf> = None;
+    if move_manifest {
+        let n = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or(0);
+        let hold_dir = dir
+            .parent()
+            .unwrap_or(Path::new("/"))
+            .join(format!(".ws-manifest-{}-{n}", std::process::id()));
+        std::fs::create_dir(&hold_dir)
+            .map_err(|e| WsError::io(format!("could not stage manifest aside: {e}")))?;
+        std::fs::rename(&manifest_file, hold_dir.join(".ws.toml")).map_err(|e| {
+            let _ = std::fs::remove_dir(&hold_dir);
+            WsError::io(format!("could not stage manifest aside: {e}"))
+        })?;
+        hold = Some(hold_dir);
+    }
+    if let Err(failure) = git::remove_registered_worktree(ctx, common, dir, force) {
+        if let Some(hold_dir) = &hold {
+            let original_ok = paths::check_ancestors(dir).is_ok()
+                && paths::identity_of(dir).as_ref() == Some(dir_id)
+                && !paths::entry_exists(&manifest_file);
+            if original_ok {
+                let _ = std::fs::rename(hold_dir.join(".ws.toml"), &manifest_file);
+                if !paths::entry_exists(&manifest_file) {
+                    let _ = std::fs::remove_dir(hold_dir);
+                }
+            }
+            return Err(WsError::git_failed(format!(
+                "git worktree remove failed for ({}): {failure}; original manifest preserved in ({})",
+                dir.display(),
+                hold_dir.display()
+            )));
+        }
+        return Err(WsError::git_failed(format!(
+            "git worktree remove failed for ({}): {failure}",
+            dir.display()
+        )));
+    }
+    if let Some(hold_dir) = hold {
+        let _ = std::fs::remove_file(hold_dir.join(".ws.toml"));
+        let _ = std::fs::remove_dir(&hold_dir);
+    }
+    Ok(())
+}
+
+fn detach_selected(
+    ctx: &Context,
+    guard: &crate::locking::WriterGuard,
+    plan: &Plan,
+    auth: &Authorizer,
+) -> WsResult<()> {
+    let _ = plan;
+    let raw = auth.selected.child.raw_path.clone();
+    manifest::detach_registration(ctx, guard, &auth.snapshot, &raw)
+}
+
+/// Centralized partial-failure accounting for one execution pass.
+///
+/// Every stop path in [`execute_plan`] funnels through here, so the
+/// completed/pending/uncertain classification exists in exactly one
+/// place: `completed` is what the ledger recorded as it happened,
+/// `pending` is the planned tail that never ran, and `uncertain`
+/// names the physical effect that was attempted but could not be
+/// verified complete. Nothing here persists — the ledger lives and
+/// dies with the call (no journal, receipt, or token).
+struct EffectLedger<'a> {
+    planned: &'a [Effect],
+    completed: Vec<Effect>,
+}
+
+impl<'a> EffectLedger<'a> {
+    fn new(planned: &'a [Effect]) -> Self {
+        EffectLedger {
+            planned,
+            completed: Vec::new(),
+        }
+    }
+
+    fn record(&mut self, effect: Effect) {
+        self.completed.push(effect);
+    }
+
+    /// Position of `effect` in the planned sequence (`planned.len()`
+    /// when absent, i.e. nothing is pending after it).
+    fn position(&self, effect: &Effect) -> usize {
+        self.planned
+            .iter()
+            .position(|e| e == effect)
+            .unwrap_or(self.planned.len())
+    }
+
+    /// A node effect (or its pre-action gate) failed at planned
+    /// position `pos`: everything after it is pending, and the
+    /// attempted effect itself is uncertain iff it is physical.
+    fn fail_node(&self, pos: usize, effect: &Effect, cause: WsError) -> WsError {
+        let pending: Vec<Effect> = self.planned.iter().skip(pos + 1).cloned().collect();
+        let uncertain = if effect.is_physical() {
+            Some(effect.clone())
+        } else {
+            None
+        };
+        let message = format!(
+            "removal stopped: {}; completed: {}; pending: {}",
+            cause.message,
+            effect_paths(&self.completed),
+            effect_paths(&pending)
+        );
+        WsError::partial_with_message(cause, message, self.completed.clone(), pending, uncertain)
+    }
+
+    /// The child directory was deleted but its registration could not
+    /// be detached: completed effects stand, the detach is the sole
+    /// pending item, and nothing is uncertain (the detach simply did
+    /// not happen; retrying it is the recovery).
+    fn fail_detach(&self, auth: &Authorizer, detach_effect: &Effect, cause: WsError) -> WsError {
+        let pending = vec![detach_effect.clone()];
+        let wrapped = WsError::with_details(
+            cause.code,
+            format!(
+                "child was deleted, but registration could not be detached: ({}); retry the detach: {}",
+                auth.selected.child.raw_path, cause.message
+            ),
+            cause.details.clone(),
+        );
+        let message = format!(
+            "child was deleted, but registration could not be detached: ({}); retry: {}",
+            auth.selected.child.raw_path,
+            self.completed.last().map(|_| "").unwrap_or("")
+        );
+        WsError::partial_with_message(wrapped, message, self.completed.clone(), pending, None)
+    }
+
+    fn into_effects(self) -> Vec<Effect> {
+        self.completed
+    }
+}
+
+fn effect_paths(effects: &[Effect]) -> String {
+    let paths: Vec<String> = effects.iter().map(|e| e.path.clone()).collect();
+    format!("[{}]", paths.join(", "))
+}
+
+/// Execute one node's physical effect, dispatched exhaustively on
+/// the closed [`EffectKind`] of its planned effect (not on the
+/// node's cached kind): a new effect kind must be classified here
+/// deliberately. `DetachChild` is never a node effect — detaches run
+/// through [`detach_selected`] — so it is an internal error.
+fn execute_effect(ctx: &Context, node: &Node, disposable: bool, force: bool) -> WsResult<()> {
+    match node_effect(node).kind {
+        EffectKind::RemoveWorktree => {
+            let common = node
+                .git
+                .as_ref()
+                .map(|g| g.common.clone())
+                .unwrap_or_default();
+            git_worktree_remove(ctx, &node.path, &common, &node.id, disposable, force)
+        }
+        EffectKind::UnlinkAlias => std::fs::remove_file(&node.path).map_err(WsError::from),
+        EffectKind::RemoveDir => std::fs::remove_dir_all(&node.path).map_err(WsError::from),
+        EffectKind::DetachChild => Err(WsError::io(format!(
+            "internal error: detach is not a node effect: ({})",
+            node.path.display()
+        ))),
+    }
+}
+
+fn execute_plan(
+    ctx: &Context,
+    guard: &crate::locking::WriterGuard,
+    plan: &Plan,
+    force: bool,
+) -> WsResult<Vec<Effect>> {
+    let mut ledger = EffectLedger::new(&plan.planned);
+    let mut done: Vec<PathBuf> = Vec::new();
+    for (idx, node) in plan.nodes.iter().enumerate() {
+        let effect = node_effect(node);
+        let pos = ledger.position(&effect);
+        // Verification immediately before mutation: the imminent
+        // node's checks run first, then whole-plan revalidation
+        // (GateOrder::CheckFirst), both against fresh disk state.
+        let disposable = match gate(ctx, plan, &done, force, GateOrder::CheckFirst, Some(idx)) {
+            Ok(disposables) => disposables[idx],
+            Err(e) => return Err(ledger.fail_node(pos, &effect, e)),
+        };
+        if let Err(e) = execute_effect(ctx, node, disposable, force) {
+            return Err(ledger.fail_node(pos, &effect, e));
+        }
+        if paths::entry_exists(&node.path) {
+            return Err(ledger.fail_node(
+                pos,
+                &effect,
+                WsError::io(format!(
+                    "entry remains after removal: ({})",
+                    node.path.display()
+                )),
+            ));
+        }
+        ledger.record(effect);
+        done.push(node.path.clone());
+        for edge in &node.edges {
+            let ekey = edge_key(edge);
+            if !done.contains(&ekey) && !plan.nodes.iter().any(|n| n.path == ekey) {
+                ledger.record(Effect::detach(
+                    edge.entry.to_string_lossy().into_owned(),
+                    node.path.to_string_lossy().into_owned(),
+                    edge.child.raw_path.clone(),
+                ));
+            }
+        }
+    }
+    if let Some(auth) = &plan.authorizer {
+        let physical_done = !plan.nodes.is_empty();
+        let detach_effect = Effect::detach(
+            auth.selected.entry.to_string_lossy().into_owned(),
+            auth.parent_key.to_string_lossy().into_owned(),
+            auth.selected.child.raw_path.clone(),
+        );
+        match detach_selected(ctx, guard, plan, auth) {
+            Ok(()) => ledger.record(detach_effect),
+            Err(e) => {
+                if physical_done {
+                    return Err(ledger.fail_detach(auth, &detach_effect, e));
+                }
+                return Err(e);
+            }
+        }
+    }
+    Ok(ledger.into_effects())
+}
+
+// ---------------------------------------------------------------------------
+// Preview projection (a preview authorizes nothing).
+
 fn node_effect(node: &Node) -> Effect {
     match node.kind {
         Kind::Worktree => Effect::new(
@@ -671,190 +1152,6 @@ fn edge_key(edge: &ChildEntry) -> PathBuf {
     removal_key(&edge.entry).unwrap_or_else(|_| edge.entry.clone())
 }
 
-fn detach_selected(
-    ctx: &Context,
-    guard: &crate::locking::WriterGuard,
-    plan: &Plan,
-    auth: &Authorizer,
-) -> WsResult<()> {
-    let _ = plan;
-    let raw = auth.selected.child.raw_path.clone();
-    manifest::detach_registration(ctx, guard, &auth.snapshot, &raw)
-}
-
-fn execute_plan(
-    ctx: &Context,
-    guard: &crate::locking::WriterGuard,
-    plan: &Plan,
-    force: bool,
-) -> WsResult<Vec<Effect>> {
-    let planned = &plan.planned;
-    let mut effects: Vec<Effect> = Vec::new();
-    let mut done: Vec<PathBuf> = Vec::new();
-    for (idx, node) in plan.nodes.iter().enumerate() {
-        let effect = node_effect(node);
-        let this_pos = planned
-            .iter()
-            .position(|e| *e == effect)
-            .unwrap_or(planned.len());
-        let fail = |ctx_err: WsError, effects: &Vec<Effect>| -> WsError {
-            let pending: Vec<Effect> = planned.iter().skip(this_pos + 1).cloned().collect();
-            let uncertain = if effect.is_physical() {
-                Some(effect.clone())
-            } else {
-                None
-            };
-            let message = format!(
-                "removal stopped: {}; completed: {}; pending: {}",
-                ctx_err.message,
-                effect_paths(effects),
-                effect_paths(&pending)
-            );
-            WsError::partial_with_message(ctx_err, message, effects.clone(), pending, uncertain)
-        };
-        let disposable = match gate(ctx, plan, &done, force, GateOrder::CheckFirst, Some(idx)) {
-            Ok(disposables) => disposables[idx],
-            Err(e) => return Err(fail(e, &effects)),
-        };
-        let op_result: WsResult<()> = match node.kind {
-            Kind::Worktree => {
-                let common = node
-                    .git
-                    .as_ref()
-                    .map(|g| g.common.clone())
-                    .unwrap_or_default();
-                git_worktree_remove(ctx, &node.path, &common, &node.id, disposable, force)
-            }
-            Kind::Symlink => std::fs::remove_file(&node.path).map_err(WsError::from),
-            _ => std::fs::remove_dir_all(&node.path).map_err(WsError::from),
-        };
-        if let Err(e) = op_result {
-            return Err(fail(e, &effects));
-        }
-        if paths::entry_exists(&node.path) {
-            return Err(fail(
-                WsError::io(format!(
-                    "entry remains after removal: ({})",
-                    node.path.display()
-                )),
-                &effects,
-            ));
-        }
-        effects.push(effect);
-        done.push(node.path.clone());
-        for edge in &node.edges {
-            let ekey = edge_key(edge);
-            if !done.contains(&ekey) && !plan.nodes.iter().any(|n| n.path == ekey) {
-                effects.push(Effect::detach(
-                    edge.entry.to_string_lossy().into_owned(),
-                    node.path.to_string_lossy().into_owned(),
-                    edge.child.raw_path.clone(),
-                ));
-            }
-        }
-    }
-    if let Some(auth) = &plan.authorizer {
-        let physical_done = !plan.nodes.is_empty();
-        let detach_effect = Effect::detach(
-            auth.selected.entry.to_string_lossy().into_owned(),
-            auth.parent_key.to_string_lossy().into_owned(),
-            auth.selected.child.raw_path.clone(),
-        );
-        match detach_selected(ctx, guard, plan, auth) {
-            Ok(()) => effects.push(detach_effect),
-            Err(e) => {
-                if physical_done {
-                    let pending = vec![detach_effect.clone()];
-                    let cause = WsError::with_details(
-                        e.code,
-                        format!(
-                            "child was deleted, but registration could not be detached: ({}); retry the detach: {}",
-                            auth.selected.child.raw_path, e.message
-                        ),
-                        e.details.clone(),
-                    );
-                    let message = format!(
-                        "child was deleted, but registration could not be detached: ({}); retry: {}",
-                        auth.selected.child.raw_path,
-                        effects.last().map(|_| "").unwrap_or("")
-                    );
-                    return Err(WsError::partial_with_message(
-                        cause,
-                        message,
-                        effects.clone(),
-                        pending,
-                        None,
-                    ));
-                }
-                return Err(e);
-            }
-        }
-    }
-    Ok(effects)
-}
-
-fn effect_paths(effects: &[Effect]) -> String {
-    let paths: Vec<String> = effects.iter().map(|e| e.path.clone()).collect();
-    format!("[{}]", paths.join(", "))
-}
-
-// ---------------------------------------------------------------------------
-// Public operations.
-
-fn build_rm_plan(
-    ctx: &Context,
-    cfg: &Config,
-    target: Option<&str>,
-    recursive: bool,
-    force: bool,
-    worktree_only: bool,
-) -> WsResult<Plan> {
-    let sel = select_target(ctx, cfg, target, true)?;
-    let root_key = removal_key(&sel.entry)?;
-    if worktree_only && paths::is_symlink_entry(&root_key) {
-        return Err(WsError::protected(format!(
-            "refusing worktree removal through a symlink; use the real path: ({})",
-            root_key.display()
-        )));
-    }
-    if !paths::entry_exists(&root_key) {
-        return Err(WsError::not_found(format!(
-            "workspace directory does not exist: ({})",
-            root_key.display()
-        )));
-    }
-    let mut nodes: Vec<Node> = Vec::new();
-    collect_node(ctx, cfg, &root_key, recursive, &mut Vec::new(), &mut nodes)?;
-    let root_kind = nodes
-        .iter()
-        .find(|n| n.path == root_key)
-        .map(|n| n.kind)
-        .unwrap_or(Kind::Default);
-    if worktree_only && root_kind != Kind::Worktree {
-        return Err(WsError::git_refused(format!(
-            "refusing to remove (not a linked git worktree): ({})",
-            root_key.display()
-        )));
-    }
-    let order = order_nodes(&mut nodes, force)?;
-    let ordered: Vec<Node> = order.iter().map(|&i| nodes[i].clone()).collect();
-    let mut plan = Plan {
-        cfg: cfg.clone(),
-        root_key: root_key.clone(),
-        root_kind,
-        nodes: ordered,
-        authorizer: None,
-        child_delete: false,
-        child_before: None,
-        planned: Vec::new(),
-    };
-    // Planned effects are computed once, here, and shared by the
-    // preview and the execution pass.
-    plan.planned = planned_effects(&plan);
-    gate(ctx, &plan, &[], force, GateOrder::RevalidateFirst, None)?;
-    Ok(plan)
-}
-
 fn summaries(plan: &Plan, effects: &[Effect]) -> (Vec<String>, Vec<String>) {
     let root_node = plan.nodes.iter().find(|n| n.path == plan.root_key);
     let removed_node_paths: Vec<PathBuf> = effects
@@ -880,6 +1177,9 @@ fn summaries(plan: &Plan, effects: &[Effect]) -> (Vec<String>, Vec<String>) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Public operations.
+
 enum RanPlan {
     Preview(Plan),
     Done(Plan, Vec<Effect>),
@@ -904,7 +1204,7 @@ fn run_plan(
     Ok(RanPlan::Done(plan, effects))
 }
 
-pub fn remove_workspace(ctx: &Context, args: &RmArgs) -> WsResult<Outcome> {
+pub fn remove_workspace(ctx: &Context, args: &RmRequest) -> WsResult<RemovalOutcome> {
     // Unlike other commands, `rm` never defaults its target to PWD:
     // removing the ambient workspace implicitly would be destructive.
     let Some(target) = args.target.as_deref() else {
@@ -914,268 +1214,52 @@ pub fn remove_workspace(ctx: &Context, args: &RmArgs) -> WsResult<Outcome> {
     let target = Some(target);
     let build = || build_rm_plan(ctx, &cfg, target, args.recursive, args.force, false);
     match run_plan(ctx, args.dry_run, args.force, build)? {
-        RanPlan::Preview(plan) => Ok(Outcome::Removal(RemovalOutcome::Preview(preview_of(&plan)))),
+        RanPlan::Preview(plan) => Ok(RemovalOutcome::Preview(preview_of(&plan))),
         RanPlan::Done(plan, effects) => {
             let (removed_children, detached_children) = summaries(&plan, &effects);
-            Ok(Outcome::Removal(RemovalOutcome::Done(RemovalResult {
+            Ok(RemovalOutcome::Done(RemovalResult {
                 path: plan.root_key.to_string_lossy().into_owned(),
                 kind: plan.root_kind,
                 removed: true,
                 removed_children,
                 detached_children,
                 effects,
-            })))
+            }))
         }
     }
 }
 
-pub fn worktree_remove(ctx: &Context, args: &WorktreeRmArgs) -> WsResult<Outcome> {
+pub fn worktree_remove(ctx: &Context, args: &WorktreeRmRequest) -> WsResult<RemovalOutcome> {
     let cfg = load_config(ctx)?;
     let target = args.target.as_deref();
     let build = || build_rm_plan(ctx, &cfg, target, false, args.force, true);
     match run_plan(ctx, args.dry_run, args.force, build)? {
-        RanPlan::Preview(plan) => Ok(Outcome::Removal(RemovalOutcome::Preview(preview_of(&plan)))),
+        RanPlan::Preview(plan) => Ok(RemovalOutcome::Preview(preview_of(&plan))),
         RanPlan::Done(plan, effects) => {
             let (removed_children, detached_children) = summaries(&plan, &effects);
-            Ok(Outcome::Removal(RemovalOutcome::Done(RemovalResult {
+            Ok(RemovalOutcome::Done(RemovalResult {
                 path: plan.root_key.to_string_lossy().into_owned(),
                 kind: plan.root_kind,
                 removed: true,
                 removed_children,
                 detached_children,
                 effects,
-            })))
+            }))
         }
     }
 }
 
-// ---------------------------------------------------------------------------
-// child rm
-
-struct SelectedChild {
-    entry: ChildEntry,
-    snapshot: manifest::Snapshot,
-}
-
-fn find_child(
-    ctx: &Context,
-    parent_canonical: &Path,
-    reference: &str,
-    hint_entry: Option<&Path>,
-    hint_canonical: Option<&Path>,
-) -> WsResult<SelectedChild> {
-    let snapshot = manifest::Snapshot::take(parent_canonical)?;
-    if snapshot.entries().is_empty() {
-        return Err(WsError::not_found(format!(
-            "workspace has no children: ({})",
-            parent_canonical.display()
-        )));
-    }
-    if reference.trim().is_empty() {
-        return Err(WsError::invalid_path("child reference must not be empty"));
-    }
-    let records: Vec<ChildEntry> = snapshot.children(ctx)?;
-    let ref_entry = manifest::child_entry_path(parent_canonical, &ctx.home, reference);
-    let ref_canonical = std::fs::canonicalize(&ref_entry)
-        .ok()
-        .or_else(|| hint_canonical.map(|p| p.to_path_buf()));
-    let tiers: Vec<Vec<usize>> = vec![
-        records
-            .iter()
-            .enumerate()
-            .filter(|(_, r)| r.child.raw_path == reference)
-            .map(|(i, _)| i)
-            .collect(),
-        records
-            .iter()
-            .enumerate()
-            .filter(|(_, r)| {
-                r.entry == ref_entry
-                    || hint_entry
-                        .map(|h| r.entry == paths::normalize_lexical(h))
-                        .unwrap_or(false)
-            })
-            .map(|(i, _)| i)
-            .collect(),
-        records
-            .iter()
-            .enumerate()
-            .filter(|(_, r)| {
-                let base = r
-                    .entry
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                ref_canonical
-                    .as_ref()
-                    .map(|c| r.child.path == c.to_string_lossy())
-                    .unwrap_or(false)
-                    || r.child.name == reference
-                    || base == reference
-            })
-            .map(|(i, _)| i)
-            .collect(),
-    ];
-    for tier in &tiers {
-        if tier.len() == 1 {
-            let rec = records[tier[0]].clone();
-            return Ok(SelectedChild {
-                entry: rec,
-                snapshot,
-            });
-        }
-        if tier.len() > 1 {
-            let candidates: Vec<Candidate> = tier
-                .iter()
-                .map(|&i| Candidate::child_path(records[i].child.path.clone()))
-                .collect();
-            let names: Vec<String> = tier
-                .iter()
-                .map(|&i| records[i].child.path.clone())
-                .collect();
-            return Err(WsError::ambiguous(
-                format!(
-                    "ambiguous child reference '{reference}': ({})",
-                    names.join(", ")
-                ),
-                candidates,
-            ));
-        }
-    }
-    Err(WsError::not_found(format!(
-        "child not found in ({}): ({reference})",
-        parent_canonical.display()
-    )))
-}
-
-fn build_child_plan(
-    ctx: &Context,
-    cfg: &Config,
-    parent_target: Option<&str>,
-    reference: &str,
-    delete: bool,
-    force: bool,
-) -> WsResult<Plan> {
-    let parent_sel = select_target(ctx, cfg, parent_target, false)?;
-    let parent_entry = parent_sel.entry.clone();
-    let parent_canonical = parent_sel.canonical_required()?;
-    if delete && paths::is_symlink_entry(&parent_entry) {
-        return Err(WsError::invalid_path(format!(
-            "parent must be a real workspace directory: ({}); use the real path",
-            parent_entry.display()
-        )));
-    }
-    let hint = select_target(ctx, cfg, Some(reference), true).ok();
-    let hint_entry = hint.as_ref().map(|h| h.entry.clone());
-    let hint_canonical = hint.as_ref().and_then(|h| h.canonical.clone());
-    let selected = find_child(
-        ctx,
-        &parent_canonical,
-        reference,
-        hint_entry.as_deref(),
-        hint_canonical.as_deref(),
-    )?;
-    let child_before = selected.entry.child.clone();
-    let parent_key = removal_key(&parent_entry).unwrap_or_else(|_| parent_canonical.clone());
-    // The manifest snapshot / authorizer are anchored at the real parent.
-    let parent_key = if delete {
-        parent_key
-    } else {
-        parent_canonical.clone()
-    };
-    let parent_id = paths::identity_of(&parent_key).ok_or_else(|| {
-        WsError::not_found(format!(
-            "parent workspace directory does not exist: ({})",
-            parent_key.display()
-        ))
-    })?;
-    let authorizer = Authorizer {
-        parent_key: parent_key.clone(),
-        parent_id,
-        snapshot: selected.snapshot.clone(),
-        selected: selected.entry.clone(),
-    };
-    if !delete {
-        let mut plan = Plan {
-            cfg: cfg.clone(),
-            root_key: selected.entry.entry.clone(),
-            root_kind: child_before.kind,
-            nodes: Vec::new(),
-            authorizer: Some(authorizer),
-            child_delete: false,
-            child_before: Some(child_before),
-            planned: Vec::new(),
-        };
-        plan.planned = planned_effects(&plan);
-        return Ok(plan);
-    }
-    if !child_before.owned {
-        return Err(WsError::ownership(format!(
-            "refusing to delete non-owned child: ({})",
-            child_before.path
-        )));
-    }
-    manifest::assert_owned(&ctx.home, &parent_entry, &parent_canonical, &child_before)?;
-    let entry_key = removal_key(&selected.entry.entry)?;
-    let present = paths::entry_exists(&entry_key);
-    if present {
-        let mut nodes: Vec<Node> = Vec::new();
-        collect_node(ctx, cfg, &entry_key, false, &mut Vec::new(), &mut nodes)?;
-        let order = order_nodes(&mut nodes, force)?;
-        let ordered: Vec<Node> = order.iter().map(|&i| nodes[i].clone()).collect();
-        let plan = Plan {
-            cfg: cfg.clone(),
-            root_key: entry_key,
-            root_kind: child_before.kind,
-            nodes: ordered,
-            authorizer: Some(authorizer),
-            child_delete: true,
-            child_before: Some(child_before),
-            planned: Vec::new(),
-        };
-        // The authorizer anchor for child deletion is the real parent path.
-        let mut plan = plan;
-        if let Some(auth) = &mut plan.authorizer {
-            auth.parent_key = parent_canonical.clone();
-            auth.parent_id =
-                paths::identity_of(&parent_canonical).unwrap_or(auth.parent_id.clone());
-        }
-        // Planned effects are computed once, after the anchor rewiring.
-        plan.planned = planned_effects(&plan);
-        gate(ctx, &plan, &[], force, GateOrder::RevalidateFirst, None)?;
-        Ok(plan)
-    } else {
-        let mut plan = Plan {
-            cfg: cfg.clone(),
-            root_key: entry_key,
-            root_kind: child_before.kind,
-            nodes: Vec::new(),
-            authorizer: Some({
-                let mut a = authorizer;
-                a.parent_key = parent_canonical.clone();
-                a.parent_id = paths::identity_of(&parent_canonical).unwrap_or(a.parent_id.clone());
-                a
-            }),
-            child_delete: true,
-            child_before: Some(child_before),
-            planned: Vec::new(),
-        };
-        plan.planned = planned_effects(&plan);
-        Ok(plan)
-    }
-}
-
-pub fn child_remove(ctx: &Context, args: &ChildRmArgs) -> WsResult<Outcome> {
+pub fn child_remove(ctx: &Context, args: &ChildRmRequest) -> WsResult<ChildRmOutcome> {
     let cfg = load_config(ctx)?;
     let parent_target = args.parent.as_deref();
     let reference = args.target.as_str();
     let build = || build_child_plan(ctx, &cfg, parent_target, reference, args.delete, args.force);
     match run_plan(ctx, args.dry_run, args.force, build)? {
-        RanPlan::Preview(plan) => Ok(Outcome::ChildRm(ChildRmOutcome::Preview(preview_of(&plan)))),
+        RanPlan::Preview(plan) => Ok(ChildRmOutcome::Preview(preview_of(&plan))),
         // Detach-only plans have no nodes; execute_plan handles the authorizer.
         RanPlan::Done(plan, effects) => {
             let deleted = args.delete && !plan.nodes.is_empty();
-            Ok(Outcome::ChildRm(ChildRmOutcome::Done(ChildRmResult {
+            Ok(ChildRmOutcome::Done(ChildRmResult {
                 child: plan.child_before.clone().unwrap_or(Child {
                     name: String::new(),
                     path: String::new(),
@@ -1186,7 +1270,7 @@ pub fn child_remove(ctx: &Context, args: &ChildRmArgs) -> WsResult<Outcome> {
                 }),
                 deleted,
                 effects,
-            })))
+            }))
         }
     }
 }
@@ -1207,7 +1291,7 @@ mod tests {
     #[test]
     fn remove_workspace_rejects_missing_target() {
         let f = fixture();
-        let args = RmArgs {
+        let args = RmRequest {
             target: None,
             recursive: false,
             force: false,
@@ -1243,12 +1327,12 @@ mod tests {
         }
     }
 
-    fn node_at(dir: &Path, kind: Kind, snapshot: manifest::Snapshot) -> Node {
+    fn node_at(dir: &Path, kind: Kind, observation: manifest::ManifestObservation) -> Node {
         Node {
             path: dir.to_path_buf(),
             id: paths::identity_of(dir).unwrap(),
             kind,
-            snapshot,
+            observation,
             edges: Vec::new(),
             disposable: false,
             git: None,
@@ -1269,8 +1353,10 @@ mod tests {
         }
     }
 
-    fn clean_snapshot(dir: &Path) -> manifest::Snapshot {
-        manifest::Snapshot::uninspected(dir)
+    fn clean_snapshot(dir: &Path) -> manifest::ManifestObservation {
+        // Inspected-absent at call time; tests then write a manifest
+        // to make the observation stale.
+        manifest::ManifestObservation::inspect(dir).unwrap()
     }
 
     /// Both gate halves would fail here — a kind mismatch (check half)
@@ -1343,7 +1429,7 @@ mod tests {
         let mut node = node_at(&f.node_dir, Kind::Default, clean_snapshot(&f.node_dir));
         // An edge whose entry is not itself a plan node plans a detach
         // alongside the node's own removal.
-        node.edges = vec![manifest::child_record(&f.node_dir, &f.ctx.home, "kid", false).unwrap()];
+        node.edges = vec![manifest::child_record(&f.node_dir, f.ctx.home(), "kid", false).unwrap()];
         let mut plan = plan_with(vec![node]);
         plan.planned = planned_effects(&plan);
         let preview = preview_of(&plan);
@@ -1351,6 +1437,37 @@ mod tests {
         assert_eq!(preview.actions.len(), 2);
         assert!(preview.consumes_contents);
         let _ = std::fs::remove_dir_all(&f.root);
+    }
+
+    #[test]
+    fn effect_ledger_classifies_completed_pending_uncertain() {
+        let done = Effect::new(EffectKind::RemoveDir, "/a".to_string());
+        let physical = Effect::new(EffectKind::RemoveDir, "/b".to_string());
+        let tail = Effect::detach("/c".to_string(), "/b".to_string(), "c".to_string());
+        let planned = vec![done.clone(), physical.clone(), tail.clone()];
+        let mut ledger = EffectLedger::new(&planned);
+        ledger.record(done);
+        // Physical effect attempted and failed: it is uncertain,
+        // the tail is pending, completed holds only prior effects.
+        let err = ledger.fail_node(
+            ledger.position(&physical),
+            &physical,
+            WsError::io("disk went away"),
+        );
+        let details = err.partial_details().unwrap();
+        assert_eq!(details.completed.len(), 1);
+        assert_eq!(details.completed[0].path, "/a");
+        assert_eq!(details.pending, vec![tail.clone()]);
+        assert_eq!(details.uncertain.as_ref(), Some(&physical));
+        assert!(err
+            .message
+            .contains("removal stopped: disk went away; completed: [/a]; pending: [/c]"));
+
+        // A non-physical effect failure is never uncertain.
+        let err = ledger.fail_node(ledger.position(&tail), &tail, WsError::io("nope"));
+        let details = err.partial_details().unwrap();
+        assert!(details.uncertain.is_none());
+        assert!(details.pending.is_empty());
     }
 
     // -- Planning decisions over synthetic nodes (no git/fs reads) --
@@ -1365,7 +1482,7 @@ mod tests {
                 link_target: None,
             },
             kind,
-            snapshot: manifest::Snapshot::uninspected(Path::new(path)),
+            observation: manifest::ManifestObservation::not_applicable(Path::new(path)),
             edges: Vec::new(),
             disposable: false,
             git,
@@ -1568,7 +1685,7 @@ mod tests {
         // Retarget the reference into the footprint; bytes unchanged.
         std::fs::remove_file(f.node_dir.join("ref")).unwrap();
         std::os::unix::fs::symlink(&inner, f.node_dir.join("ref")).unwrap();
-        assert!(plan.nodes[0].snapshot.is_current());
+        assert!(plan.nodes[0].observation.is_current());
 
         let err = revalidate(&f.ctx, &plan, &[]).unwrap_err();
         assert!(

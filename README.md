@@ -96,9 +96,27 @@ Older `.ws-removal-*.nuon` retry receipts are ignored by this implementation —
 
 ## Architecture
 
-`ws-core` owns the domain; three front doors consume it: the standalone CLI (`ws-cli`), the native Nushell plugin (`ws-nu`), and the Rex session-store helper (`ws-rex`). Each command's arguments are declared once on a typed args struct in `ws-core/src/args.rs` (canonical slug `name`, positionals, flags); the `NuArgs` derive in `nu-bridge-derive` generates the inventory row, the Nushell signature metadata, and the single parser both front doors share (via `nu-bridge`'s `ArgSource`, implemented by the CLI tokenizer and by the plugin's reduced call values). The plugin is one generic command instantiation (`nu_bridge::cmd`) fed by `ws-nu` hooks (context, error mapping, outcome rendering, completions). Handler wiring lives in `args.rs` (`ws_handlers!`); `ws`-specific policies (plugin-name prefix, `--json` coverage, shell-owned `path`) are assembly overlays in `command_spec.rs`.
+Dependency direction is adapters → transport → domain, enforced by tests (`crates/ws-cli/tests/boundaries.rs`):
 
-The mechanical regions of `nu/ws/mod.nu` and `integrations/rex/ws.lua` are generated from the same registry — regenerate with `cargo run -p ws-gen -- mod-nu` / `-- rex-lua` (freshness is pinned by tests in `ws-core/src/codegen.rs`).
+```text
+ws-core      domain truth: typed requests/results, WsError, config/discovery,
+             manifest, removal & worktree-add ledgers, Git execution.
+             Strictly transport-free (its only trait-level link outward is
+             `nu-bridge` for `FromText` spellings, confined to parse.rs).
+ws-commands  transport: one structural descriptor per command binds typed
+             args -> handler -> Nu return shape; argv parsing, the shared
+             diagnostic projection ({code,message,details}), codegen sources.
+front doors  ws-cli (standalone `ws`), ws-nu (`nu_plugin_ws`), ws-gen
+             (regeneration tooling). Thin: parse, dispatch, render.
+ws-rex       sibling library + `ws-rex-helper` binary: versioned JSON
+             protocol (v2), SQLite session registry, and the Rust session
+             coordinator (prepare_open / settle_create / reconcile_claim).
+             Depends on ws-core only.
+```
+
+Each command's arguments are declared once on a typed args struct; the `NuArgs` derive in `nu-bridge-derive` generates the inventory row, the Nushell signature metadata, and the single parser both front doors share (via `nu-bridge`'s `ArgSource`, implemented by the CLI tokenizer and by the plugin's reduced call values). The plugin is one generic command instantiation (`nu_bridge::cmd`) fed by `ws-nu` hooks (context, error mapping, outcome rendering, completions). Context and settings are built once at each composition root from a captured environment; core never reads process env itself. The Lua Rex adapter is a host adapter only — Rex RPCs, the picker, the validated layout callback — while lifecycle decisions over registry state live in the `ws-rex` coordinator; a helper too old to answer `probe` selects the legacy per-operation flow, so mixed-version installs keep working.
+
+The mechanical regions of `nu/ws/mod.nu` and `integrations/rex/ws.lua` are generated from the same descriptors — regenerate and verify with `cargo run -p ws-gen -- write` / `-- check`. `ws rex setup` renders the template embedded in the `ws` binary deterministically (quoted-literal path bindings plus an artifact header with template/body SHA-256 digests); `ws rex status` verifies the installed module against those digests (current / stale / locally modified / legacy) and reports the bound helper's protocol.
 
 ## Verification
 
@@ -106,6 +124,8 @@ The mechanical regions of `nu/ws/mod.nu` and `integrations/rex/ws.lua` are gener
 cargo fmt --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+cargo run -p ws-gen -- check
+lua integrations/rex/tests/ws_client_test.lua
 nu --no-config-file --plugins target/debug/nu_plugin_ws tests/rust_interfaces.nu
 nu --no-config-file tests/rust_rex_smoke.nu   # disposable Rex server; needs `rex` on PATH
 ```

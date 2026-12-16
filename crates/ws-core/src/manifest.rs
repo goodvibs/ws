@@ -189,13 +189,18 @@ pub(crate) fn child_record(
 
 /// Validate an owned child exactly as the legacy implementation did:
 /// contained as selected, no symlink intermediates granting authority,
-/// and contained after resolution.
+/// and contained after resolution. The typed path roles keep the
+/// selected spelling (`EntryPath`, authority) apart from the
+/// canonical observation (`CanonicalPath`, time-bound) it is checked
+/// against.
 pub fn assert_owned(
     home: &Path,
-    parent_entry: &Path,
-    parent_canonical: &Path,
+    parent_entry: &paths::EntryPath,
+    parent_canonical: &paths::CanonicalPath,
     child: &Child,
 ) -> WsResult<()> {
+    let parent_entry = parent_entry.as_path();
+    let parent_canonical = parent_canonical.as_path();
     if !child.owned {
         return Err(WsError::ownership(format!(
             "refusing to delete non-owned child: {}",
@@ -428,14 +433,101 @@ fn registrations_matching(
 /// to a token instead of shuttling `(content, registrations)` pairs
 /// and hand-rolling comparisons. The parent spelling the snapshot was
 /// taken under is also the base registrations resolve against.
+///
+/// A `Snapshot` exists only by inspecting: it can be constructed
+/// solely through [`Snapshot::take`], so holding one is proof the
+/// manifest was read. Nodes whose manifest must never be read (a
+/// symlink workspace) hold a [`ManifestObservation::NotApplicable`]
+/// instead — never a synthetic empty snapshot.
 #[derive(Debug, Clone)]
 pub struct Snapshot {
     parent: PathBuf,
     content: Option<String>,
     entries: Vec<RawEntry>,
-    /// True when no manifest was read at all — a symlink node, whose
-    /// target's manifest must never be read through the alias.
-    uninspected: bool,
+}
+
+/// What was observed about one node's manifest. Registration and
+/// detachment require the `Inspected` arm (extract it with
+/// [`ManifestObservation::require_inspected`]); `NotApplicable` nodes
+/// (symlinks) contribute no registrations and can never authorize a
+/// manifest mutation.
+#[derive(Debug, Clone)]
+pub enum ManifestObservation {
+    /// No manifest applies: the node is a symlink, whose target's
+    /// manifest must never be read through the alias.
+    NotApplicable { parent: PathBuf },
+    /// The manifest at the parent was read and parsed as one step.
+    Inspected(Snapshot),
+}
+
+impl ManifestObservation {
+    /// Inspect the manifest at `parent` as one step.
+    pub fn inspect(parent: &Path) -> WsResult<Self> {
+        Ok(Self::Inspected(Snapshot::take(parent)?))
+    }
+
+    /// Record that no manifest applies at `parent` (nothing read).
+    pub fn not_applicable(parent: &Path) -> Self {
+        Self::NotApplicable {
+            parent: parent.to_path_buf(),
+        }
+    }
+
+    pub fn is_not_applicable(&self) -> bool {
+        matches!(self, Self::NotApplicable { .. })
+    }
+
+    pub fn parent(&self) -> &Path {
+        match self {
+            Self::NotApplicable { parent } => parent,
+            Self::Inspected(s) => s.parent(),
+        }
+    }
+
+    /// The inspected snapshot, if one was taken.
+    pub fn snapshot(&self) -> Option<&Snapshot> {
+        match self {
+            Self::NotApplicable { .. } => None,
+            Self::Inspected(s) => Some(s),
+        }
+    }
+
+    /// The inspected snapshot, or an ownership refusal. Mutation
+    /// entry points call this at their boundary so a `NotApplicable`
+    /// observation can never silently authorize an edit.
+    pub fn require_inspected(&self) -> WsResult<&Snapshot> {
+        match self {
+            Self::Inspected(s) => Ok(s),
+            Self::NotApplicable { parent } => Err(WsError::ownership(format!(
+                "manifest was not inspected (not applicable): {}; refusing mutation",
+                parent.display()
+            ))),
+        }
+    }
+
+    /// Registrations as live child records; none when not applicable.
+    pub fn children(&self, ctx: &Context) -> WsResult<Vec<ChildEntry>> {
+        match self {
+            Self::NotApplicable { .. } => Ok(Vec::new()),
+            Self::Inspected(s) => s.children(ctx),
+        }
+    }
+
+    /// Whether the manifest is disposable (see [`Snapshot::disposable`]);
+    /// never for a not-applicable observation.
+    pub fn disposable(&self) -> bool {
+        self.snapshot().is_some_and(|s| s.disposable())
+    }
+
+    /// Whether the observed bytes are still current. Vacuously true
+    /// when not applicable (there are no bytes to go stale); mutation
+    /// APIs still refuse the `NotApplicable` arm outright.
+    pub fn is_current(&self) -> bool {
+        match self {
+            Self::NotApplicable { .. } => true,
+            Self::Inspected(s) => s.is_current(),
+        }
+    }
 }
 
 impl Snapshot {
@@ -452,23 +544,7 @@ impl Snapshot {
             parent: parent.to_path_buf(),
             content,
             entries,
-            uninspected: false,
         })
-    }
-
-    /// A snapshot that deliberately read nothing: the node at
-    /// `parent` is a symlink, so its manifest stays uninspected.
-    pub fn uninspected(parent: &Path) -> Self {
-        Self {
-            parent: parent.to_path_buf(),
-            content: None,
-            entries: Vec::new(),
-            uninspected: true,
-        }
-    }
-
-    pub fn is_uninspected(&self) -> bool {
-        self.uninspected
     }
 
     /// Freshly derived child records for this snapshot's
@@ -481,7 +557,12 @@ impl Snapshot {
     pub fn children(&self, ctx: &Context) -> WsResult<Vec<ChildEntry>> {
         let mut out = Vec::new();
         for e in &self.entries {
-            out.push(child_record(&self.parent, &ctx.home, &e.raw_path, e.owned)?);
+            out.push(child_record(
+                &self.parent,
+                ctx.home(),
+                &e.raw_path,
+                e.owned,
+            )?);
         }
         Ok(out)
     }
@@ -576,11 +657,13 @@ pub fn update_manifest(
     expected: &Snapshot,
     mutate: impl FnOnce(&mut DocumentMut) -> WsResult<()>,
 ) -> WsResult<()> {
-    // The guard proves the writer lock is held; the manifest lock taken
-    // here nests inside it.
-    let _ = guard;
-    let _lock = crate::locking::manifest_lock(ctx, &manifest_path(parent_canonical))?;
-    let path = manifest_path(parent_canonical);
+    // Writer authority is required to obtain manifest authority: the
+    // manifest lock taken here nests inside the writer lock the guard
+    // proves held. The returned guard is bound to this exact manifest
+    // path, and every path below is read back from it.
+    let locks = crate::locking::manifest_locks(ctx, guard, &[&manifest_path(parent_canonical)])?;
+    let _lock = &locks[0];
+    let path = locks[0].manifest_path().to_path_buf();
     let current = read_content(parent_canonical)?;
     if current != *expected.content() {
         return Err(WsError::stale(format!(
@@ -665,51 +748,55 @@ fn apply_registration(
 pub fn register_child(
     ctx: &Context,
     guard: &crate::locking::WriterGuard,
-    parent_entry: &Path,
-    parent_canonical: &Path,
-    child_entry: &Path,
-    child_canonical: &Path,
+    parent_entry: &paths::EntryPath,
+    parent_canonical: &paths::CanonicalPath,
+    child_entry: &paths::EntryPath,
+    child_canonical: &paths::CanonicalPath,
     child_name: &str,
     owned: bool,
 ) -> WsResult<Child> {
-    let snapshot = Snapshot::take(parent_entry)?;
+    let snapshot = Snapshot::take(parent_entry.as_path())?;
     if owned {
         let synthetic = Child {
             name: child_name.to_string(),
-            path: paths::path_to_string(child_canonical)?,
-            raw_path: child_entry.to_string_lossy().into_owned(),
+            path: paths::path_to_string(child_canonical.as_path())?,
+            raw_path: child_entry.as_path().to_string_lossy().into_owned(),
             owned: true,
-            kind: crate::git::detect_kind(child_canonical),
+            kind: crate::git::detect_kind(child_canonical.as_path()),
             missing: false,
         };
-        assert_owned(&ctx.home, parent_entry, parent_canonical, &synthetic)?;
+        assert_owned(ctx.home(), parent_entry, parent_canonical, &synthetic)?;
     }
-    let raw_store: PathBuf = if paths::strictly_contains(parent_entry, child_entry) {
-        child_entry
-            .strip_prefix(parent_entry)
-            .unwrap()
-            .to_path_buf()
-    } else {
-        child_entry.to_path_buf()
-    };
+    let raw_store: PathBuf =
+        if paths::strictly_contains(parent_entry.as_path(), child_entry.as_path()) {
+            child_entry
+                .as_path()
+                .strip_prefix(parent_entry.as_path())
+                .unwrap()
+                .to_path_buf()
+        } else {
+            child_entry.to_path_buf()
+        };
     let raw_string = paths::path_to_string(&raw_store)?;
-    let prior = snapshot.registration_for(&ctx.home, child_entry)?;
+    let prior = snapshot.registration_for(ctx.home(), child_entry.as_path())?;
     let match_idx = prior.map(|r| r.index);
     // The record exactly as it will be stored.
-    let result = child_record(parent_entry, &ctx.home, &raw_string, owned)?;
-    if result.child.path != paths::path_to_string(child_canonical)? || result.child.missing {
+    let result = child_record(parent_entry.as_path(), ctx.home(), &raw_string, owned)?;
+    if result.child.path != paths::path_to_string(child_canonical.as_path())?
+        || result.child.missing
+    {
         return Err(WsError::invalid_path(format!(
             "selected entry does not resolve to the requested child: {}",
-            child_entry.display()
+            child_entry
         )));
     }
     if owned {
-        assert_owned(&ctx.home, parent_entry, parent_canonical, &result.child)?;
+        assert_owned(ctx.home(), parent_entry, parent_canonical, &result.child)?;
     }
     apply_registration(
         ctx,
         guard,
-        parent_canonical,
+        parent_canonical.as_path(),
         &snapshot,
         match_idx,
         &raw_string,
@@ -729,7 +816,7 @@ pub fn register_owned_child(
     target_canonical: &Path,
 ) -> WsResult<Child> {
     let parent_canonical = snapshot.parent();
-    let prior = snapshot.registration_for(&ctx.home, target_canonical)?;
+    let prior = snapshot.registration_for(ctx.home(), target_canonical)?;
     let match_idx = prior.map(|r| r.index);
     let raw_string = match match_idx {
         Some(idx) => snapshot.entries()[idx].raw_path.clone(),
@@ -738,8 +825,15 @@ pub fn register_owned_child(
             Err(_) => paths::path_to_string(target_canonical)?,
         },
     };
-    let result = child_record(parent_canonical, &ctx.home, &raw_string, true)?;
-    assert_owned(&ctx.home, parent_canonical, parent_canonical, &result.child)?;
+    let result = child_record(parent_canonical, ctx.home(), &raw_string, true)?;
+    // The snapshot's parent is the canonical parent worktree-add
+    // selected, so it honestly serves as both typed roles here.
+    assert_owned(
+        ctx.home(),
+        &paths::EntryPath::new(parent_canonical.to_path_buf()),
+        &paths::CanonicalPath::new(parent_canonical.to_path_buf()),
+        &result.child,
+    )?;
     apply_registration(
         ctx,
         guard,
@@ -962,7 +1056,6 @@ mod tests {
             parent: parent.clone(),
             content: Some(body.to_string()),
             entries: Vec::new(),
-            uninspected: false,
         };
         assert!(snap.is_current());
         let err = detach_registration(&ctx, &guard, &snap, "a").unwrap_err();
@@ -992,16 +1085,21 @@ mod tests {
         std::fs::create_dir_all(parent.join("sub")).unwrap();
         std::fs::create_dir_all(root.join("outside")).unwrap();
 
+        // `parent` is a real directory under the canonicalized temp
+        // root, so it can honestly play both typed roles.
+        let entry = paths::EntryPath::new(parent.clone());
+        let canon = paths::CanonicalPath::new(parent.clone());
+
         let inside = child_record(&parent, &root, "sub", true).unwrap().child;
-        assert_owned(&root, &parent, &parent, &inside).unwrap();
+        assert_owned(&root, &entry, &canon, &inside).unwrap();
 
         let outside = child_record(&parent, &root, "../outside", true)
             .unwrap()
             .child;
-        assert!(assert_owned(&root, &parent, &parent, &outside).is_err());
+        assert!(assert_owned(&root, &entry, &canon, &outside).is_err());
 
         let non_owned = child_record(&parent, &root, "sub", false).unwrap().child;
-        assert!(assert_owned(&root, &parent, &parent, &non_owned).is_err());
+        assert!(assert_owned(&root, &entry, &canon, &non_owned).is_err());
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -1041,7 +1139,6 @@ mod tests {
         let ctx = test_ctx(&parent);
         let snap = Snapshot::take(&parent).unwrap();
         assert!(snap.disposable());
-        assert!(!snap.is_uninspected());
         let children = snap.children(&ctx).unwrap();
         assert_eq!(children.len(), 1);
         assert_eq!(children[0].child.path, kid.to_string_lossy().into_owned());
@@ -1052,12 +1149,20 @@ mod tests {
         let snap = Snapshot::take(&parent).unwrap();
         assert!(!snap.disposable());
 
-        // Uninspected snapshots carry no registrations or content.
-        let un = Snapshot::uninspected(&parent);
-        assert!(un.is_uninspected());
-        assert!(un.entries().is_empty());
-        assert!(un.children(&ctx).unwrap().is_empty());
-        assert!(!un.disposable());
+        // A not-applicable observation carries no registrations, and
+        // snapshot extraction refuses it outright.
+        let na = ManifestObservation::not_applicable(&parent);
+        assert!(na.is_not_applicable());
+        assert!(na.snapshot().is_none());
+        assert!(na.children(&ctx).unwrap().is_empty());
+        assert!(!na.disposable());
+        let err = na.require_inspected().unwrap_err();
+        assert_eq!(err.code.as_str(), "ownership");
+        // Inspected absence (manifest file missing) is still inspected.
+        std::fs::remove_file(parent.join(".ws.toml")).unwrap();
+        let absent = ManifestObservation::inspect(&parent).unwrap();
+        assert!(!absent.is_not_applicable());
+        assert!(absent.require_inspected().unwrap().entries().is_empty());
         let _ = std::fs::remove_dir_all(&parent);
     }
 }

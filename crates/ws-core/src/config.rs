@@ -1,7 +1,6 @@
 use crate::context::Context;
 use crate::error::{WsError, WsResult};
 use crate::paths;
-use serde_json::json;
 use std::path::PathBuf;
 use toml_edit::{DocumentMut, Item};
 
@@ -85,7 +84,7 @@ fn valid_include_file(value: &str) -> bool {
 }
 
 fn lexical(ctx: &Context, raw: &str) -> PathBuf {
-    paths::absolutize_lexical(&paths::expand_tilde(raw, &ctx.home), &ctx.cwd)
+    paths::absolutize_lexical(&paths::expand_tilde(raw, ctx.home()), &ctx.cwd)
 }
 
 fn validate(ctx: &Context, doc: &DocumentMut) -> (Config, Vec<String>) {
@@ -169,7 +168,7 @@ fn validate(ctx: &Context, doc: &DocumentMut) -> (Config, Vec<String>) {
 
 /// Inspect (without failing) the selected config file.
 pub fn inspect_config(ctx: &Context) -> ConfigInspection {
-    let path = ctx.config_path.clone();
+    let path = ctx.config_path().to_path_buf();
     let md = std::fs::symlink_metadata(&path);
     match md {
         Err(_) => ConfigInspection {
@@ -229,7 +228,10 @@ pub fn load_config(ctx: &Context) -> WsResult<Config> {
                 insp.path.display(),
                 insp.errors.join("; ")
             ),
-            json!({ "path": insp.path.to_string_lossy(), "errors": insp.errors }),
+            crate::error::InvalidConfigDetails {
+                path: insp.path.to_string_lossy().into_owned(),
+                errors: insp.errors,
+            },
         ));
     }
     Ok(insp.config)

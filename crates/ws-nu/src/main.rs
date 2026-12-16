@@ -6,13 +6,14 @@
 
 use nu_bridge::{CompletionArg, SigMeta};
 use nu_plugin::{serve_plugin, EngineInterface, MsgPackSerializer, Plugin};
-use nu_protocol::{DynamicSuggestion, LabeledError, Record, Span, Value};
+use nu_protocol::{DynamicSuggestion, LabeledError, Span, Value};
 use std::collections::HashMap;
 use std::path::PathBuf;
+use ws_commands::Outcome;
 use ws_core::context::{Context, ENV_KEYS};
 use ws_core::discovery;
 use ws_core::error::WsError;
-use ws_core::types::{ChildRmOutcome, Outcome, RemovalOutcome, Workspace};
+use ws_core::types::{ChildRmOutcome, RemovalOutcome};
 
 mod value_ser;
 
@@ -24,16 +25,16 @@ impl Plugin for WsPlugin {
     }
     fn commands(&self) -> Vec<Box<dyn nu_plugin::PluginCommand<Plugin = Self>>> {
         macro_rules! register {
-            ($($ty:path),+ $(,)?) => {
+            ($($ty:path => $handler:path, $ret:expr),+ $(,)?) => {
                 vec![$(
                     nu_bridge::cmd::<$ty, _, _, _, _>(
                         &HOOKS,
-                        ws_core::command_spec::PLUGIN_PREFIX,
+                        ws_commands::command_spec::PLUGIN_PREFIX,
                     )
                 ),*]
             };
         }
-        ws_core::command_types!(register)
+        ws_commands::command_inventory!(register)
     }
 }
 
@@ -77,56 +78,21 @@ fn value_to_string(v: &Value) -> Option<String> {
 
 /// Render a domain error as a Nu labeled error: the stable `code` stays
 /// machine-readable, and the structured details ride along as JSON in
-/// the help text (the same rendering the CLI diagnostic and Lua use).
+/// the help text (the same shared diagnostic projection the CLI
+/// serializes and Lua consumes).
 fn labeled(e: WsError) -> LabeledError {
-    let help = if matches!(e.details, ws_core::error::Details::Empty) {
+    let diag = ws_commands::diagnostic::Diagnostic::from_error(&e);
+    let help = if diag.details == serde_json::json!({}) {
         None
     } else {
-        Some(serde_json::to_string(&e.details_value()).unwrap_or_default())
+        Some(serde_json::to_string(&diag.details).unwrap_or_default())
     };
     LabeledError {
-        msg: e.message.clone(),
-        code: Some(e.code.as_str().to_string()),
+        msg: diag.message,
+        code: Some(diag.code.as_str().to_string()),
         help,
         ..Default::default()
     }
-}
-
-/// Typed conversion for `Workspace` by iterating the core field
-/// enum: `modified` becomes a native Nu datetime from the core
-/// datetime type (the one hand-written conversion seam); children keep
-/// the generic serde conversion (`Child` has no table).
-fn workspace_value(w: &Workspace, span: Span) -> Value {
-    let mut rec = Record::new();
-    for f in ws_core::types::WorkspaceField::ALL {
-        let value = match w.field_value(f) {
-            ws_core::types::FieldValue::Text(s) => Value::string(s, span),
-            ws_core::types::FieldValue::Nothing => Value::nothing(span),
-            ws_core::types::FieldValue::DateTime(Some(dt)) => {
-                match chrono::DateTime::from_timestamp(dt.unix_timestamp(), dt.nanosecond()) {
-                    Some(d) => Value::date(d.fixed_offset(), span),
-                    None => Value::nothing(span),
-                }
-            }
-            ws_core::types::FieldValue::DateTime(None) => Value::nothing(span),
-            ws_core::types::FieldValue::Children(Some(list)) => Value::list(
-                list.iter()
-                    .map(|c| to_value(c, span).unwrap_or_else(|_| Value::nothing(span)))
-                    .collect(),
-                span,
-            ),
-            ws_core::types::FieldValue::Children(None) => Value::nothing(span),
-        };
-        rec.push(f.as_str(), value);
-    }
-    Value::record(rec, span)
-}
-
-fn workspaces_value(rows: &[Workspace], span: Span) -> Value {
-    Value::list(
-        rows.iter().map(|w| workspace_value(w, span)).collect(),
-        span,
-    )
 }
 
 fn to_value<T: serde::Serialize>(v: &T, span: Span) -> Result<Value, LabeledError> {
@@ -154,6 +120,7 @@ fn suggestions(items: Vec<String>, span: Span) -> Vec<DynamicSuggestion> {
 /// driven completions keyed by the generated completion annotations.
 static HOOKS: nu_bridge::Hooks<Context, WsError, Outcome> = nu_bridge::Hooks {
     build_ctx: context,
+    bridge_error: ws_commands::diagnostic::bridge_error,
     map_error: labeled,
     render: outcome_value,
     complete: complete_args,
@@ -175,9 +142,17 @@ fn complete_args(
             .find(|f| f.long == name.as_str())
             .and_then(|f| f.completion),
     };
-    match key {
-        Some("groups") => Some(suggestions(discovery::group_completions(ctx), span)),
-        Some("targets") => Some(suggestions(discovery::target_completions(ctx), span)),
+    // The declared key is parsed into the closed CompletionKey
+    // vocabulary; unknown keys fail descriptor validation at
+    // generation time (see command_spec tests), never silently here.
+    // Kinds are completed by the shell wrappers via `ws complete kinds`.
+    match key.and_then(ws_commands::command_spec::CompletionKey::parse) {
+        Some(ws_commands::command_spec::CompletionKey::Groups) => {
+            Some(suggestions(discovery::group_completions(ctx), span))
+        }
+        Some(ws_commands::command_spec::CompletionKey::Targets) => {
+            Some(suggestions(discovery::target_completions(ctx), span))
+        }
         _ => None,
     }
 }
@@ -185,8 +160,11 @@ fn complete_args(
 /// Render one erased handler outcome as native Nushell values.
 fn outcome_value(outcome: &Outcome, span: Span) -> Result<Value, LabeledError> {
     match outcome {
-        Outcome::Workspaces(rows) => Ok(workspaces_value(rows, span)),
-        Outcome::Workspace(rec) => Ok(workspace_value(rec, span)),
+        // Workspaces go through generic serde: field order is the
+        // struct declaration order, and `Timestamp` emits a native
+        // date via the value serializer's marker interception.
+        Outcome::Workspaces(rows) => to_value(rows, span),
+        Outcome::Workspace(rec) => to_value(rec, span),
         Outcome::Child(child) => to_value(child, span),
         Outcome::Text(text) => Ok(Value::string(text.clone(), span)),
         Outcome::Statuses(rows) => to_value(rows, span),
@@ -205,4 +183,59 @@ fn outcome_value(outcome: &Outcome, span: Span) -> Result<Value, LabeledError> {
 
 fn main() {
     serve_plugin(&WsPlugin, MsgPackSerializer);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ws_core::types::{Child, Kind, Workspace};
+
+    #[test]
+    fn workspace_value_has_all_keys_native_date_and_children() {
+        // Generic-serde rendering: field order follows
+        // WorkspaceField::ALL (struct declaration order), `modified`
+        // is a native date (not a string) via the Timestamp marker,
+        // absent optionals are nothing, and children render as a
+        // list of records.
+        let dt = time::OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
+        let w = Workspace {
+            name: "ws1".to_string(),
+            entry: "/entry/ws1".to_string(),
+            path: "/ws1".to_string(),
+            group: None,
+            kind: Kind::Repo,
+            modified: Some(ws_core::types::Timestamp(dt)),
+            children: Some(vec![Child {
+                name: "c1".to_string(),
+                path: "/ws1/c1".to_string(),
+                raw_path: "c1".to_string(),
+                owned: true,
+                kind: Kind::Default,
+                missing: false,
+            }]),
+            manifest_error: None,
+        };
+        let span = Span::new(0, 0);
+        let v = to_value(&w, span).unwrap();
+        let rec = match &v {
+            Value::Record { val, .. } => val,
+            other => panic!("expected record, got {other:?}"),
+        };
+        let keys: Vec<&str> = rec.iter().map(|(k, _)| k.as_str()).collect();
+        let want: Vec<&str> = ws_core::types::WorkspaceField::ALL
+            .iter()
+            .map(|f| f.as_str())
+            .collect();
+        assert_eq!(keys, want);
+        assert!(
+            matches!(rec.get("modified"), Some(Value::Date { .. })),
+            "modified must be a native date"
+        );
+        assert_eq!(rec.get("group"), Some(&Value::nothing(span)));
+        assert_eq!(rec.get("manifest_error"), Some(&Value::nothing(span)));
+        match rec.get("children") {
+            Some(Value::List { vals, .. }) => assert_eq!(vals.len(), 1),
+            other => panic!("expected children list, got {other:?}"),
+        }
+    }
 }

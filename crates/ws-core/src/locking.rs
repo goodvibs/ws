@@ -2,17 +2,23 @@
 //!
 //! One implementation, two scopes with stated failure policies:
 //! - manifest locks (per-manifest files under `state_dir/locks/`): blocking
-//!   acquire; failure is a `busy`/`io` error.
+//!   acquire; failure is a `busy`/`io` error. Acquiring one requires a
+//!   [`WriterGuard`] (writer authority) and returns a [`ManifestGuard`]
+//!   bound to the exact manifest path it protects.
 //! - the writer lock (`state_dir/writer.lock`): blocking acquire; any
 //!   failure propagates as an error — mutation never proceeds unlocked.
 //!
 //! Nesting order: acquire the writer lock before manifest locks (removal
 //! takes the writer lock, then detaches children under manifest locks).
-//! Locks are released by the OS on process death.
+//! When several manifest locks are taken at once they are acquired in
+//! deterministic (sorted-path) order via [`manifest_locks`], so lock
+//! ordering cannot deadlock across processes. Raw acquisition
+//! ([`FileLock::acquire`]) is private: every lock enters through a
+//! scoped constructor. Locks are released by the OS on process death.
 
 use crate::context::Context;
 use crate::error::{WsError, WsResult};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub struct FileLock {
     // Held only for the lock's lifetime: dropping it (close) releases.
@@ -23,7 +29,11 @@ impl FileLock {
     /// Blocking exclusive acquire; creates parent directories and the lock
     /// file as needed. A failed lock is reported as `busy`. The lock is
     /// released when the [`FileLock`] (and its file) is dropped.
-    pub fn acquire(path: &Path) -> WsResult<FileLock> {
+    ///
+    /// Private: callers enter through the scoped constructors
+    /// ([`writer_lock`], [`manifest_locks`]) so authority and ordering
+    /// rules cannot be bypassed by acquiring a raw lock file.
+    fn acquire(path: &Path) -> WsResult<FileLock> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
@@ -40,19 +50,59 @@ impl FileLock {
 /// The global writer lock serializing workspace mutations. Fails closed:
 /// any error acquiring it aborts the mutation.
 pub fn writer_lock(ctx: &Context) -> WsResult<FileLock> {
-    FileLock::acquire(&ctx.state_dir.join("writer.lock"))
+    FileLock::acquire(&ctx.state_dir().join("writer.lock"))
 }
 
-/// Exclusive advisory lock for one manifest (released by the OS on process
-/// death). The lock file lives in the state directory, never in the repo;
-/// its name is a hash of the manifest path so distinct manifests never
-/// contend. The caller computes the manifest path.
-pub fn manifest_lock(ctx: &Context, manifest_path: &Path) -> WsResult<FileLock> {
+/// A held manifest lock, bound to the exact manifest path it
+/// protects. The guard is the only proof of manifest authority a
+/// mutation may act on, and it names the file it covers — a guard
+/// minted for one manifest cannot be passed off as another's.
+pub struct ManifestGuard {
+    _lock: FileLock,
+    manifest_path: std::path::PathBuf,
+}
+
+impl ManifestGuard {
+    /// The exact manifest path this guard protects.
+    pub fn manifest_path(&self) -> &Path {
+        &self.manifest_path
+    }
+}
+
+fn manifest_lock_file(ctx: &Context, manifest_path: &Path) -> WsResult<FileLock> {
     let name = format!(
         "manifest-{}.lock",
         crate::paths::fnv1a_hex(&manifest_path.to_string_lossy())
     );
-    FileLock::acquire(&ctx.state_dir.join("locks").join(name))
+    FileLock::acquire(&ctx.state_dir().join("locks").join(name))
+}
+
+/// Exclusive advisory locks for the given manifests (released by the
+/// OS on process death), each returned as a [`ManifestGuard`] bound
+/// to its manifest path. Requires writer authority (`guard`): manifest
+/// locks always nest inside the writer lock. Paths are deduplicated
+/// and acquired in sorted order, so multi-manifest acquisition is
+/// deterministic across processes and can never self-deadlock on a
+/// repeated path. Lock files live in the state directory, never in
+/// the repo; each name is a hash of the manifest path so distinct
+/// manifests never contend.
+pub(crate) fn manifest_locks(
+    ctx: &Context,
+    _guard: &WriterGuard,
+    manifest_paths: &[&Path],
+) -> WsResult<Vec<ManifestGuard>> {
+    let mut sorted: Vec<PathBuf> = manifest_paths.iter().map(|p| p.to_path_buf()).collect();
+    sorted.sort();
+    sorted.dedup();
+    let mut out = Vec::with_capacity(sorted.len());
+    for path in sorted {
+        let lock = manifest_lock_file(ctx, &path)?;
+        out.push(ManifestGuard {
+            _lock: lock,
+            manifest_path: path,
+        });
+    }
+    Ok(out)
 }
 
 /// Proof that the caller holds the writer lock. Manifest mutation
@@ -107,6 +157,24 @@ mod tests {
         assert_eq!(value, 41);
         // Released: a second acquisition succeeds immediately.
         let guard = acquire_writer(&ctx).unwrap();
+        drop(guard);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn manifest_locks_are_bound_sorted_and_deduplicated() {
+        let (ctx, dir) = ctx_for("multi");
+        let guard = acquire_writer(&ctx).unwrap();
+        let b = dir.join("b").join(".ws.toml");
+        let a = dir.join("a").join(".ws.toml");
+        // Out-of-order input with a duplicate: guards come back in
+        // sorted path order, one per distinct manifest, each bound
+        // to the exact path it protects.
+        let guards = manifest_locks(&ctx, &guard, &[&b, &a, &b]).unwrap();
+        assert_eq!(guards.len(), 2);
+        assert_eq!(guards[0].manifest_path(), a.as_path());
+        assert_eq!(guards[1].manifest_path(), b.as_path());
+        drop(guards);
         drop(guard);
         let _ = std::fs::remove_dir_all(&dir);
     }

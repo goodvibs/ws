@@ -3,14 +3,14 @@ name = "ws-gen"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Regenerate the checked-in shell surfaces (mod.nu wrappers, Rex Lua argv) from the ws-core registry"
+description = "Regenerate the checked-in shell surfaces (mod.nu wrappers, Rex Lua argv) from the ws-commands registry"
 
 [[bin]]
 name = "ws-gen"
 path = "src/main.rs"
 
 [dependencies]
-ws-core = { path = "../ws-core" }
+ws-commands = { path = "../ws-commands" }
 
 [lints]
 workspace = true

@@ -12,8 +12,8 @@ toml_edit = "0.22"
 libc = "0.2"
 globset = "0.4"
 time = { version = "0.3", features = ["formatting"] }
-lexopt = "0.3"
-nu-bridge-derive = { path = "../nu-bridge-derive" }
+# Trait-only dependency: core owns the strict `FromText` spellings
+# for its types (orphan rule). No parsing, hosting, or dispatch here.
 nu-bridge = { path = "../nu-bridge", default-features = false }
 
 [dev-dependencies]

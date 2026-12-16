@@ -117,9 +117,19 @@ impl Serializer for ValueSerializer {
     }
     fn serialize_newtype_struct<T: ?Sized + Serialize>(
         self,
-        _name: &'static str,
+        name: &'static str,
         value: &T,
     ) -> Result<Value, SerError> {
+        // Timestamp marker: the inner value is the RFC3339 string;
+        // emit a native Nu date instead of a string. (JSON
+        // serializers see through the newtype to the same string.)
+        if name == ws_core::types::TIMESTAMP_SER_NAME {
+            let text = value.serialize(KeySerializer)?;
+            return Ok(match chrono::DateTime::parse_from_rfc3339(&text) {
+                Ok(dt) => Value::date(dt.fixed_offset(), self.span),
+                Err(_) => Value::string(text, self.span),
+            });
+        }
         value.serialize(self)
     }
     fn serialize_newtype_variant<T: ?Sized + Serialize>(
@@ -534,6 +544,22 @@ mod tests {
         assert_eq!(
             keys(&v),
             ["name", "path", "raw_path", "owned", "kind", "missing", "deleted", "effects"]
+        );
+    }
+
+    #[test]
+    fn timestamp_marker_emits_native_date() {
+        let dt = time::OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
+        let ts = ws_core::types::Timestamp(dt);
+        let v = to_value(&ts, span()).unwrap();
+        assert!(
+            matches!(v, Value::Date { .. }),
+            "Timestamp must emit a native date, got {v:?}"
+        );
+        // The same value in JSON stays the scalar RFC3339 string.
+        assert_eq!(
+            serde_json::to_string(&ts).unwrap(),
+            "\"2023-11-14T22:13:20Z\""
         );
     }
 

@@ -10,8 +10,11 @@
 local M = {}
 
 -- Bound by `ws rex setup` (or the installer), independent of GUI PATH.
--- The setup command renders this template, replacing the two `nil`
--- placeholders below with absolute paths.
+-- Setup embeds this exact template, replaces the two `nil`
+-- placeholders below with quoted absolute-path literals, and
+-- prepends an artifact metadata header (template/body SHA-256)
+-- that `ws rex status` verifies byte-for-byte. Keep the placeholder
+-- lines verbatim: the installer substitutes by line prefix.
 local PACKAGED_WS_BIN = nil
 local PACKAGED_STORE_BIN = nil
 
@@ -375,6 +378,35 @@ local function store(opts, server, op, fields)
   return result
 end
 
+-- Coordinator capability probe --------------------------------------------------
+-- The helper's `probe` operation is side-effect-free (no registry
+-- open, no HOME needed) and reports the protocol version plus the
+-- operation list. A helper answering probe at protocol >= 2 exposes
+-- the coarse coordinator operations (prepare_open / settle_create /
+-- reconcile_claim): the Rust coordinator then owns snapshot,
+-- mapping lookup, and claim decisions, and this adapter only drives
+-- the Rex host (list/create/select), the picker, and the layout
+-- callback. Anything else — an older helper, a missing binary —
+-- falls back to the legacy per-operation flow in M.open, so
+-- mixed-version installs keep working during the rollout. The
+-- result is cached per store binary for this process: the binary
+-- path is fixed per install and Rex `do` scripts are short-lived.
+local coordinator_cache = {}
+
+local function coordinator_available(opts)
+  local bin = store_bin(opts)
+  local cached = coordinator_cache[bin]
+  if cached ~= nil then return cached end
+  local available = false
+  local ok, result = pcall(function() return exec_json({ bin, "probe" }, "{}", opts) end)
+  if ok and type(result) == "table" and type(result.protocol) == "number"
+    and result.protocol >= 2 then
+    available = true
+  end
+  coordinator_cache[bin] = available
+  return available
+end
+
 local function rpc(method, args)
   local result, err = rex.call(method, args)
   if err or type(result) ~= "table" then error(method .. ": " .. tostring(err or "missing response"), 0) end
@@ -555,7 +587,11 @@ local function rejected(err)
   return code == "bad_request" or code == "not_found" or code == "conflict"
 end
 
-local function finish_create(ctx, opts, server, plan, new, agent)
+-- `coordinated` selects the Rust coordinator's settle/reconcile
+-- transitions; the legacy flow records/releases directly. The host
+-- sequencing around the create call (payload build, ack-loss
+-- replay, confirmation checks) is identical in both modes.
+local function finish_create(ctx, opts, server, plan, new, agent, coordinated)
   local reservation = { path = plan.path }
   if not new then reservation.token = plan.token end
   local built, payload = pcall(build_create_payload, plan, agent, new, opts)
@@ -565,7 +601,16 @@ local function finish_create(ctx, opts, server, plan, new, agent)
   if not built or (called and err and rejected(err)) then
     local reason = not built and payload or err
     if not new then
-      local released, r = pcall(store, opts, server, "release", reservation)
+      -- A conclusive rejection (or a payload that never reached
+      -- Rex) reconciles the claim: the coordinator releases it iff
+      -- this token is still the current claim for the path.
+      local released, r
+      if coordinated then
+        released, r = pcall(store, opts, server, "reconcile_claim",
+          { path = plan.path, token = plan.token, verdict = "rejected" })
+      else
+        released, r = pcall(store, opts, server, "release", reservation)
+      end
       if not released or not r.released then
         error(tostring(reason) .. "; failed to release reservation " .. plan.token .. " for "
           .. plan.path .. ": " .. (released and "claim no longer matches" or tostring(r)), 0)
@@ -601,11 +646,44 @@ local function finish_create(ctx, opts, server, plan, new, agent)
   end
 
   reservation.session_id = created.session_id
-  local recorded, reason = pcall(store, opts, server, "record", reservation)
+  local recorded, reason
+  if coordinated then
+    recorded, reason = pcall(store, opts, server, "settle_create", reservation)
+  else
+    recorded, reason = pcall(store, opts, server, "record", reservation)
+  end
   if not recorded then recover(plan, reason, created.session_id, new) end
   local first = created.initial_windows and created.initial_windows[1]
   select_session(ctx, created.session_id, first and first.window_id)
   return { session_id = created.session_id, path = plan.path, existing = false }
+end
+
+-- Picker policy for coordinator `candidates`: several live mappings
+-- exist for one path. Choosing among them is a UI decision, so it
+-- stays in the adapter; the coordinator only enumerated them. After
+-- a pick, revalidate exactly like the legacy flow — a fresh session
+-- index plus exact() — because the user may have spent time in the
+-- picker while registry state changed. Returns the open result, nil
+-- on picker cancel, or {status="ambiguous", ...} unattended.
+local function choose_candidates(ctx, opts, server, path, candidates, op)
+  local matches = {}
+  for _, m in ipairs(candidates) do matches[#matches + 1] = m end
+  table.sort(matches, function(a, b) return a.session_id < b.session_id end)
+  if not interactive(ctx) then return { status = "ambiguous", path = path, candidates = matches } end
+  local items = {}
+  for _, m in ipairs(matches) do
+    table.insert(items, { id = m.session_id, title = m.label, subtitle = m.session_id })
+  end
+  local sid, why, detail = rex.ui.pick{
+    title = "Choose session to " .. op .. ": " .. path, items = items,
+  }
+  if sid == nil then
+    if why == "cancelled" then return nil end
+    error("Session picker failed: " .. tostring(detail or why), 0)
+  end
+  local validated = exact(M.session_index(opts, server), path, sid)
+  select_session(ctx, validated.session_id)
+  return { session_id = validated.session_id, path = path, existing = true }
 end
 
 function M.open(ctx, target, open_opts, opts)
@@ -616,28 +694,63 @@ function M.open(ctx, target, open_opts, opts)
   local new = open_opts.new == true
   if new and sid then error("new and session_id cannot be used together", 0) end
   local server = server_scope()
+  -- When the helper exposes the coordinator, prepare_open owns the
+  -- snapshot/mapping/claim decisions and this adapter only drives
+  -- the host. Explicit session_id and --new keep the legacy flow
+  -- below: exact-ID matching and token-only creation are host-local
+  -- policy. (finish_create still uses the coordinator's
+  -- settle/reconcile transitions in those branches when available.)
+  local coordinated = coordinator_available(opts)
   for attempt = 1, 24 do
-    local idx = M.session_index(opts, server)
-    if new then
-      local token = store(opts, server, "token").token
-      return finish_create(ctx, opts, server, { token = token, path = path }, true, agent)
-    end
-    local choice = choose(ctx, opts, server, idx, path, sid, "open")
-    if not choice or choice.status == "ambiguous" then return choice end
-    if choice.status == "select" then
-      select_session(ctx, choice.session_id)
-      return { session_id = choice.session_id, path = path, existing = true }
-    end
-    local claim = store(opts, server, "reserve", { path = path, revision = idx.revision })
-    claim.path = path
-    if claim.status == "create" then
-      return finish_create(ctx, opts, server, claim, false, agent)
-    elseif claim.status == "uncertain" then
-      recover(claim, "A previous session creation has an unknown outcome.")
-    elseif claim.status == "wait" then
-      if attempt < 24 then pause(0.25, opts) end
-    elseif claim.status ~= "retry" then
-      error("Unexpected reservation result: " .. tostring(claim.status), 0)
+    if coordinated and not new and not sid then
+      local live = rpc("session.list").sessions
+      if live == nil then live = {} end
+      local prep = store(opts, server, "prepare_open",
+        { lineage = server.lineage, path = path, live = live })
+      if prep.status == "mapped" then
+        select_session(ctx, prep.session_id)
+        return { session_id = prep.session_id, path = path, existing = true }
+      elseif prep.status == "candidates" then
+        return choose_candidates(ctx, opts, server, path, prep.candidates or {}, "open")
+      elseif prep.status == "create" then
+        -- The claim is already persisted registry-side; only now
+        -- may the host create, under that token.
+        return finish_create(ctx, opts, server, { token = prep.token, path = path }, false, agent, true)
+      elseif prep.status == "uncertain" then
+        -- Uncertain outcomes (timeouts, malformed responses, aged
+        -- claims) are never reconciled here: surface recovery.
+        recover({ token = prep.token, path = path }, "A previous session creation has an unknown outcome.")
+      elseif prep.status == "wait" then
+        if attempt < 24 then pause(0.25, opts) end
+      elseif prep.status == "retry" then
+        -- Revision churn outlasted the coordinator's internal
+        -- retries; re-prepare immediately.
+      else
+        error("Unexpected prepare_open result: " .. tostring(prep.status), 0)
+      end
+    else
+      local idx = M.session_index(opts, server)
+      if new then
+        local token = store(opts, server, "token").token
+        return finish_create(ctx, opts, server, { token = token, path = path }, true, agent, coordinated)
+      end
+      local choice = choose(ctx, opts, server, idx, path, sid, "open")
+      if not choice or choice.status == "ambiguous" then return choice end
+      if choice.status == "select" then
+        select_session(ctx, choice.session_id)
+        return { session_id = choice.session_id, path = path, existing = true }
+      end
+      local claim = store(opts, server, "reserve", { path = path, revision = idx.revision })
+      claim.path = path
+      if claim.status == "create" then
+        return finish_create(ctx, opts, server, claim, false, agent, coordinated)
+      elseif claim.status == "uncertain" then
+        recover(claim, "A previous session creation has an unknown outcome.")
+      elseif claim.status == "wait" then
+        if attempt < 24 then pause(0.25, opts) end
+      elseif claim.status ~= "retry" then
+        error("Unexpected reservation result: " .. tostring(claim.status), 0)
+      end
     end
   end
   error("Another open is still pending for " .. path .. "; retry ordinary open.", 0)

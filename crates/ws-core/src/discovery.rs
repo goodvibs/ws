@@ -46,13 +46,15 @@ pub fn infer_group(entry: &Path, cfg: &Config) -> Option<String> {
 #[derive(Debug, Clone)]
 pub struct DiscoveredEntry {
     pub entry: Entry,
-    pub canonical: Option<PathBuf>,
+    pub canonical: Option<paths::CanonicalPath>,
 }
 
 impl DiscoveredEntry {
     /// Resolves to an existing directory.
     pub fn is_dir(&self) -> bool {
-        self.canonical.as_ref().is_some_and(|c| c.is_dir())
+        self.canonical
+            .as_ref()
+            .is_some_and(|c| c.as_path().is_dir())
     }
     /// A symlink whose target does not resolve.
     pub fn is_dangling(&self) -> bool {
@@ -133,7 +135,9 @@ impl Discovery {
         let entries = out
             .into_iter()
             .map(|entry| {
-                let canonical = std::fs::canonicalize(&entry.entry).ok();
+                let canonical = std::fs::canonicalize(&entry.entry)
+                    .ok()
+                    .map(paths::CanonicalPath::new);
                 DiscoveredEntry { entry, canonical }
             })
             .collect();
@@ -193,22 +197,25 @@ impl Discovery {
 }
 
 /// The selected target: entry spelling plus resolved directory.
+/// Types keep the roles apart across the discovery → ownership →
+/// removal boundary: `entry` is the spelling selection picked,
+/// `canonical` is where it pointed when selection canonicalized it.
 #[derive(Debug, Clone)]
 pub struct SelectedTarget {
-    pub entry: PathBuf,
-    pub canonical: Option<PathBuf>,
+    pub entry: paths::EntryPath,
+    pub canonical: Option<paths::CanonicalPath>,
     pub is_final_link: bool,
     pub name: String,
     pub group: Option<String>,
 }
 
 impl SelectedTarget {
-    pub fn canonical_required(&self) -> WsResult<PathBuf> {
+    pub fn canonical_required(&self) -> WsResult<paths::CanonicalPath> {
         match &self.canonical {
             Some(p) => Ok(p.clone()),
             None => Err(WsError::not_found(format!(
                 "workspace not found or not a directory: {}",
-                self.entry.display()
+                self.entry
             ))),
         }
     }
@@ -247,8 +254,12 @@ fn selection(
     let name = paths::base_name(&entry)?;
     let group = group_hint.or_else(|| infer_group(&entry, cfg));
     Ok(SelectedTarget {
-        entry,
-        canonical: if is_dir { canonical } else { None },
+        entry: paths::EntryPath::new(entry),
+        canonical: if is_dir {
+            canonical.map(paths::CanonicalPath::new)
+        } else {
+            None
+        },
         is_final_link,
         name,
         group,
@@ -289,7 +300,7 @@ pub fn select_target(
         || raw.starts_with("./")
         || raw.starts_with("../");
     if is_explicit {
-        let p = paths::expand_tilde(raw, &ctx.home);
+        let p = paths::expand_tilde(raw, ctx.home());
         let lex = paths::absolutize_lexical(&p, &ctx.cwd);
         return selection(
             cfg,
@@ -396,8 +407,8 @@ pub fn resolve_workspace(ctx: &Context, target: Option<&str>) -> WsResult<Worksp
     make_record(
         ctx,
         &cfg,
-        &sel.entry,
-        sel.canonical.as_deref(),
+        sel.entry.as_path(),
+        sel.canonical.as_ref().map(|c| c.as_path()),
         sel.group.clone(),
         true,
     )
@@ -426,21 +437,25 @@ fn leaf_component(path: &str) -> String {
     }
 }
 
-/// Resolve a target to its canonical path, tolerating a missing tail:
-/// for an absolute target whose strict resolution fails, canonicalize
-/// the surviving parent prefix (recursively) and re-append the missing
-/// components lexically — `.` stays, `..` climbs one canonical level.
-/// Non-absolute targets keep the strict error untouched.
+/// Absent-workspace identity resolution: resolve a target to its
+/// canonical path even when the workspace directory itself is already
+/// gone. For an absolute target whose strict resolution fails,
+/// canonicalize the surviving parent prefix (recursively) and
+/// re-append the missing components lexically — `.` stays, `..`
+/// climbs one canonical level. Non-absolute targets keep the strict
+/// error untouched.
 ///
-/// This is the resolver the Rex adapter's close flow needs for
-/// already-deleted workspaces; adapters must not re-implement it.
-pub fn resolve_path_lenient(ctx: &Context, target: Option<&str>) -> WsResult<PathBuf> {
+/// This is deliberately a separate operation from strict target
+/// resolution (not a permissive mode of it): the Rex adapter's close
+/// flow needs the identity a deleted workspace had, and adapters must
+/// not re-implement it.
+pub fn resolve_absent_workspace_path(ctx: &Context, target: Option<&str>) -> WsResult<PathBuf> {
     let Some(target) = target else {
         let (_, sel) = resolve_target(ctx, None, false)?;
-        return sel.canonical_required();
+        return Ok(sel.canonical_required()?.into_path());
     };
     match resolve_target(ctx, Some(target), false) {
-        Ok((_, sel)) => sel.canonical_required(),
+        Ok((_, sel)) => Ok(sel.canonical_required()?.into_path()),
         Err(strict_err) => {
             if !target.starts_with('/') || target == "/" {
                 return Err(strict_err);
@@ -449,8 +464,10 @@ pub fn resolve_path_lenient(ctx: &Context, target: Option<&str>) -> WsResult<Pat
             let Some(parent) = parent_prefix(missing) else {
                 return Err(strict_err);
             };
-            let prefix =
-                resolve_path_lenient(ctx, Some(if parent.is_empty() { "/" } else { &parent }))?;
+            let prefix = resolve_absent_workspace_path(
+                ctx,
+                Some(if parent.is_empty() { "/" } else { &parent }),
+            )?;
             let leaf = leaf_component(missing);
             if leaf == "." {
                 return Ok(prefix);
@@ -472,14 +489,16 @@ pub fn resolve_path_lenient(ctx: &Context, target: Option<&str>) -> WsResult<Pat
     }
 }
 
-pub fn modified_of(dir: &Path) -> Option<time::OffsetDateTime> {
+pub fn modified_of(dir: &Path) -> Option<crate::types::Timestamp> {
     use std::time::UNIX_EPOCH;
     let st = std::fs::metadata(dir).ok()?.modified().ok()?;
     let secs = match st.duration_since(UNIX_EPOCH) {
         Ok(d) => d.as_secs() as i64,
         Err(e) => -(e.duration().as_secs() as i64),
     };
-    time::OffsetDateTime::from_unix_timestamp(secs).ok()
+    time::OffsetDateTime::from_unix_timestamp(secs)
+        .ok()
+        .map(crate::types::Timestamp)
 }
 
 /// Build a workspace record for a selected entry.
@@ -670,7 +689,9 @@ mod tests {
             .expect("ga/shared enumerated");
         assert_eq!(
             shared.canonical,
-            Some(std::fs::canonicalize(f.ga.join("shared")).unwrap())
+            Some(paths::CanonicalPath::new(
+                std::fs::canonicalize(f.ga.join("shared")).unwrap()
+            ))
         );
         assert!(shared.is_dir());
         assert!(!shared.is_dangling());
@@ -710,7 +731,7 @@ mod tests {
     #[test]
     fn pin_duplicating_group_entry_is_enumerated_once() {
         let f = fixture();
-        let cfg_path = f.ctx.home.join(".config").join("ws").join("config.toml");
+        let cfg_path = f.ctx.home().join(".config").join("ws").join("config.toml");
         let body = std::fs::read_to_string(&cfg_path).unwrap();
         std::fs::write(
             &cfg_path,
@@ -727,31 +748,31 @@ mod tests {
         let _ = std::fs::remove_dir_all(&f.root);
     }
     #[test]
-    fn lenient_resolve_existing_and_missing_tails() {
+    fn absent_workspace_resolve_existing_and_missing_tails() {
         let f = fixture();
         // Existing targets resolve strictly.
         assert_eq!(
-            resolve_path_lenient(&f.ctx, Some("ga/shared")).unwrap(),
+            resolve_absent_workspace_path(&f.ctx, Some("ga/shared")).unwrap(),
             std::fs::canonicalize(f.ga.join("shared")).unwrap()
         );
         // A missing tail re-appends lexically under the canonical prefix.
         let missing = format!("{}/shared/nope/deeper", f.ga.display());
         assert_eq!(
-            resolve_path_lenient(&f.ctx, Some(&missing)).unwrap(),
+            resolve_absent_workspace_path(&f.ctx, Some(&missing)).unwrap(),
             f.ga.join("shared").join("nope").join("deeper")
         );
-        // `..` as the missing leaf climbs one level from the leniently
-        // resolved prefix (the semantics the Lua recursion had).
+        // `..` as the missing leaf climbs one level from the resolved
+        // prefix (the semantics the Lua recursion had).
         let up = format!("{}/shared/nope/deeper/..", f.ga.display());
         assert_eq!(
-            resolve_path_lenient(&f.ctx, Some(&up)).unwrap(),
+            resolve_absent_workspace_path(&f.ctx, Some(&up)).unwrap(),
             f.ga.join("shared").join("nope")
         );
         // Non-absolute missing targets keep the strict error.
-        assert!(resolve_path_lenient(&f.ctx, Some("ga/nope")).is_err());
+        assert!(resolve_absent_workspace_path(&f.ctx, Some("ga/nope")).is_err());
         // Root resolves to itself.
         assert_eq!(
-            resolve_path_lenient(&f.ctx, Some("/")).unwrap(),
+            resolve_absent_workspace_path(&f.ctx, Some("/")).unwrap(),
             PathBuf::from("/")
         );
         let _ = std::fs::remove_dir_all(&f.root);

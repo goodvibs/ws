@@ -242,8 +242,61 @@ fn rex_template_binding_points_match_the_substitutions() {
             "template must keep the {key} binding point"
         );
         assert!(
-            main_src.contains(&format!("local {key} = nil")),
+            main_src.contains(&format!("local {key} = ")),
             "setup must substitute the {key} binding point"
         );
     }
+    // The canonical template is embedded in the CLI binary, and the
+    // rendered module carries a verifiable artifact header.
+    assert!(
+        main_src.contains("include_str!(\"../../../integrations/rex/ws.lua\")"),
+        "setup must embed the canonical template, not search for it"
+    );
+    assert!(
+        main_src.contains("-- ws-rex-artifact: ws.lua "),
+        "rendered modules must carry artifact metadata"
+    );
+    assert!(
+        main_src.contains("fn lua_string_literal"),
+        "bindings must be quoted Lua literals, not long-string substitution"
+    );
+}
+
+#[test]
+fn cli_invalid_config_diagnostic_shape_is_pinned() {
+    // Phase 0 baseline: the invalid_config details object is a frozen
+    // external contract ({path, errors}) even though later phases type
+    // it internally.
+    let fx = Fixture::new();
+    let bad = fx.root.join("broken.toml");
+    std::fs::write(&bad, "[groups]\nwork = 3\n").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_ws"))
+        .args(["list", "--json"])
+        .current_dir(&fx.case)
+        .env("HOME", &fx.home)
+        .env("WS_CONFIG", &bad)
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env_remove("XDG_CONFIG_HOME")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    let diag: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(diag["code"], "invalid_config");
+    let details = &diag["details"];
+    let mut keys: Vec<&str> = details
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(keys, vec!["errors", "path"]);
+    assert_eq!(
+        details["path"],
+        serde_json::json!(bad.to_string_lossy().into_owned())
+    );
+    let errors = details["errors"].as_array().unwrap();
+    assert!(!errors.is_empty(), "errors must describe the bad config");
+    assert!(errors[0].as_str().unwrap().contains("work"));
 }

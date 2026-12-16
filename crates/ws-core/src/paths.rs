@@ -6,6 +6,69 @@ use crate::error::{WsError, WsResult};
 use std::ffi::{OsStr, OsString};
 use std::path::{Component, Path, PathBuf};
 
+// ---------------------------------------------------------------------------
+// Entry spelling vs canonical path.
+//
+// The two path roles are distinct types at the discovery → ownership →
+// removal boundaries: an `EntryPath` is the spelling selection picked
+// (removal authority derives from it); a `CanonicalPath` is a
+// canonicalized observation of where that spelling pointed *at
+// observation time*. A `CanonicalPath` is never identity proof —
+// identity is re-verified at execution time against fresh filesystem
+// state — and it can only be constructed where canonicalization
+// actually happened (discovery), never from an arbitrary spelling.
+
+/// The selected entry spelling of a workspace or child.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct EntryPath(PathBuf);
+
+/// A canonicalized path observation. Time-bound: the filesystem may
+/// have moved on since it was produced.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct CanonicalPath(PathBuf);
+
+macro_rules! path_newtype {
+    ($ty:ty) => {
+        impl $ty {
+            pub fn new(path: impl Into<PathBuf>) -> Self {
+                Self(path.into())
+            }
+            pub fn as_path(&self) -> &Path {
+                &self.0
+            }
+            pub fn into_path(self) -> PathBuf {
+                self.0
+            }
+            pub fn to_path_buf(&self) -> PathBuf {
+                self.0.clone()
+            }
+        }
+        impl std::fmt::Display for $ty {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "{}", self.0.display())
+            }
+        }
+        impl PartialEq<Path> for $ty {
+            fn eq(&self, other: &Path) -> bool {
+                self.0.as_path() == other
+            }
+        }
+        impl PartialEq<PathBuf> for $ty {
+            fn eq(&self, other: &PathBuf) -> bool {
+                &self.0 == other
+            }
+        }
+        impl PartialEq<&Path> for $ty {
+            fn eq(&self, other: &&Path) -> bool {
+                self.0.as_path() == *other
+            }
+        }
+    };
+}
+
+path_newtype!(EntryPath);
+path_newtype!(CanonicalPath);
+
 pub fn path_to_string(p: &Path) -> WsResult<String> {
     match p.to_str() {
         Some(s) => Ok(s.to_string()),

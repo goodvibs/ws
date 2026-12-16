@@ -3,11 +3,10 @@
 //! nowhere else; `--json` output bypasses this module entirely.
 
 use nu_bridge::CmdFlag;
-use ws_core::command_spec::{tree_children, tree_node, CommandNode, CommandSpec, COMMAND_TREE};
+use ws_commands::command_spec::{tree_children, tree_node, CommandNode, CommandSpec, COMMAND_TREE};
+use ws_commands::Outcome;
 use ws_core::error::WsError;
-use ws_core::types::{
-    ChildRmOutcome, FieldValue, Outcome, Preview, RemovalOutcome, WorkspaceField,
-};
+use ws_core::types::{ChildRmOutcome, FieldValue, Preview, RemovalOutcome, WorkspaceField};
 
 /// Aligned column table: widths sized to the widest cell (header
 /// included), two-space gutters, last column unpadded.
@@ -145,7 +144,7 @@ pub fn outcome(outcome: &Outcome) -> String {
                         }
                     }
                     FieldValue::DateTime(Some(m)) => {
-                        flat.push((f.as_str(), ws_core::paths::format_rfc3339(m)));
+                        flat.push((f.as_str(), m.to_rfc3339()));
                     }
                     FieldValue::DateTime(None) => {}
                     FieldValue::Children(Some(children)) => {
@@ -293,23 +292,48 @@ pub fn rex(outcome: &crate::rex_install::RexOutcome) -> String {
             entry_file,
             ws_bin,
             store_bin,
+            artifact,
+            helper_protocol,
             ..
-        } => fields(&[
-            ("Module source", module.display().to_string()),
-            ("Rex entry file", entry_file.display().to_string()),
-            (
-                "Module link",
-                format!("{} -> {}", link.display(), module.display()),
-            ),
-            (
-                "WS_BIN",
-                ws_bin.as_deref().unwrap_or("not configured").to_string(),
-            ),
-            (
-                "STORE_BIN",
-                store_bin.as_deref().unwrap_or("not configured").to_string(),
-            ),
-        ]),
+        } => {
+            let mut rows = vec![
+                ("Module source", module.display().to_string()),
+                ("Rex entry file", entry_file.display().to_string()),
+                (
+                    "Module link",
+                    format!("{} -> {}", link.display(), module.display()),
+                ),
+                (
+                    "WS_BIN",
+                    ws_bin.as_deref().unwrap_or("not configured").to_string(),
+                ),
+                (
+                    "STORE_BIN",
+                    store_bin.as_deref().unwrap_or("not configured").to_string(),
+                ),
+            ];
+            if let Some(p) = helper_protocol {
+                rows.push(("Helper protocol", p.to_string()));
+            }
+            if artifact.legacy {
+                rows.push((
+                    "Artifact",
+                    "legacy installation (no metadata header); run `ws rex setup` to migrate"
+                        .to_string(),
+                ));
+            } else if !artifact.intact {
+                rows.push((
+                    "Artifact",
+                    "locally modified; run `ws rex setup` to overwrite".to_string(),
+                ));
+            } else if !artifact.current {
+                rows.push((
+                    "Artifact",
+                    "stale template; run `ws rex setup` to update".to_string(),
+                ));
+            }
+            fields(&rows)
+        }
         RexOutcome::Unlink {
             removed,
             link,
@@ -402,7 +426,11 @@ fn usage_line(node: &CommandNode) -> String {
 /// The full usage text, generated from the command inventory.
 pub fn usage() -> String {
     let mut out = String::from("ws — workspace manager\n\nUSAGE:\n");
-    let lines: Vec<String> = COMMAND_TREE.iter().map(usage_line).collect();
+    let lines: Vec<String> = COMMAND_TREE
+        .iter()
+        .filter(|n| !n.hidden)
+        .map(usage_line)
+        .collect();
     out.push_str(&lines.join("\n"));
     out.push_str("\n  ws help");
     out
@@ -486,7 +514,7 @@ pub fn help_for_path(path: &[&str]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ws_core::command_spec::COMMANDS;
+    use ws_commands::command_spec::COMMANDS;
 
     #[test]
     fn usage_matches_golden() {

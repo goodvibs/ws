@@ -10,8 +10,8 @@
 //!
 //! Field declaration order is the spec order (usage rendering follows it).
 
-use crate::types::Kind;
 use nu_bridge_derive::NuArgs;
+use ws_core::types::{CompletionKind, Kind};
 
 #[derive(NuArgs, Debug, Clone, PartialEq)]
 #[nu_command(name = "list", description = "List discovered workspaces")]
@@ -232,36 +232,10 @@ pub struct StatusArgs {
 )]
 pub struct DoctorArgs {}
 
-/// Which completion candidate set `complete` returns. A distinct
-/// concept from the workspace [`Kind`]: the three documented selectors
-/// the Nushell wrappers pass. Parsed strictly ([`crate::parse`]'s
-/// `FromText` impl, on both front-door parsers): an unknown selector
-/// is an error, never a silent fall-through to targets.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CompletionKind {
-    Targets,
-    Groups,
-    Kinds,
-}
-
-impl CompletionKind {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            CompletionKind::Targets => "targets",
-            CompletionKind::Groups => "groups",
-            CompletionKind::Kinds => "kinds",
-        }
-    }
-
-    pub fn parse(s: &str) -> Option<Self> {
-        match s {
-            "targets" => Some(CompletionKind::Targets),
-            "groups" => Some(CompletionKind::Groups),
-            "kinds" => Some(CompletionKind::Kinds),
-            _ => None,
-        }
-    }
-}
+/// The `kind` field's type, `CompletionKind`, is a core domain
+/// selector (defined in `ws_core::types`, parsed strictly via its
+/// `FromText` impl in `ws_core::parse`): an unknown selector is an
+/// error on both front-door parsers, never a silent fall-through.
 
 #[derive(NuArgs, Debug, Clone, PartialEq)]
 #[nu_command(
@@ -278,7 +252,7 @@ pub struct CompleteArgs {
 /// resolved by the command tree in the CLI binary (which also threads
 /// install paths); this struct carries only the flags — enough to
 /// generate the `rex` inventory row that used to be hand-written. It
-/// deliberately stays out of `command_types!`: the dispatch and Nu
+/// deliberately stays out of `command_inventory!`: the dispatch and Nu
 /// tables are for handler-driven commands, and rex has neither a Nu
 /// surface nor a `Context`-only handler. The per-action flag sets
 /// (`--force` is setup-only) live on the tree leaves in
@@ -306,89 +280,79 @@ impl RexArgs {
         crate::command_spec::ws_spec(&Self::BRIDGE_SPEC);
 }
 
-/// Assemble each registered command's `SPEC` inventory row from its
-/// bridge fragment (the `ws` policies live in `ws_spec`).
-macro_rules! ws_specs {
-    ($($ty:path),+ $(,)?) => {
-        $(impl $ty {
-            pub const SPEC: crate::command_spec::CommandSpec =
-                crate::command_spec::ws_spec(&Self::BRIDGE_SPEC);
-        })*
-    };
-}
-crate::command_types!(ws_specs);
-
-/// Wire each args struct to its handler: generates the bridge
-/// `HandleArgs` impls and the CLI `dispatch` entry points the
-/// dispatch table references.
-macro_rules! ws_handlers {
-    ($($ty:path => $handler:path),+ $(,)?) => {
+/// Generate every per-command projection from the one inventory
+/// (`command_inventory!`): the `SPEC` row, the bridge `HandleArgs`
+/// impl, the CLI `dispatch` entry point, and the structural
+/// `DESCRIPTOR` binding them together — plus the `DESCRIPTORS` and
+/// `DISPATCH` tables themselves. Handlers are the adapter functions
+/// in `crate::handlers`, converting transport args to core requests.
+macro_rules! ws_commands {
+    ($($ty:path => $handler:path, $ret:expr),+ $(,)?) => {
         $(
-            impl nu_bridge::HandleArgs<crate::context::Context> for $ty {
-                type Outcome = crate::types::Outcome;
-                type Error = crate::error::WsError;
+            impl $ty {
+                pub const SPEC: crate::command_spec::CommandSpec =
+                    crate::command_spec::ws_spec(&Self::BRIDGE_SPEC);
+
+                pub fn dispatch(
+                    ctx: &ws_core::context::Context,
+                    p: &crate::parse::Parsed,
+                ) -> ws_core::error::WsResult<crate::Outcome> {
+                    let args = <Self as crate::parse::ParseExt>::from_parsed(p)?;
+                    <Self as nu_bridge::HandleArgs<ws_core::context::Context>>::handle(&args, ctx)
+                }
+
+                pub const DESCRIPTOR: crate::command_spec::CommandDescriptor =
+                    crate::command_spec::CommandDescriptor {
+                        spec: &Self::SPEC,
+                        sigmeta: Some(&Self::SIGMETA),
+                        path: Self::PATH,
+                        nu_return: $ret,
+                        handler: Some(Self::dispatch),
+                    };
+            }
+
+            impl nu_bridge::HandleArgs<ws_core::context::Context> for $ty {
+                type Outcome = crate::Outcome;
+                type Error = ws_core::error::WsError;
                 fn handle(
                     &self,
-                    ctx: &crate::context::Context,
-                ) -> Result<crate::types::Outcome, crate::error::WsError> {
+                    ctx: &ws_core::context::Context,
+                ) -> Result<crate::Outcome, ws_core::error::WsError> {
                     $handler(ctx, self)
                 }
             }
-            impl $ty {
-                pub fn dispatch(
-                    ctx: &crate::context::Context,
-                    p: &crate::parse::Parsed,
-                ) -> crate::error::WsResult<crate::types::Outcome> {
-                    let args = <Self as crate::parse::ParseExt>::from_parsed(p)?;
-                    <Self as nu_bridge::HandleArgs<crate::context::Context>>::handle(&args, ctx)
-                }
-            }
         )*
+
+        /// Structural descriptors for every registered command, in
+        /// inventory (display) order.
+        pub const DESCRIPTORS: &[crate::command_spec::CommandDescriptor] =
+            &[$(<$ty>::DESCRIPTOR),*];
+
+        /// Generated dispatch for every registered command. The Nu-only
+        /// `complete` row is present by name but filtered out by `cli` at lookup.
+        pub const DISPATCH: &[CommandDispatch] = &[$(CommandDispatch {
+            name: <$ty>::SPEC.cli_name,
+            run: <$ty>::dispatch,
+        }),*];
     };
 }
-ws_handlers! {
-    ListArgs => crate::ops::list_workspaces,
-    InfoArgs => crate::ops::info,
-    PathArgs => crate::ops::resolve_path,
-    CreateArgs => crate::ops::create_workspace,
-    ChildAddArgs => crate::ops::child_add,
-    ChildRmArgs => crate::removal::child_remove,
-    WorktreeAddArgs => crate::worktree::worktree_add,
-    WorktreeRmArgs => crate::removal::worktree_remove,
-    RmArgs => crate::removal::remove_workspace,
-    StatusArgs => crate::ops::workspace_status,
-    DoctorArgs => crate::ops::doctor,
-    CompleteArgs => crate::ops::complete,
-}
+crate::command_inventory!(ws_commands);
 
 /// One row of the generated CLI dispatch table.
 pub struct CommandDispatch {
     pub name: &'static str,
     pub run: fn(
-        &crate::context::Context,
+        &ws_core::context::Context,
         &crate::parse::Parsed,
-    ) -> crate::error::WsResult<crate::types::Outcome>,
+    ) -> ws_core::error::WsResult<crate::Outcome>,
 }
-
-macro_rules! collect_dispatch {
-    ($($ty:path),+ $(,)?) => {
-        &[$(CommandDispatch {
-            name: <$ty>::SPEC.cli_name,
-            run: <$ty>::dispatch,
-        }),*]
-    };
-}
-
-/// Generated dispatch for every registered command. The Nu-only
-/// `complete` row is present by name but filtered out by `cli` at lookup.
-pub const DISPATCH: &[CommandDispatch] = crate::command_types!(collect_dispatch);
 
 /// Run one CLI command by name against already-tokenized arguments.
 pub fn dispatch(
     name: &str,
-    ctx: &crate::context::Context,
+    ctx: &ws_core::context::Context,
     parsed: &crate::parse::Parsed,
-) -> Option<crate::error::WsResult<crate::types::Outcome>> {
+) -> Option<ws_core::error::WsResult<crate::Outcome>> {
     DISPATCH
         .iter()
         .find(|d| d.name == name && crate::command_spec::find(name).is_some_and(|c| c.cli))

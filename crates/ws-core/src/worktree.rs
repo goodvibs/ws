@@ -1,8 +1,11 @@
 //! `worktree add`: validate, reserve missing directories, create branch if
 //! needed, register/checkout via Git, copy includes, and publish the owned
-//! child registration last. Failures clean up only this run's resources.
+//! child registration last. Every acquired resource is recorded with its
+//! ownership evidence in an [`AcquisitionLedger`] at acquisition time;
+//! failures compensate centrally, in dependency-safe order, only the
+//! resources the ledger proves this run owns — and registration
+//! publication is the commit boundary compensation must reconcile.
 
-use crate::args::WorktreeAddArgs;
 use crate::context::Context;
 use crate::discovery::{make_record, resolve_target, select_target};
 use crate::error::{Candidate, WsError, WsResult};
@@ -10,7 +13,8 @@ use crate::git;
 use crate::includes;
 use crate::manifest;
 use crate::paths;
-use crate::types::{Outcome, Workspace};
+use crate::requests::WorktreeAddRequest;
+use crate::types::Workspace;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
@@ -55,6 +59,208 @@ fn dir_id(p: &Path) -> Option<(u64, u64)> {
 struct Reserved {
     path: PathBuf,
     id: Option<(u64, u64)>,
+}
+
+/// Evidence for the branch this run created (name is known to the
+/// caller; the OID is the deletion authority — restore/delete only
+/// ever touch the exact ref this run created at this OID).
+struct CreatedBranch {
+    oid: String,
+}
+
+/// Evidence recorded immediately after `git worktree add` succeeds
+/// and the reserved target directory's identity re-verifies: the
+/// worktree at `target` is this run's checkout.
+struct CheckoutEvidence {
+    target_id: Option<(u64, u64)>,
+}
+
+/// Everything one `worktree add` attempt acquired, recorded at the
+/// moment of acquisition with its ownership evidence. Compensation
+/// is centralized in [`AcquisitionLedger::compensate`]: a single
+/// dependency-safe teardown (reconcile publication → remove our
+/// worktree → delete our branch → remove our reserved directories)
+/// that touches only resources the ledger proves this run owns.
+/// Fallible cleanup is explicit here, never inferred from `Drop`.
+#[derive(Default)]
+struct AcquisitionLedger {
+    reserved: Vec<Reserved>,
+    branch_created: Option<CreatedBranch>,
+    checkout: Option<CheckoutEvidence>,
+    /// Set just before the registration publication is attempted:
+    /// from here on, compensation must first reconcile whether the
+    /// publication landed before removing anything it may reference.
+    registration_attempted: bool,
+}
+
+/// Inputs for reconciling an attempted registration publication
+/// during compensation: the canonical parent and the snapshot taken
+/// before the attempt began.
+struct RegistrationReconcile<'a> {
+    parent: &'a paths::CanonicalPath,
+    prior: &'a manifest::Snapshot,
+}
+
+impl AcquisitionLedger {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    /// Create one missing directory and record it — with its
+    /// identity evidence — immediately, before anything else runs.
+    fn reserve_dir(&mut self, path: &Path) -> WsResult<()> {
+        std::fs::create_dir(path)
+            .map_err(|e| WsError::io(format!("could not create {}: {e}", path.display())))?;
+        self.reserved.push(Reserved {
+            path: path.to_path_buf(),
+            id: dir_id(path),
+        });
+        Ok(())
+    }
+
+    fn record_branch_created(&mut self, oid: String) {
+        self.branch_created = Some(CreatedBranch { oid });
+    }
+
+    /// Verify the checkout target is still the directory this run
+    /// reserved, then record checkout evidence. Identity drift is a
+    /// stale error and records nothing.
+    fn record_checkout(&mut self, target: &Path) -> WsResult<()> {
+        let target_id = dir_id(target);
+        if self
+            .reserved
+            .last()
+            .map(|r| r.id != target_id)
+            .unwrap_or(false)
+        {
+            return Err(WsError::stale(format!(
+                "worktree identity changed: {}",
+                target.display()
+            )));
+        }
+        self.checkout = Some(CheckoutEvidence { target_id });
+        Ok(())
+    }
+
+    fn begin_registration(&mut self) {
+        self.registration_attempted = true;
+    }
+
+    /// Whether Git currently registers a worktree at `target` that
+    /// is provably this run's (reserved directory identity matches
+    /// and the registration is for our branch). Registration entries
+    /// this run did not create — or whose directory identity drifted
+    /// — are never touched: that is a hard stop, not a cleanup step.
+    fn owned_registration(
+        &self,
+        ctx: &Context,
+        main: &Path,
+        target: &Path,
+        branch: &str,
+    ) -> WsResult<Option<git::WorktreeRegistration>> {
+        let registered = git::worktree_list(ctx, main)?;
+        let Some(reg) = registered.iter().find(|w| w.path == target) else {
+            return Ok(None);
+        };
+        let own = self.reserved.iter().find(|r| r.path == target);
+        let branch_ref = format!("refs/heads/{branch}");
+        let own_matches = own
+            .map(|o| o.id.is_some() && o.id == dir_id(target))
+            .unwrap_or(false);
+        if !own_matches || reg.branch_ref.as_deref() != Some(branch_ref.as_str()) {
+            return Err(WsError::io(format!(
+                "worktree identity changed; kept {} and branch ({branch})",
+                target.display()
+            )));
+        }
+        Ok(Some(reg.clone()))
+    }
+
+    /// Centralized compensation, dependency-safe order:
+    /// 1. Reconcile an attempted registration publication — if the
+    ///    parent's registration for `target` changed since the
+    ///    pre-attempt snapshot, the publication may have landed (or
+    ///    a third party changed it); either way the worktree may now
+    ///    be referenced, so keep everything and report.
+    /// 2. Remove this run's registered worktree (identity-proven).
+    /// 3. Delete the branch this run created (unless in use), then
+    ///    restore-if-unchanged the tracking keys this run changed.
+    /// 4. Remove reserved directories deepest-first, empty only,
+    ///    identity-checked.
+    ///
+    /// The first failure stops compensation and is reported to the
+    /// caller, whose primary error it amends — cleanup never
+    /// silently swallows a failure, and never removes a resource the
+    /// ledger cannot prove this run owns.
+    fn compensate(
+        self,
+        ctx: &Context,
+        main: &Path,
+        target: &Path,
+        branch: &str,
+        tracking: Option<&git::TrackingSnapshot>,
+        registration: Option<&RegistrationReconcile<'_>>,
+    ) -> WsResult<()> {
+        if self.registration_attempted {
+            if let Some(reg) = registration {
+                let current = manifest::Snapshot::take(reg.parent.as_path())?;
+                if current.fingerprint(ctx.home(), target)
+                    != reg.prior.fingerprint(ctx.home(), target)
+                {
+                    return Err(WsError::io(format!(
+                        "parent registration changed; kept registered worktree ({}) and branch ({branch})",
+                        target.display()
+                    )));
+                }
+            }
+        }
+        // Checkout evidence must still describe the target directory:
+        // a replaced directory is kept, never removed by this run.
+        if let Some(evidence) = &self.checkout {
+            if evidence.target_id != dir_id(target) {
+                return Err(WsError::io(format!(
+                    "worktree identity changed; kept {} and branch ({branch})",
+                    target.display()
+                )));
+            }
+        }
+        if self
+            .owned_registration(ctx, main, target, branch)?
+            .is_some()
+        {
+            git::remove_created_worktree(ctx, main, target, true).map_err(WsError::git_failed)?;
+        }
+        if let Some(created) = &self.branch_created {
+            let oid = &created.oid;
+            let reference = format!("refs/heads/{branch}");
+            let in_use = git::worktree_list(ctx, main)?
+                .iter()
+                .any(|w| w.branch_ref.as_deref() == Some(reference.as_str()));
+            if in_use {
+                return Err(WsError::io(format!("branch ({branch}) is in use; kept it")));
+            }
+            git::delete_ref(ctx, main, &reference, oid)?;
+            // Restore tracking keys this run changed (only if still as we left them).
+            if let Some(tracking) = tracking {
+                tracking.restore_if_unchanged(ctx, main)?;
+            }
+        }
+        for d in self.reserved.iter().rev() {
+            if !paths::entry_exists(&d.path) {
+                continue;
+            }
+            if d.id != dir_id(&d.path) {
+                return Err(WsError::io(format!(
+                    "directory identity changed; kept ({})",
+                    d.path.display()
+                )));
+            }
+            // Empty directories only: never recursively clean up unknown files.
+            std::fs::remove_dir(&d.path)
+                .map_err(|e| WsError::io(format!("could not remove {}: {e}", d.path.display())))?;
+        }
+        Ok(())
+    }
 }
 
 /// Missing directories on the way to `dest` (lexical), resolved against the
@@ -110,67 +316,10 @@ fn missing_directories(dest_lexical: &Path) -> WsResult<Vec<PathBuf>> {
     Ok(paths_out)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn cleanup_partial(
-    ctx: &Context,
-    main: &Path,
-    reserved: &[Reserved],
-    target: &Path,
-    branch: &str,
-    created_oid: &Option<String>,
-    tracking: Option<&git::TrackingSnapshot>,
-) -> WsResult<()> {
-    let registered = git::worktree_list(ctx, main)?;
-    if registered.iter().any(|w| w.path == target) {
-        let own = reserved.iter().find(|r| r.path == target);
-        let reg = registered.iter().find(|w| w.path == target).unwrap();
-        let branch_ref = format!("refs/heads/{branch}");
-        let own_matches = own
-            .map(|o| o.id.is_some() && o.id == dir_id(target))
-            .unwrap_or(false);
-        if !own_matches || reg.branch_ref.as_deref() != Some(branch_ref.as_str()) {
-            return Err(WsError::io(format!(
-                "worktree identity changed; kept {} and branch ({branch})",
-                target.display()
-            )));
-        }
-        git::remove_created_worktree(ctx, main, target, true).map_err(WsError::git_failed)?;
-    }
-    if let Some(oid) = created_oid {
-        let reference = format!("refs/heads/{branch}");
-        let in_use = git::worktree_list(ctx, main)?
-            .iter()
-            .any(|w| w.branch_ref.as_deref() == Some(reference.as_str()));
-        if in_use {
-            return Err(WsError::io(format!("branch ({branch}) is in use; kept it")));
-        }
-        git::delete_ref(ctx, main, &reference, oid)?;
-        // Restore tracking keys this run changed (only if still as we left them).
-        if let Some(tracking) = tracking {
-            tracking.restore_if_unchanged(ctx, main)?;
-        }
-    }
-    for d in reserved.iter().rev() {
-        if !paths::entry_exists(&d.path) {
-            continue;
-        }
-        if d.id != dir_id(&d.path) {
-            return Err(WsError::io(format!(
-                "directory identity changed; kept ({})",
-                d.path.display()
-            )));
-        }
-        // Empty directories only: never recursively clean up unknown files.
-        std::fs::remove_dir(&d.path)
-            .map_err(|e| WsError::io(format!("could not remove {}: {e}", d.path.display())))?;
-    }
-    Ok(())
-}
-
 /// Pre-flight argument validation (pure): branch/base shape, before
 /// any resolution or Git. (`--dest`/`--parent` mutual exclusion is
 /// generated from their `group` declaration into the parser.)
-fn validate_add_args(args: &WorktreeAddArgs) -> WsResult<()> {
+fn validate_add_args(args: &WorktreeAddRequest) -> WsResult<()> {
     let branch = &args.branch;
     if branch.trim().is_empty() {
         return Err(WsError::invalid_path("branch name cannot be empty"));
@@ -227,7 +376,7 @@ fn start_point(
 /// Destination derivation (pure): explicit `--dest`, else inside the
 /// `--parent` workspace, else a sibling named `<main><sep><slug>`.
 fn candidate_path(
-    args: &WorktreeAddArgs,
+    args: &WorktreeAddRequest,
     parent_canonical: Option<&Path>,
     main_name: &str,
     separator: &str,
@@ -254,13 +403,13 @@ fn candidate_path(
     Ok(sibling_root.join(format!("{main_name}{separator}{slug}")))
 }
 
-pub fn worktree_add(ctx: &Context, args: &WorktreeAddArgs) -> WsResult<Outcome> {
+pub fn worktree_add(ctx: &Context, args: &WorktreeAddRequest) -> WsResult<Workspace> {
     let branch = args.branch.clone();
     validate_add_args(args)?;
 
     let (cfg, repo_sel) = resolve_target(ctx, args.repo.as_deref(), false)?;
     let repo_selected = repo_sel.canonical_required()?;
-    let main = git::resolve_main_repo(ctx, &repo_selected)?;
+    let main = git::resolve_main_repo(ctx, repo_selected.as_path())?;
 
     // Validate the branch name with Git itself.
     if !git::check_ref_format(ctx, &main, &branch) {
@@ -297,11 +446,11 @@ pub fn worktree_add(ctx: &Context, args: &WorktreeAddArgs) -> WsResult<Outcome> 
         StartPoint::ExistingLocal => None,
         StartPoint::Base(b) => Some(git::rev_parse_commit(ctx, &main, &b)?),
         StartPoint::Remote(r) => Some(git::rev_parse_commit(ctx, &main, &r)?),
-        StartPoint::Head => Some(git::rev_parse_commit(ctx, &repo_selected, "HEAD")?),
+        StartPoint::Head => Some(git::rev_parse_commit(ctx, repo_selected.as_path(), "HEAD")?),
     };
 
     let main_name = paths::base_name(&main)?;
-    let parent_canonical: Option<PathBuf> = match &args.parent {
+    let parent_canonical: Option<paths::CanonicalPath> = match &args.parent {
         Some(p) => {
             let sel = select_target(ctx, &cfg, Some(p), false)?;
             Some(sel.canonical_required()?)
@@ -310,10 +459,10 @@ pub fn worktree_add(ctx: &Context, args: &WorktreeAddArgs) -> WsResult<Outcome> 
     };
     let candidate_lexical = candidate_path(
         args,
-        parent_canonical.as_deref(),
+        parent_canonical.as_ref().map(|c| c.as_path()),
         &main_name,
         &cfg.separator,
-        &ctx.home,
+        ctx.home(),
         &ctx.cwd,
         main.parent().unwrap_or(Path::new("/")),
     )?;
@@ -336,20 +485,30 @@ pub fn worktree_add(ctx: &Context, args: &WorktreeAddArgs) -> WsResult<Outcome> 
         )));
     }
     let prior: Option<manifest::Snapshot> = match &parent_canonical {
-        Some(parent) => Some(manifest::Snapshot::take(parent)?),
+        Some(parent) => Some(manifest::Snapshot::take(parent.as_path())?),
         None => None,
     };
     if let Some(prior_snap) = &prior {
-        if prior_snap.matching(&ctx.home, &target).len() > 1 {
+        if prior_snap.matching(ctx.home(), &target).len() > 1 {
             return Err(WsError::ambiguous(
                 format!("ambiguous existing child entry: {}", target.display()),
                 vec![Candidate::entry(target.to_string_lossy().into_owned())],
             ));
         }
         if let Some(parent) = &parent_canonical {
-            if let Some(prior_reg) = prior_snap.registration_for(&ctx.home, &target)? {
-                let rec = manifest::child_record(parent, &ctx.home, &prior_reg.raw_path, true)?;
-                manifest::assert_owned(&ctx.home, parent, parent, &rec.child)?;
+            if let Some(prior_reg) = prior_snap.registration_for(ctx.home(), &target)? {
+                let rec = manifest::child_record(
+                    parent.as_path(),
+                    ctx.home(),
+                    &prior_reg.raw_path,
+                    true,
+                )?;
+                manifest::assert_owned(
+                    ctx.home(),
+                    &paths::EntryPath::new(parent.to_path_buf()),
+                    parent,
+                    &rec.child,
+                )?;
             }
         }
     }
@@ -360,44 +519,37 @@ pub fn worktree_add(ctx: &Context, args: &WorktreeAddArgs) -> WsResult<Outcome> 
         Some(git::TrackingSnapshot::capture(ctx, &main, &branch))
     };
     let writer = crate::locking::acquire_writer(ctx)?;
-    let mut reserved: Vec<Reserved> = Vec::new();
-    let mut created_oid: Option<String> = None;
-    let mut registering = false;
+    // Every resource this attempt acquires is recorded in the ledger
+    // immediately after acquisition, with its ownership evidence;
+    // failure compensation (below) touches only ledger-proven
+    // resources, in dependency-safe order.
+    let mut ledger = AcquisitionLedger::new();
 
     let attempt = (|| -> WsResult<Workspace> {
         for d in &dirs {
-            std::fs::create_dir(d)
-                .map_err(|e| WsError::io(format!("could not create {}: {e}", d.display())))?;
-            reserved.push(Reserved {
-                path: d.clone(),
-                id: dir_id(d),
-            });
+            ledger.reserve_dir(d)?;
         }
         if !local {
             let oid = start_oid.clone().unwrap();
             git::create_branch(ctx, &main, &branch, &oid)?;
-            created_oid = Some(oid);
+            ledger.record_branch_created(oid);
             if let Some(tracking) = tracking.as_mut() {
                 tracking.record_after(ctx, &main);
             }
         }
         git::add_worktree(ctx, &main, &target, &branch)?;
-        if reserved
-            .last()
-            .map(|r| r.id != dir_id(&target))
-            .unwrap_or(false)
-        {
-            return Err(WsError::stale(format!(
-                "worktree identity changed: {}",
-                target.display()
-            )));
-        }
+        ledger.record_checkout(&target)?;
         includes::copy_includes(&main, &target, &cfg.include_file)?;
         let rec = make_record(ctx, &cfg, &target, None, None, false)?;
         if let (Some(parent), Some(prior_snap)) = (&parent_canonical, &prior) {
-            registering = true;
-            let current = manifest::Snapshot::take(parent)?;
-            if current.fingerprint(&ctx.home, &target) != prior_snap.fingerprint(&ctx.home, &target)
+            // Registration publication is the commit boundary: from
+            // `begin_registration` on, compensation must reconcile
+            // whether it landed before removing anything it may
+            // reference (see `compensate` step 1).
+            ledger.begin_registration();
+            let current = manifest::Snapshot::take(parent.as_path())?;
+            if current.fingerprint(ctx.home(), &target)
+                != prior_snap.fingerprint(ctx.home(), &target)
             {
                 return Err(WsError::stale(format!(
                     "child registration changed during add: {}; retry",
@@ -410,32 +562,24 @@ pub fn worktree_add(ctx: &Context, args: &WorktreeAddArgs) -> WsResult<Outcome> 
     })();
 
     match attempt {
-        Ok(rec) => Ok(Outcome::Workspace(rec)),
+        Ok(rec) => Ok(rec),
         Err(err) => {
-            let cleanup_result: WsResult<()> = (|| {
-                if registering {
-                    if let (Some(parent), Some(prior_snap)) = (&parent_canonical, &prior) {
-                        let current = manifest::Snapshot::take(parent)?;
-                        if current.fingerprint(&ctx.home, &target)
-                            != prior_snap.fingerprint(&ctx.home, &target)
-                        {
-                            return Err(WsError::io(format!(
-                                "parent registration changed; kept registered worktree ({}) and branch ({branch})",
-                                target.display()
-                            )));
-                        }
-                    }
-                }
-                cleanup_partial(
-                    ctx,
-                    &main,
-                    &reserved,
-                    &target,
-                    &branch,
-                    &created_oid,
-                    tracking.as_ref(),
-                )
-            })();
+            // Primary error preserved; compensation failures amend it.
+            let reconcile = match (&parent_canonical, &prior) {
+                (Some(parent), Some(prior_snap)) => Some(RegistrationReconcile {
+                    parent,
+                    prior: prior_snap,
+                }),
+                _ => None,
+            };
+            let cleanup_result = ledger.compensate(
+                ctx,
+                &main,
+                &target,
+                &branch,
+                tracking.as_ref(),
+                reconcile.as_ref(),
+            );
             match cleanup_result {
                 Ok(()) => Err(err),
                 Err(cleanup_err) => Err(WsError::with_details(
@@ -465,8 +609,8 @@ mod tests {
         base: Option<&str>,
         dest: Option<&str>,
         parent: Option<&str>,
-    ) -> WorktreeAddArgs {
-        WorktreeAddArgs {
+    ) -> WorktreeAddRequest {
+        WorktreeAddRequest {
             branch: branch.to_string(),
             repo: None,
             base: base.map(str::to_string),
@@ -585,6 +729,33 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::canonicalize(&dir).unwrap()
+    }
+
+    #[test]
+    fn ledger_records_ownership_evidence_at_acquisition() {
+        let root = temp_root("ledger");
+        let outer = root.join("outer");
+        let inner = outer.join("inner");
+        let mut ledger = AcquisitionLedger::new();
+        // Each directory is recorded immediately after creation,
+        // with its identity evidence captured at that moment.
+        ledger.reserve_dir(&outer).unwrap();
+        ledger.reserve_dir(&inner).unwrap();
+        assert_eq!(ledger.reserved.len(), 2);
+        assert_eq!(ledger.reserved[0].id, dir_id(&outer));
+        assert_eq!(ledger.reserved[1].id, dir_id(&inner));
+        // Checkout evidence binds to the reserved target identity.
+        ledger.record_checkout(&inner).unwrap();
+        assert_eq!(
+            ledger.checkout.as_ref().unwrap().target_id,
+            ledger.reserved[1].id
+        );
+        ledger.record_branch_created("abc123".to_string());
+        assert!(ledger.branch_created.is_some());
+        assert!(!ledger.registration_attempted);
+        ledger.begin_registration();
+        assert!(ledger.registration_attempted);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -375,3 +375,207 @@ fn reserve_retry_and_uncertain_wire_statuses() {
     assert_eq!(res["status"], "uncertain");
     assert_eq!(res["token"], token);
 }
+
+#[test]
+fn probe_is_side_effect_free_and_needs_no_home() {
+    let fx = Fx::new();
+    // Probe answers with no HOME/XDG_STATE_HOME at all, and never
+    // creates a registry: it is the explicit capability check.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ws-rex-helper"))
+        .arg("probe")
+        .env_remove("HOME")
+        .env_remove("XDG_STATE_HOME")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"not json")
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["protocol"], 2);
+    assert_eq!(v["status"], "ok");
+    let ops: Vec<&str> = v["operations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| o.as_str().unwrap())
+        .collect();
+    assert!(ops.contains(&"probe"), "{ops:?}");
+    assert!(ops.contains(&"reserve"), "{ops:?}");
+    assert!(!fx.registry().exists(), "probe must not create a registry");
+}
+
+#[test]
+fn protocol_version_field_and_structured_errors() {
+    let fx = Fx::new();
+    // Additive version field on ordinary responses (old Lua reads
+    // only the fields it knows).
+    let rev = fx.call("revision", json!({"server": "s"})).unwrap();
+    assert_eq!(rev["protocol"], 2);
+    assert_eq!(rev["revision"], 0);
+    // A newer declared protocol is refused with a structured category.
+    let err = fx
+        .call("revision", json!({"server": "s", "protocol": 99}))
+        .unwrap_err();
+    assert!(err.contains("unsupported_protocol"), "{err}");
+    assert!(err.contains("99"), "{err}");
+    // Validation failures carry the invalid_request category.
+    let err = fx
+        .call(
+            "reserve",
+            json!({"server": "s", "path": "relative", "revision": 0}),
+        )
+        .unwrap_err();
+    assert!(err.contains("\"category\":\"invalid_request\""), "{err}");
+    assert!(err.contains("expected an absolute workspace path"), "{err}");
+}
+
+#[test]
+fn coordinator_prepare_settle_reconcile_flow() {
+    let fx = Fx::new();
+    let server = "srv1";
+
+    // prepare_open authorizes a creation and persists its claim.
+    let prep = fx
+        .call(
+            "prepare_open",
+            json!({"server": server, "path": "/ws/a", "live": []}),
+        )
+        .unwrap();
+    assert_eq!(prep["protocol"], 2);
+    assert_eq!(prep["status"], "create");
+    let token = prep["token"].as_str().unwrap().to_string();
+
+    // A second prepare waits on the fresh claim.
+    let prep2 = fx
+        .call(
+            "prepare_open",
+            json!({"server": server, "path": "/ws/a", "live": []}),
+        )
+        .unwrap();
+    assert_eq!(prep2["status"], "wait");
+
+    // settle_create records the confirmed creation; replay is fine.
+    for _ in 0..2 {
+        let settled = fx
+            .call(
+                "settle_create",
+                json!({"server": server, "path": "/ws/a", "session_id": "s1", "token": token}),
+            )
+            .unwrap();
+        assert_eq!(settled["status"], "ok");
+        assert_eq!(settled["session_id"], "s1");
+    }
+
+    // prepare_open now maps the live session.
+    let prep3 = fx
+        .call(
+            "prepare_open",
+            json!({
+                "server": server,
+                "path": "/ws/a",
+                "live": [{"session_id": "s1", "label": "a"}]
+            }),
+        )
+        .unwrap();
+    assert_eq!(prep3["status"], "mapped");
+    assert_eq!(prep3["session_id"], "s1");
+    assert_eq!(prep3["label"], "a");
+
+    // reconcile_claim with a conclusive rejection releases a claim
+    // only while it is still current under that token.
+    let prep4 = fx
+        .call(
+            "prepare_open",
+            json!({"server": server, "path": "/ws/b", "live": []}),
+        )
+        .unwrap();
+    let token_b = prep4["token"].as_str().unwrap().to_string();
+    let rec = fx
+        .call(
+            "reconcile_claim",
+            json!({"server": server, "path": "/ws/b", "token": token_b, "verdict": "rejected"}),
+        )
+        .unwrap();
+    assert_eq!(rec["status"], "ok");
+    assert_eq!(rec["released"], true);
+    let rec2 = fx
+        .call(
+            "reconcile_claim",
+            json!({"server": server, "path": "/ws/b", "token": token_b, "verdict": "rejected"}),
+        )
+        .unwrap();
+    assert_eq!(rec2["released"], false);
+    // After release, a fresh prepare may authorize again.
+    let prep5 = fx
+        .call(
+            "prepare_open",
+            json!({"server": server, "path": "/ws/b", "live": []}),
+        )
+        .unwrap();
+    assert_eq!(prep5["status"], "create");
+
+    // Unknown verdicts are invalid requests, structurally reported.
+    let err = fx
+        .call(
+            "reconcile_claim",
+            json!({"server": server, "path": "/ws/b", "token": "t", "verdict": "timed_out"}),
+        )
+        .unwrap_err();
+    assert!(err.contains("\"category\":\"invalid_request\""), "{err}");
+    assert!(err.contains("unknown claim verdict"), "{err}");
+}
+
+/// Cross-language harness: the installed-shape Lua adapter
+/// (`integrations/rex/ws.lua`) driving this real helper process over
+/// JSON, with only the Rex host stubbed. Covers reserve/record/select
+/// and same-token ack-loss replay against a temporary SQLite registry.
+/// Skips when no `lua` interpreter is available (the stubbed harness in
+/// `integrations/rex/tests/ws_client_test.lua` still runs manually).
+#[test]
+fn installed_lua_drives_real_helper() {
+    if Command::new("lua").arg("-v").output().is_err() {
+        eprintln!("skipping installed-lua integration: no lua interpreter");
+        return;
+    }
+    let fx = Fx::new();
+    let state = fx.state();
+    let home = fx.root.join("home");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let script = root.join("integrations/rex/tests/ws_helper_integration_test.lua");
+    let adapter = root.join("integrations/rex/ws.lua");
+    let out = Command::new("lua")
+        .arg(&script)
+        .arg(env!("CARGO_BIN_EXE_ws-rex-helper"))
+        .arg(&state)
+        .arg(&home)
+        .arg(&adapter)
+        .env("XDG_STATE_HOME", &state)
+        .env("HOME", &home)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(
+        out.status.success(),
+        "lua harness failed: stdout={stdout} stderr={stderr}"
+    );
+    assert!(
+        stdout.contains("ws_helper_integration_test: ok"),
+        "{stdout}"
+    );
+    assert!(fx.registry().exists(), "real registry must be created");
+}

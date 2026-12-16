@@ -1,13 +1,15 @@
 //! Domain error with a stable machine-readable code.
 //!
-//! `details` is attached to the error without becoming part of the message:
-//! adapters render it as JSON (CLI diagnostic object, Nu `LabeledError`
-//! help text, Lua partial-removal recovery). Structured payloads are typed
-//! here; only `invalid_config` diagnostics remain free-form JSON.
+//! `details` is attached to the error without becoming part of the
+//! message: typed evidence stays here in core, and the outward
+//! diagnostic projection (the JSON object adapters render — CLI
+//! diagnostic, Nu `LabeledError` help text, Lua partial-removal
+//! recovery) lives in `ws-commands::diagnostic`. Every payload is a
+//! closed typed struct; there is no free-form JSON escape hatch, so
+//! a new diagnostic shape is a new typed variant, reviewed as such.
 
 use crate::types::Effect;
 use serde::{Serialize, Serializer};
-use serde_json::{json, Value};
 
 /// Stable machine-readable error code: the wire contract adapters
 /// render into JSON `code` fields. Variants are exhaustive so a new
@@ -83,9 +85,9 @@ impl std::fmt::Display for ErrorCode {
     }
 }
 
-/// Serializes as the wire spelling (never the variant name): `to_json`,
-/// `Display`, and partial-cause serde all share [`ErrorCode::as_str`]
-/// as the single source of truth.
+/// Serializes as the wire spelling (never the variant name): the
+/// diagnostic projection, `Display`, and partial-cause serde all
+/// share [`ErrorCode::as_str`] as the single source of truth.
 impl Serialize for ErrorCode {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(self.as_str())
@@ -99,17 +101,47 @@ pub struct WsError {
     pub details: Details,
 }
 
-/// Typed error payloads. Serialized via [`WsError::details_value`].
+/// Typed error payloads. The wire projection lives in
+/// `ws-commands::diagnostic`; the `Serialize` shapes here define the
+/// `details` object adapters render.
 #[derive(Debug, Clone, Default)]
 pub enum Details {
     #[default]
     Empty,
-    /// Free-form JSON (config validation diagnostics).
-    Json(Value),
+    /// Config validation failed; see [`InvalidConfigDetails`].
+    InvalidConfig(InvalidConfigDetails),
+    /// Unknown configured group; see [`UnknownGroupDetails`].
+    UnknownGroup(UnknownGroupDetails),
+    /// Removal refused because registered children remain; see
+    /// [`HasChildrenDetails`].
+    HasChildren(HasChildrenDetails),
     /// `ambiguous` resolution candidates.
     Candidates(Vec<Candidate>),
     /// Removal stopped part-way; see [`PartialDetails`].
     Partial(Box<PartialDetails>),
+}
+
+/// `invalid_config` evidence: the offending file and every validation
+/// error found in it. Wire shape: `{"path": ..., "errors": [...]}`.
+#[derive(Debug, Clone, Serialize)]
+pub struct InvalidConfigDetails {
+    pub path: String,
+    pub errors: Vec<String>,
+}
+
+/// `unknown group` evidence: the configured names that could have
+/// been meant. Wire shape: `{"available": [...]}`.
+#[derive(Debug, Clone, Serialize)]
+pub struct UnknownGroupDetails {
+    pub available: Vec<String>,
+}
+
+/// Root-has-children refusal evidence. Wire shape:
+/// `{"path": ..., "children": <count>}`.
+#[derive(Debug, Clone, Serialize)]
+pub struct HasChildrenDetails {
+    pub path: String,
+    pub children: usize,
 }
 
 /// One ambiguous-resolution candidate. `entry` is always present; the other
@@ -206,8 +238,12 @@ impl WsError {
     pub fn already_exists(message: impl Into<String>) -> Self {
         Self::new(ErrorCode::AlreadyExists, message)
     }
-    pub fn invalid_config(message: impl Into<String>, details: Value) -> Self {
-        Self::with_details(ErrorCode::InvalidConfig, message, Details::Json(details))
+    pub fn invalid_config(message: impl Into<String>, details: InvalidConfigDetails) -> Self {
+        Self::with_details(
+            ErrorCode::InvalidConfig,
+            message,
+            Details::InvalidConfig(details),
+        )
     }
     pub fn invalid_manifest(message: impl Into<String>) -> Self {
         Self::new(ErrorCode::InvalidManifest, message)
@@ -249,7 +285,24 @@ impl WsError {
                 "unknown group '{name}' (available: {})",
                 available.join(", ")
             ),
-            Details::Json(json!({ "available": available })),
+            Details::UnknownGroup(UnknownGroupDetails { available }),
+        )
+    }
+
+    /// Removal refused because registered children remain, with the
+    /// workspace path and child count attached as typed evidence.
+    pub fn has_children(
+        message: impl Into<String>,
+        path: impl Into<String>,
+        children: usize,
+    ) -> Self {
+        Self::with_details(
+            ErrorCode::Ownership,
+            message,
+            Details::HasChildren(HasChildrenDetails {
+                path: path.into(),
+                children,
+            }),
         )
     }
 
@@ -308,22 +361,28 @@ impl WsError {
         }
     }
 
-    /// The JSON form adapters render. Empty details render as `{}`.
-    pub fn details_value(&self) -> Value {
+    /// Typed invalid-config evidence, when present.
+    pub fn invalid_config_details(&self) -> Option<&InvalidConfigDetails> {
         match &self.details {
-            Details::Empty => json!({}),
-            Details::Json(v) => v.clone(),
-            Details::Candidates(c) => json!({ "candidates": c }),
-            Details::Partial(d) => serde_json::to_value(&**d).unwrap_or(Value::Null),
+            Details::InvalidConfig(d) => Some(d),
+            _ => None,
         }
     }
 
-    pub fn to_json(&self) -> Value {
-        json!({
-            "code": self.code.as_str(),
-            "message": self.message,
-            "details": self.details_value(),
-        })
+    /// Typed unknown-group evidence, when present.
+    pub fn unknown_group_details(&self) -> Option<&UnknownGroupDetails> {
+        match &self.details {
+            Details::UnknownGroup(d) => Some(d),
+            _ => None,
+        }
+    }
+
+    /// Typed has-children evidence, when present.
+    pub fn has_children_details(&self) -> Option<&HasChildrenDetails> {
+        match &self.details {
+            Details::HasChildren(d) => Some(d),
+            _ => None,
+        }
     }
 }
 
@@ -336,14 +395,6 @@ impl std::fmt::Display for WsError {
 impl std::error::Error for WsError {}
 
 pub type WsResult<T> = Result<T, WsError>;
-
-/// Bridge argument-collection failures are usage failures: same code,
-/// same message, so CLI diagnostics and exit codes are unchanged.
-impl From<nu_bridge::Error> for WsError {
-    fn from(e: nu_bridge::Error) -> Self {
-        WsError::usage(e.message().to_string())
-    }
-}
 
 impl From<std::io::Error> for WsError {
     fn from(e: std::io::Error) -> Self {
@@ -363,7 +414,7 @@ mod tests {
         assert!(!WsError::not_found("x").is_usage());
         assert_eq!(WsError::protected("x").code, ErrorCode::Protected);
         assert_eq!(WsError::git_failed("x").code, ErrorCode::GitFailed);
-        assert_eq!(WsError::not_found("x").details_value(), json!({}));
+        assert!(matches!(WsError::not_found("x").details, Details::Empty));
     }
 
     /// The enum is the wire contract: spellings (and serde output,
@@ -401,16 +452,31 @@ mod tests {
 
     #[test]
     fn unknown_group_shape() {
+        // Typed evidence here; the wire projection is pinned in
+        // `ws-commands::diagnostic` tests.
         let err = WsError::unknown_group("nope", vec!["work".to_string(), "play".to_string()]);
         assert_eq!(err.code, ErrorCode::NotFound);
         assert_eq!(err.message, "unknown group 'nope' (available: work, play)");
         assert_eq!(
-            err.details_value(),
-            json!({ "available": ["work", "play"] })
+            err.unknown_group_details().unwrap().available,
+            ["work", "play"]
         );
-        let rendered = err.to_json();
-        assert_eq!(rendered["code"], "not_found");
-        assert_eq!(rendered["details"]["available"][0], "work");
+        assert!(err.invalid_config_details().is_none());
+    }
+
+    #[test]
+    fn invalid_config_shape() {
+        let err = WsError::invalid_config(
+            "bad config",
+            InvalidConfigDetails {
+                path: "/cfg/ws.toml".to_string(),
+                errors: vec!["unknown key".to_string()],
+            },
+        );
+        assert_eq!(err.code, ErrorCode::InvalidConfig);
+        let d = err.invalid_config_details().unwrap();
+        assert_eq!(d.path, "/cfg/ws.toml");
+        assert_eq!(d.errors, ["unknown key"]);
     }
 
     #[test]
@@ -433,7 +499,8 @@ mod tests {
         assert_eq!(details.completed, vec![done]);
         assert_eq!(details.pending, vec![pending]);
         assert!(details.uncertain.is_none());
-        let rendered = err.details_value();
+        // Wire projection pinned in `ws-commands::diagnostic` tests.
+        let rendered = serde_json::to_value(details).unwrap();
         assert_eq!(rendered["cause"]["code"], "io");
         assert_eq!(rendered["completed"][0]["kind"], "remove_dir");
     }
@@ -449,6 +516,6 @@ mod tests {
             )],
         );
         assert_eq!(err.candidates().unwrap().len(), 1);
-        assert_eq!(err.details_value()["candidates"][0]["entry"], "/w/shared");
+        assert_eq!(err.candidates().unwrap()[0].entry, "/w/shared");
     }
 }

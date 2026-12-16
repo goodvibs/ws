@@ -57,6 +57,32 @@ impl std::fmt::Display for Kind {
     }
 }
 
+/// The serde newtype name marking a [`Timestamp`]: serializers that
+/// cannot represent native dates (JSON) see through it to the RFC3339
+/// string; the Nushell value serializer intercepts it and emits a
+/// native date. This name is the whole contract — no other type may
+/// serialize under it.
+pub const TIMESTAMP_SER_NAME: &str = "ws_timestamp";
+
+/// A point in time with an explicit serialization contract: JSON
+/// renders the scalar RFC3339 string (the long-standing wire form),
+/// while date-aware serializers (Nushell values) recognize
+/// [`TIMESTAMP_SER_NAME`] and emit a native datetime.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Timestamp(pub time::OffsetDateTime);
+
+impl Timestamp {
+    pub fn to_rfc3339(&self) -> String {
+        crate::paths::format_rfc3339(self.0)
+    }
+}
+
+impl Serialize for Timestamp {
+    fn serialize<S: Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
+        ser.serialize_newtype_struct(TIMESTAMP_SER_NAME, &self.to_rfc3339())
+    }
+}
+
 /// A discovered or explicitly selected workspace directory.
 ///
 /// `entry` is the absolute selected spelling (a group alias keeps its name);
@@ -68,34 +94,21 @@ pub struct Workspace {
     pub path: String,
     pub group: Option<String>,
     pub kind: Kind,
-    #[serde(serialize_with = "serialize_modified")]
-    pub modified: Option<time::OffsetDateTime>,
+    pub modified: Option<Timestamp>,
     /// Registered children; `None` when the manifest is malformed
     /// (`manifest_error` then carries the diagnostic).
     pub children: Option<Vec<Child>>,
     pub manifest_error: Option<String>,
 }
 
-/// Serializes `modified` as an RFC3339 string (or null), keeping the JSON
-/// wire form identical to the former string field.
-fn serialize_modified<S>(modified: &Option<time::OffsetDateTime>, ser: S) -> Result<S::Ok, S::Error>
-where
-    S: Serializer,
-{
-    match modified {
-        Some(dt) => ser.serialize_some(&crate::paths::format_rfc3339(*dt)),
-        None => ser.serialize_none(),
-    }
-}
-
 /// One displayable value of a [`Workspace`], erased for table-driven
-/// rendering: the CLI record loop and the Nushell record builder both
-/// iterate [`WorkspaceField::ALL`] instead of hand-maintaining the field
-/// list. (`Child`/`StatusRow`/`Check` need no table — their consumers
-/// already derive from the serde shapes.)
+/// rendering: the CLI record loop iterates [`WorkspaceField::ALL`]
+/// instead of hand-maintaining the field list. (Nushell renders
+/// workspaces through generic serde instead — see `Timestamp` — and
+/// `Child`/`StatusRow`/`Check` need no table either.)
 pub enum FieldValue {
     Text(String),
-    DateTime(Option<time::OffsetDateTime>),
+    DateTime(Option<Timestamp>),
     Children(Option<Vec<Child>>),
     Nothing,
 }
@@ -374,22 +387,40 @@ pub enum ChildRmOutcome {
     Done(ChildRmResult),
 }
 
-/// The erased result of any command handler, rendered generically by each
-/// front door (CLI text/JSON, Nushell values). Handlers return this so
-/// dispatch needs no per-command return-type plumbing.
-#[derive(Debug)]
-pub enum Outcome {
-    Workspaces(Vec<Workspace>),
-    Workspace(Workspace),
-    Child(Child),
-    /// A single plain string (`path` command; rendered bare on the CLI).
-    Text(String),
-    Statuses(Vec<StatusRow>),
-    Checks(Vec<Check>),
-    Removal(RemovalOutcome),
-    ChildRm(ChildRmOutcome),
-    /// Completion candidates (`complete` command, Nushell only).
-    Completions(Vec<String>),
+/// Which completion candidate set the `complete` operation returns.
+/// A domain selector (parsed strictly from its stable spellings);
+/// the transport argument struct that carries it lives in
+/// `ws-commands`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompletionKind {
+    Targets,
+    Groups,
+    Kinds,
+}
+
+impl CompletionKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            CompletionKind::Targets => "targets",
+            CompletionKind::Groups => "groups",
+            CompletionKind::Kinds => "kinds",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "targets" => Some(CompletionKind::Targets),
+            "groups" => Some(CompletionKind::Groups),
+            "kinds" => Some(CompletionKind::Kinds),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for CompletionKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 #[cfg(test)]
@@ -478,7 +509,7 @@ mod tests {
             path: "/tmp/demo".into(),
             group: Some("work".into()),
             kind: Kind::Repo,
-            modified: Some(time::OffsetDateTime::UNIX_EPOCH),
+            modified: Some(Timestamp(time::OffsetDateTime::UNIX_EPOCH)),
             children: Some(vec![Child {
                 name: "kid".into(),
                 path: "/tmp/demo/kid".into(),
@@ -554,7 +585,7 @@ mod tests {
         ));
         assert!(matches!(
             w.field_value(WorkspaceField::Modified),
-            FieldValue::DateTime(Some(dt)) if dt == time::OffsetDateTime::UNIX_EPOCH
+            FieldValue::DateTime(Some(dt)) if dt.0 == time::OffsetDateTime::UNIX_EPOCH
         ));
         assert!(matches!(
             w.field_value(WorkspaceField::Children),
@@ -586,6 +617,11 @@ mod tests {
     #[test]
     fn workspace_json_key_order_matches_field_all() {
         let rendered = serde_json::to_string(&demo_workspace()).unwrap();
+        // The Timestamp marker is transparent to JSON: scalar RFC3339.
+        assert!(
+            rendered.contains("\"modified\":\"1970-01-01T00:00:00Z\""),
+            "{rendered}"
+        );
         let mut cursor = 0;
         for field in WorkspaceField::ALL {
             let needle = format!("\"{}\":", field.as_str());

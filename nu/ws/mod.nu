@@ -65,6 +65,12 @@ export def info [
 ]: nothing -> record {
     ws-core-info $target
 }
+# Resolve a workspace target to its canonical path (noninteractive surface; the shell composes interactive overrides on it)
+def ws-core-path-value [
+    target?: string@complete-targets  # Workspace target (defaults to PWD)
+]: nothing -> string {
+    ws-core-path $target
+}
 # Create a new workspace directory
 export def create [
     name_or_path: string                  # Directory name (with --group) or path
@@ -177,6 +183,9 @@ export def "rex unlink" [
 }
 
 # Resolve a workspace target to its canonical path (defaults to PWD, or --pick to fuzzy-select).
+# Interactive override composed on the generated noninteractive surface
+# (`ws-core-path-value` above): --pick is shell-owned, so it lives only
+# here; every other flag/param comes from the generated helper's spec.
 export def path [
     target?: string@complete-targets  # Path, group/name, or unique workspace name (defaults to PWD)
     --pick (-p)                       # Interactively fuzzy-pick a workspace
@@ -187,7 +196,7 @@ export def path [
         }
         return (pick-workspace | get path)
     }
-    ws-core-path $target
+    ws-core-path-value $target
 }
 
 # Change directory into a workspace (or fuzzy-pick when target is omitted).
@@ -197,7 +206,7 @@ def --env ws-cd [
     let dest = if $target == null {
         pick-workspace | get path
     } else {
-        ws-core-path $target
+        ws-core-path-value $target
     }
     cd $dest
 }

@@ -68,16 +68,58 @@ pub const fn ws_spec(spec: &nu_bridge::CmdSpec) -> CommandSpec {
     }
 }
 
-/// Return-type annotation for generated `mod.nu` wrappers: the `ws`
-/// overlay consumed by `crate::codegen`.
-pub fn nu_return_for(cli_name: &str, output: OutputKind) -> &'static str {
-    match cli_name {
-        "list" | "status" | "doctor" => "list<record>",
-        _ => match output {
-            OutputKind::Text => "string",
-            OutputKind::Any => "record",
-        },
+/// Typed completion source keys. The derive declares completion
+/// sources as strings on individual arguments (bridge-opaque);
+/// application code parses them through this closed vocabulary, and
+/// descriptor validation fails regeneration if a declaration ever
+/// names a key outside it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompletionKey {
+    Groups,
+    Targets,
+    Kinds,
+}
+
+impl CompletionKey {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "groups" => Some(CompletionKey::Groups),
+            "targets" => Some(CompletionKey::Targets),
+            "kinds" => Some(CompletionKey::Kinds),
+            _ => None,
+        }
     }
+
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            CompletionKey::Groups => "groups",
+            CompletionKey::Targets => "targets",
+            CompletionKey::Kinds => "kinds",
+        }
+    }
+}
+
+/// One structural command descriptor: the single row binding a
+/// command's identity, argument metadata, handler, exposure, and
+/// output contract by reference. CLI lookup, help, the command
+/// tree, Nushell registration, and generated files are projections
+/// of these rows (see `crate::args::DESCRIPTORS`); strings remain
+/// public spellings, never internal join keys.
+pub struct CommandDescriptor {
+    pub spec: &'static CommandSpec,
+    /// Nushell signature metadata (`None` for CLI-only custom leaves).
+    pub sigmeta: Option<&'static nu_bridge::SigMeta>,
+    /// CLI tree path segments, e.g. `["child", "add"]`.
+    pub path: &'static [&'static str],
+    /// Return-type annotation for generated `mod.nu` wrappers.
+    pub nu_return: &'static str,
+    /// CLI dispatch entry (`None` for custom leaves like `rex *`).
+    pub handler: Option<
+        fn(
+            &ws_core::context::Context,
+            &crate::parse::Parsed,
+        ) -> ws_core::error::WsResult<crate::Outcome>,
+    >,
 }
 
 impl CommandSpec {
@@ -96,31 +138,34 @@ impl CommandSpec {
     }
 }
 
-/// The single list of registered command argument types. Front doors
-/// invoke this callback macro with their own macro to build their
-/// dispatch/registration tables from the same list.
+/// The single inventory of registered commands: one row per command
+/// binding its argument type to its handler adapter and Nu return
+/// shape. Every projection — `SPEC` rows, bridge handler impls,
+/// dispatch table, descriptors, command tree, and front-door
+/// registration — is generated from this one list by a callback
+/// macro; adding a command is adding one row here.
 #[macro_export]
-macro_rules! command_types {
+macro_rules! command_inventory {
     ($mac:ident) => {
         $mac! {
-            $crate::args::ListArgs,
-            $crate::args::InfoArgs,
-            $crate::args::PathArgs,
-            $crate::args::CreateArgs,
-            $crate::args::ChildAddArgs,
-            $crate::args::ChildRmArgs,
-            $crate::args::WorktreeAddArgs,
-            $crate::args::WorktreeRmArgs,
-            $crate::args::RmArgs,
-            $crate::args::StatusArgs,
-            $crate::args::DoctorArgs,
-            $crate::args::CompleteArgs
+            $crate::args::ListArgs => $crate::handlers::list_workspaces, "list<record>",
+            $crate::args::InfoArgs => $crate::handlers::info, "record",
+            $crate::args::PathArgs => $crate::handlers::resolve_path, "string",
+            $crate::args::CreateArgs => $crate::handlers::create_workspace, "record",
+            $crate::args::ChildAddArgs => $crate::handlers::child_add, "record",
+            $crate::args::ChildRmArgs => $crate::handlers::child_remove, "record",
+            $crate::args::WorktreeAddArgs => $crate::handlers::worktree_add, "record",
+            $crate::args::WorktreeRmArgs => $crate::handlers::worktree_remove, "record",
+            $crate::args::RmArgs => $crate::handlers::remove_workspace, "record",
+            $crate::args::StatusArgs => $crate::handlers::workspace_status, "list<record>",
+            $crate::args::DoctorArgs => $crate::handlers::doctor, "list<record>",
+            $crate::args::CompleteArgs => $crate::handlers::complete, "list<string>"
         }
     };
 }
 
 macro_rules! collect_specs {
-    ($($ty:path),+ $(,)?) => {
+    ($($ty:path => $handler:path, $ret:expr),+ $(,)?) => {
         &[$(<$ty>::SPEC),*, $crate::args::RexArgs::SPEC]
     };
 }
@@ -129,17 +174,17 @@ macro_rules! collect_specs {
 /// typed argument structs in `crate::args` by `#[derive(NuArgs)]`
 /// (including `rex`, whose spec is generated from `RexArgs` even
 /// though its subcommand lifecycle is dispatched by the CLI binary).
-pub const COMMANDS: &[CommandSpec] = command_types!(collect_specs);
+pub const COMMANDS: &[CommandSpec] = command_inventory!(collect_specs);
 
 macro_rules! collect_meta {
-    ($($ty:path),+ $(,)?) => {
+    ($($ty:path => $handler:path, $ret:expr),+ $(,)?) => {
         &[$(<$ty>::SIGMETA),*]
     };
 }
 
 /// Nushell signature metadata for every registered command, generated
 /// alongside `COMMANDS` from the same structs.
-pub const SIGMETAS: &[nu_bridge::SigMeta] = command_types!(collect_meta);
+pub const SIGMETAS: &[nu_bridge::SigMeta] = command_inventory!(collect_meta);
 
 /// Look up a command by CLI name.
 /// One leaf of the command tree: hierarchy is data (the path), assembled
@@ -152,6 +197,9 @@ pub struct CommandNode {
     /// Flag longs this leaf accepts; `None` = the spec's full flag set.
     /// Only `rex` leaves need it (per-action flag sets over `RexArgs`).
     pub flags: Option<&'static [&'static str]>,
+    /// Nu-only leaves (`complete`) are in the tree as descriptors but
+    /// never match a CLI walk.
+    pub hidden: bool,
 }
 
 const fn tree_leaf(path: &'static [&'static str], spec: &'static CommandSpec) -> CommandNode {
@@ -159,6 +207,7 @@ const fn tree_leaf(path: &'static [&'static str], spec: &'static CommandSpec) ->
         path,
         spec,
         flags: None,
+        hidden: !spec.cli,
     }
 }
 
@@ -171,6 +220,7 @@ const fn tree_leaf_flags(
         path,
         spec,
         flags: Some(flags),
+        hidden: !spec.cli,
     }
 }
 
@@ -201,60 +251,40 @@ impl CommandNode {
     }
 }
 
-/// The CLI command tree: one node per CLI leaf, in display order.
-pub const COMMAND_TREE: &[CommandNode] = &[
-    tree_leaf(crate::args::ListArgs::PATH, &crate::args::ListArgs::SPEC),
-    tree_leaf(crate::args::InfoArgs::PATH, &crate::args::InfoArgs::SPEC),
-    tree_leaf(crate::args::PathArgs::PATH, &crate::args::PathArgs::SPEC),
-    tree_leaf(
-        crate::args::CreateArgs::PATH,
-        &crate::args::CreateArgs::SPEC,
-    ),
-    tree_leaf(
-        crate::args::ChildAddArgs::PATH,
-        &crate::args::ChildAddArgs::SPEC,
-    ),
-    tree_leaf(
-        crate::args::ChildRmArgs::PATH,
-        &crate::args::ChildRmArgs::SPEC,
-    ),
-    tree_leaf(
-        crate::args::WorktreeAddArgs::PATH,
-        &crate::args::WorktreeAddArgs::SPEC,
-    ),
-    tree_leaf(
-        crate::args::WorktreeRmArgs::PATH,
-        &crate::args::WorktreeRmArgs::SPEC,
-    ),
-    tree_leaf(crate::args::RmArgs::PATH, &crate::args::RmArgs::SPEC),
-    tree_leaf(
-        crate::args::StatusArgs::PATH,
-        &crate::args::StatusArgs::SPEC,
-    ),
-    tree_leaf(
-        crate::args::DoctorArgs::PATH,
-        &crate::args::DoctorArgs::SPEC,
-    ),
-    tree_leaf_flags(
-        &["rex", "setup"],
-        &crate::args::RexArgs::SPEC,
-        &["config", "force"],
-    ),
-    tree_leaf_flags(&["rex", "status"], &crate::args::RexArgs::SPEC, &["config"]),
-    tree_leaf_flags(&["rex", "unlink"], &crate::args::RexArgs::SPEC, &["config"]),
-];
+macro_rules! collect_tree {
+    ($($ty:path => $handler:path, $ret:expr),+ $(,)?) => {
+        &[$(
+            tree_leaf(<$ty>::DESCRIPTOR.path, <$ty>::DESCRIPTOR.spec)
+        ),*,
+        tree_leaf_flags(
+            &["rex", "setup"],
+            &crate::args::RexArgs::SPEC,
+            &["config", "force"],
+        ),
+        tree_leaf_flags(&["rex", "status"], &crate::args::RexArgs::SPEC, &["config"]),
+        tree_leaf_flags(&["rex", "unlink"], &crate::args::RexArgs::SPEC, &["config"])]
+    };
+}
+
+/// The CLI command tree: one node per inventory leaf, in display
+/// order, projected from the same descriptors (plus the explicit
+/// `rex` custom leaves). Nu-only leaves (`complete`) are present
+/// but `hidden`, so tree walks never match them on the CLI.
+pub const COMMAND_TREE: &[CommandNode] = command_inventory!(collect_tree);
 
 /// Tree nodes directly under `prefix` (empty prefix = top level).
 pub fn tree_children(prefix: &[&str]) -> Vec<&'static CommandNode> {
     COMMAND_TREE
         .iter()
-        .filter(|n| n.path.len() == prefix.len() + 1 && &n.path[..prefix.len()] == prefix)
+        .filter(|n| {
+            !n.hidden && n.path.len() == prefix.len() + 1 && &n.path[..prefix.len()] == prefix
+        })
         .collect()
 }
 
-/// The tree node at exactly `path`, if any.
+/// The tree node at exactly `path`, if any (hidden leaves never match).
 pub fn tree_node(path: &[&str]) -> Option<&'static CommandNode> {
-    COMMAND_TREE.iter().find(|n| n.path == path)
+    COMMAND_TREE.iter().find(|n| !n.hidden && n.path == path)
 }
 
 /// The child segment under `prefix` matching `segment` (as the static
@@ -264,7 +294,8 @@ pub fn tree_child_segment(prefix: &[&str], segment: &str) -> Option<&'static str
     COMMAND_TREE
         .iter()
         .find(|n| {
-            n.path.len() > prefix.len()
+            !n.hidden
+                && n.path.len() > prefix.len()
                 && &n.path[..prefix.len()] == prefix
                 && n.path[prefix.len()] == segment
         })
@@ -418,7 +449,7 @@ mod tests {
         }
         // Derived PATHs agree with the flat names.
         for node in COMMAND_TREE {
-            if node.spec.slug != "rex" {
+            if node.spec.slug != "rex" && !node.hidden {
                 assert_eq!(node.path.join("-"), node.spec.slug);
                 assert_eq!(node.path.join(" "), node.spec.cli_name);
             }
@@ -428,6 +459,63 @@ mod tests {
         assert_eq!(tree_children(&["child"]).len(), 2);
         assert_eq!(tree_children(&["rex"]).len(), 3);
         assert!(tree_node(&["child"]).is_none());
+    }
+
+    #[test]
+    fn descriptors_are_structurally_complete() {
+        use crate::args::DESCRIPTORS;
+        assert_eq!(DESCRIPTORS.len(), 12);
+        let mut slugs: Vec<&str> = Vec::new();
+        for desc in DESCRIPTORS {
+            let slug = desc.spec.slug;
+            assert!(!slugs.contains(&slug), "duplicate descriptor slug {slug}");
+            slugs.push(slug);
+            // Structural identity: path segments are the slug.
+            assert_eq!(desc.path.join("-"), slug, "{slug}");
+            if desc.spec.cli {
+                assert_eq!(desc.path.join(" "), desc.spec.cli_name, "{slug}");
+            }
+            // Handler binding present for every registered command.
+            assert!(desc.handler.is_some(), "{slug} has no handler");
+            assert!(!desc.nu_return.is_empty(), "{slug} has no nu_return");
+            // Signature metadata agrees with the spec row by reference
+            // identity of content, not by a name join.
+            let meta = desc.sigmeta.expect("registered sigmeta");
+            assert_eq!(meta.name, slug, "{slug}");
+            assert_eq!(meta.cli_name, desc.spec.cli_name, "{slug}");
+            assert_eq!(meta.description, desc.spec.description, "{slug}");
+            // Every declared completion key is in the typed vocabulary.
+            for p in meta.positionals {
+                if let Some(k) = p.completion {
+                    assert!(
+                        CompletionKey::parse(k).is_some(),
+                        "{slug}: bad completion key {k}"
+                    );
+                }
+            }
+            for f in meta.flags {
+                if let Some(k) = f.completion {
+                    assert!(
+                        CompletionKey::parse(k).is_some(),
+                        "{slug}: bad completion key {k}"
+                    );
+                }
+            }
+            // Every CLI descriptor has exactly one visible tree leaf.
+            if desc.spec.cli {
+                let found: Vec<&CommandNode> = COMMAND_TREE
+                    .iter()
+                    .filter(|n| !n.hidden && n.spec.slug == slug)
+                    .collect();
+                assert_eq!(found.len(), 1, "{slug}");
+                assert_eq!(found[0].path, desc.path, "{slug}");
+            } else {
+                assert!(
+                    COMMAND_TREE.iter().all(|n| n.hidden || n.spec.slug != slug),
+                    "{slug} is Nu-only but visible in the tree"
+                );
+            }
+        }
     }
 
     #[test]

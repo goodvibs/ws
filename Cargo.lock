@@ -2751,6 +2751,19 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "ws-commands",
+ "ws-core",
+]
+
+[[package]]
+name = "ws-commands"
+version = "0.2.0"
+dependencies = [
+ "lexopt",
+ "nu-bridge",
+ "nu-bridge-derive",
+ "serde",
+ "serde_json",
  "ws-core",
 ]
 
@@ -2759,10 +2772,8 @@ name = "ws-core"
 version = "0.2.0"
 dependencies = [
  "globset",
- "lexopt",
  "libc",
  "nu-bridge",
- "nu-bridge-derive",
  "serde",
  "serde_json",
  "tempfile",
@@ -2774,7 +2785,7 @@ dependencies = [
 name = "ws-gen"
 version = "0.2.0"
 dependencies = [
- "ws-core",
+ "ws-commands",
 ]
 
 [[package]]
@@ -2787,6 +2798,8 @@ dependencies = [
  "nu-protocol",
  "serde",
  "serde_json",
+ "time",
+ "ws-commands",
  "ws-core",
 ]
 
@@ -2795,6 +2808,7 @@ name = "ws-rex"
 version = "0.2.0"
 dependencies = [
  "rusqlite",
+ "serde",
  "serde_json",
  "tempfile",
  "uuid",
