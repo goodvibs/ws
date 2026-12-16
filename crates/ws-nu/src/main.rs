@@ -92,14 +92,14 @@ fn labeled(e: WsError) -> LabeledError {
     }
 }
 
-/// Typed conversion for `Workspace` by iterating the core display
-/// table: `modified` becomes a native Nu datetime from the core
+/// Typed conversion for `Workspace` by iterating the core field
+/// enum: `modified` becomes a native Nu datetime from the core
 /// datetime type (the one hand-written conversion seam); children keep
 /// the generic serde conversion (`Child` has no table).
 fn workspace_value(w: &Workspace, span: Span) -> Value {
     let mut rec = Record::new();
-    for f in ws_core::types::WORKSPACE_FIELDS {
-        let value = match (f.get)(w) {
+    for f in ws_core::types::WorkspaceField::ALL {
+        let value = match w.field_value(f) {
             ws_core::types::FieldValue::Text(s) => Value::string(s, span),
             ws_core::types::FieldValue::Nothing => Value::nothing(span),
             ws_core::types::FieldValue::DateTime(Some(dt)) => {
@@ -117,7 +117,7 @@ fn workspace_value(w: &Workspace, span: Span) -> Value {
             ),
             ws_core::types::FieldValue::Children(None) => Value::nothing(span),
         };
-        rec.push(f.name, value);
+        rec.push(f.as_str(), value);
     }
     Value::record(rec, span)
 }

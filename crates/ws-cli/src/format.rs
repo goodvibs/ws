@@ -6,7 +6,7 @@ use nu_bridge::CmdFlag;
 use ws_core::command_spec::{tree_children, tree_node, CommandNode, CommandSpec, COMMAND_TREE};
 use ws_core::error::WsError;
 use ws_core::types::{
-    ChildRmOutcome, FieldValue, Outcome, Preview, RemovalOutcome, WORKSPACE_FIELDS,
+    ChildRmOutcome, FieldValue, Outcome, Preview, RemovalOutcome, WorkspaceField,
 };
 
 /// Aligned column table: widths sized to the widest cell (header
@@ -110,46 +110,47 @@ pub fn outcome(outcome: &Outcome) -> String {
         Outcome::Workspaces(rows) => {
             // Column choice is CLI presentation; cell values come
             // from the single core field table.
-            let cell = |r: &ws_core::types::Workspace, name: &str| match r.field_value(name) {
-                FieldValue::Text(s) => s,
-                _ => "-".to_string(),
-            };
+            let cell =
+                |r: &ws_core::types::Workspace, field: WorkspaceField| match r.field_value(field) {
+                    FieldValue::Text(s) => s,
+                    _ => "-".to_string(),
+                };
             let cells: Vec<Vec<String>> = rows
                 .iter()
                 .map(|r| {
                     vec![
-                        cell(r, "name"),
-                        cell(r, "group"),
-                        cell(r, "kind"),
-                        cell(r, "path"),
+                        cell(r, WorkspaceField::Name),
+                        cell(r, WorkspaceField::Group),
+                        cell(r, WorkspaceField::Kind),
+                        cell(r, WorkspaceField::Path),
                     ]
                 })
                 .collect();
             table(&["NAME", "GROUP", "KIND", "PATH"], &cells)
         }
         Outcome::Workspace(rec) => {
-            let manifest_error = rec.field_value("manifest_error");
+            let manifest_error = rec.field_value(WorkspaceField::ManifestError);
             let mut chunks: Vec<String> = Vec::new();
             let mut flat: Vec<(&'static str, String)> = Vec::new();
-            for f in WORKSPACE_FIELDS {
-                match (f.get)(rec) {
+            for f in WorkspaceField::ALL {
+                match rec.field_value(f) {
                     FieldValue::Text(s) => {
-                        if f.name != "manifest_error" {
-                            flat.push((f.name, s));
+                        if f != WorkspaceField::ManifestError {
+                            flat.push((f.as_str(), s));
                         }
                     }
                     FieldValue::Nothing => {
-                        if f.name == "group" {
-                            flat.push(("group", "-".to_string()));
+                        if f == WorkspaceField::Group {
+                            flat.push((f.as_str(), "-".to_string()));
                         }
                     }
                     FieldValue::DateTime(Some(m)) => {
-                        flat.push(("modified", ws_core::paths::format_rfc3339(m)));
+                        flat.push((f.as_str(), ws_core::paths::format_rfc3339(m)));
                     }
                     FieldValue::DateTime(None) => {}
                     FieldValue::Children(Some(children)) => {
                         if children.is_empty() {
-                            flat.push(("children", "(none)".to_string()));
+                            flat.push((f.as_str(), "(none)".to_string()));
                         } else {
                             if !flat.is_empty() {
                                 chunks.push(fields(&flat));
@@ -167,14 +168,14 @@ pub fn outcome(outcome: &Outcome) -> String {
                                     )
                                 })
                                 .collect();
-                            chunks.push(section("children", &items(&lines)));
+                            chunks.push(section(f.as_str(), &items(&lines)));
                         }
                     }
                     // Malformed manifest: the diagnostic rides in
                     // place of the children block.
                     FieldValue::Children(None) => {
                         if let FieldValue::Text(e) = &manifest_error {
-                            flat.push(("manifest_error", e.clone()));
+                            flat.push((WorkspaceField::ManifestError.as_str(), e.clone()));
                         }
                     }
                 }

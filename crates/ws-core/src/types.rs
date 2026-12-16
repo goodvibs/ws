@@ -90,7 +90,7 @@ where
 
 /// One displayable value of a [`Workspace`], erased for table-driven
 /// rendering: the CLI record loop and the Nushell record builder both
-/// iterate [`WORKSPACE_FIELDS`] instead of hand-maintaining the field
+/// iterate [`WorkspaceField::ALL`] instead of hand-maintaining the field
 /// list. (`Child`/`StatusRow`/`Check` need no table — their consumers
 /// already derive from the serde shapes.)
 pub enum FieldValue {
@@ -100,65 +100,85 @@ pub enum FieldValue {
     Nothing,
 }
 
-/// One `Workspace` display field: stable name plus typed getter.
-pub struct DisplayField {
-    pub name: &'static str,
-    pub get: fn(&Workspace) -> FieldValue,
+/// One displayable field of a [`Workspace`]: the closed identity set
+/// both front doors render from. The enum is the identity; [`as_str`]
+/// is the single spelling source for record keys and display labels
+/// (like [`Kind`], the string form is a serialization edge only).
+/// There is deliberately no parallel getter registry: [`Workspace::field_value`]
+/// matches exhaustively on the variant, so a field's identity and its
+/// value accessor cannot drift apart.
+///
+/// [`as_str`]: WorkspaceField::as_str
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkspaceField {
+    Name,
+    Entry,
+    Path,
+    Group,
+    Kind,
+    Modified,
+    Children,
+    ManifestError,
 }
 
-/// The `Workspace` field list, in display/serialization order — the one
-/// list both front doors render from.
-pub static WORKSPACE_FIELDS: &[DisplayField] = &[
-    DisplayField {
-        name: "name",
-        get: |w| FieldValue::Text(w.name.clone()),
-    },
-    DisplayField {
-        name: "entry",
-        get: |w| FieldValue::Text(w.entry.clone()),
-    },
-    DisplayField {
-        name: "path",
-        get: |w| FieldValue::Text(w.path.clone()),
-    },
-    DisplayField {
-        name: "group",
-        get: |w| {
-            w.group
-                .clone()
-                .map_or(FieldValue::Nothing, FieldValue::Text)
-        },
-    },
-    DisplayField {
-        name: "kind",
-        get: |w| FieldValue::Text(w.kind.as_str().to_string()),
-    },
-    DisplayField {
-        name: "modified",
-        get: |w| FieldValue::DateTime(w.modified),
-    },
-    DisplayField {
-        name: "children",
-        get: |w| FieldValue::Children(w.children.clone()),
-    },
-    DisplayField {
-        name: "manifest_error",
-        get: |w| {
-            w.manifest_error
-                .clone()
-                .map_or(FieldValue::Nothing, FieldValue::Text)
-        },
-    },
-];
+impl WorkspaceField {
+    /// Every field, in display/serialization order — the canonical
+    /// iteration list both front doors render from. A new variant
+    /// does not force inclusion here; the pinning test in this module
+    /// guards the order against the `Workspace` serde shape.
+    pub const ALL: [WorkspaceField; 8] = [
+        WorkspaceField::Name,
+        WorkspaceField::Entry,
+        WorkspaceField::Path,
+        WorkspaceField::Group,
+        WorkspaceField::Kind,
+        WorkspaceField::Modified,
+        WorkspaceField::Children,
+        WorkspaceField::ManifestError,
+    ];
+
+    /// The stable wire/display spelling.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            WorkspaceField::Name => "name",
+            WorkspaceField::Entry => "entry",
+            WorkspaceField::Path => "path",
+            WorkspaceField::Group => "group",
+            WorkspaceField::Kind => "kind",
+            WorkspaceField::Modified => "modified",
+            WorkspaceField::Children => "children",
+            WorkspaceField::ManifestError => "manifest_error",
+        }
+    }
+}
+
+impl std::fmt::Display for WorkspaceField {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
 
 impl Workspace {
-    /// Display value of one named field (`Nothing` for unknown names).
-    pub fn field_value(&self, name: &str) -> FieldValue {
-        WORKSPACE_FIELDS
-            .iter()
-            .find(|f| f.name == name)
-            .map(|f| (f.get)(self))
-            .unwrap_or(FieldValue::Nothing)
+    /// Display value of one field. Exhaustive by construction: every
+    /// [`WorkspaceField`] variant maps to its value here, with `None`
+    /// optionals (`group`, `manifest_error`) rendering as `Nothing`.
+    pub fn field_value(&self, field: WorkspaceField) -> FieldValue {
+        match field {
+            WorkspaceField::Name => FieldValue::Text(self.name.clone()),
+            WorkspaceField::Entry => FieldValue::Text(self.entry.clone()),
+            WorkspaceField::Path => FieldValue::Text(self.path.clone()),
+            WorkspaceField::Group => self
+                .group
+                .clone()
+                .map_or(FieldValue::Nothing, FieldValue::Text),
+            WorkspaceField::Kind => FieldValue::Text(self.kind.as_str().to_string()),
+            WorkspaceField::Modified => FieldValue::DateTime(self.modified),
+            WorkspaceField::Children => FieldValue::Children(self.children.clone()),
+            WorkspaceField::ManifestError => self
+                .manifest_error
+                .clone()
+                .map_or(FieldValue::Nothing, FieldValue::Text),
+        }
     }
 }
 
@@ -451,11 +471,46 @@ mod tests {
         }
     }
 
+    fn demo_workspace() -> Workspace {
+        Workspace {
+            name: "demo-name".into(),
+            entry: "/entry/demo".into(),
+            path: "/tmp/demo".into(),
+            group: Some("work".into()),
+            kind: Kind::Repo,
+            modified: Some(time::OffsetDateTime::UNIX_EPOCH),
+            children: Some(vec![Child {
+                name: "kid".into(),
+                path: "/tmp/demo/kid".into(),
+                raw_path: "kid".into(),
+                owned: true,
+                kind: Kind::Default,
+                missing: false,
+            }]),
+            manifest_error: Some("bad manifest".into()),
+        }
+    }
+
+    /// `ALL` order and spellings are the display/serialization contract
+    /// both front doors iterate; `Display` must agree with `as_str()`.
     #[test]
-    fn workspace_display_table_is_the_single_field_list() {
-        let names: Vec<&str> = WORKSPACE_FIELDS.iter().map(|f| f.name).collect();
+    fn workspace_field_all_spellings_order_and_display_pinned() {
         assert_eq!(
-            names,
+            WorkspaceField::ALL,
+            [
+                WorkspaceField::Name,
+                WorkspaceField::Entry,
+                WorkspaceField::Path,
+                WorkspaceField::Group,
+                WorkspaceField::Kind,
+                WorkspaceField::Modified,
+                WorkspaceField::Children,
+                WorkspaceField::ManifestError,
+            ]
+        );
+        let spellings: Vec<&str> = WorkspaceField::ALL.iter().map(|f| f.as_str()).collect();
+        assert_eq!(
+            spellings,
             [
                 "name",
                 "entry",
@@ -467,27 +522,77 @@ mod tests {
                 "manifest_error"
             ]
         );
-        let w = Workspace {
-            name: "demo".into(),
-            entry: "demo".into(),
-            path: "/tmp/demo".into(),
-            group: None,
-            kind: Kind::Repo,
-            modified: None,
-            children: None,
-            manifest_error: Some("bad manifest".into()),
-        };
-        assert!(matches!(w.field_value("group"), FieldValue::Nothing));
-        assert!(matches!(w.field_value("name"), FieldValue::Text(ref s) if s == "demo"));
-        assert!(matches!(w.field_value("kind"), FieldValue::Text(ref s) if s == "repo"));
+        for field in WorkspaceField::ALL {
+            assert_eq!(field.to_string(), field.as_str());
+        }
+    }
+
+    /// Every variant maps to its own value of the fixture workspace
+    /// (distinguishable per field, so a swapped match arm fails).
+    #[test]
+    fn workspace_field_values_cover_every_variant() {
+        let w = demo_workspace();
         assert!(matches!(
-            w.field_value("modified"),
-            FieldValue::DateTime(None)
+            w.field_value(WorkspaceField::Name),
+            FieldValue::Text(ref s) if s == "demo-name"
         ));
         assert!(matches!(
-            w.field_value("manifest_error"),
+            w.field_value(WorkspaceField::Entry),
+            FieldValue::Text(ref s) if s == "/entry/demo"
+        ));
+        assert!(matches!(
+            w.field_value(WorkspaceField::Path),
+            FieldValue::Text(ref s) if s == "/tmp/demo"
+        ));
+        assert!(matches!(
+            w.field_value(WorkspaceField::Group),
+            FieldValue::Text(ref s) if s == "work"
+        ));
+        assert!(matches!(
+            w.field_value(WorkspaceField::Kind),
+            FieldValue::Text(ref s) if s == "repo"
+        ));
+        assert!(matches!(
+            w.field_value(WorkspaceField::Modified),
+            FieldValue::DateTime(Some(dt)) if dt == time::OffsetDateTime::UNIX_EPOCH
+        ));
+        assert!(matches!(
+            w.field_value(WorkspaceField::Children),
+            FieldValue::Children(Some(ref list)) if list.len() == 1 && list[0].name == "kid"
+        ));
+        assert!(matches!(
+            w.field_value(WorkspaceField::ManifestError),
             FieldValue::Text(ref s) if s == "bad manifest"
         ));
-        assert!(matches!(w.field_value("bogus"), FieldValue::Nothing));
+        // Absent optionals render as Nothing, per variant.
+        let bare = Workspace {
+            group: None,
+            manifest_error: None,
+            ..demo_workspace()
+        };
+        assert!(matches!(
+            bare.field_value(WorkspaceField::Group),
+            FieldValue::Nothing
+        ));
+        assert!(matches!(
+            bare.field_value(WorkspaceField::ManifestError),
+            FieldValue::Nothing
+        ));
+    }
+
+    /// The serde JSON key order (struct declaration order) must stay
+    /// in lockstep with `WorkspaceField::ALL` (Nu/CLI iteration order).
+    /// Compares positions in the serialized string, not a decoded map.
+    #[test]
+    fn workspace_json_key_order_matches_field_all() {
+        let rendered = serde_json::to_string(&demo_workspace()).unwrap();
+        let mut cursor = 0;
+        for field in WorkspaceField::ALL {
+            let needle = format!("\"{}\":", field.as_str());
+            let at = rendered[cursor..]
+                .find(&needle)
+                .unwrap_or_else(|| panic!("key {needle} missing or out of order in {rendered}"));
+            cursor += at + needle.len();
+        }
     }
 }
