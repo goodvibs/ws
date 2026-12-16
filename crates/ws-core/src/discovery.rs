@@ -508,17 +508,11 @@ pub fn make_record(
     let name = paths::base_name(entry)?;
     let group = group_hint.or_else(|| infer_group(entry, cfg));
     let kind = crate::git::detect_kind(&canonical);
-    let (children, manifest_error) = match manifest::read_manifest(&canonical) {
-        Ok(Some(data)) => {
-            let mut recs = Vec::new();
-            for e in &data.entries {
-                recs.push(
-                    manifest::child_record(&canonical, &ctx.home, &e.raw_path, e.owned)?.child,
-                );
-            }
+    let (children, manifest_error) = match manifest::Snapshot::take(&canonical) {
+        Ok(snap) => {
+            let recs = snap.children(ctx)?.into_iter().map(|e| e.child).collect();
             (Some(recs), None)
         }
-        Ok(None) => (Some(Vec::new()), None),
         Err(e) => {
             if strict_manifest {
                 return Err(e);

@@ -96,16 +96,30 @@ impl GitRunner for SubprocessGitRunner {
     }
 }
 
+/// One invocation observed by [`FakeGitRunner`]: the directory Git
+/// was run in (the directory-role choice callers make), the exact
+/// argv, and the optional-locks flag.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecordedGitCall {
+    pub dir: Option<PathBuf>,
+    pub args: Vec<OsString>,
+    pub no_optional_locks: bool,
+}
+
 /// Deterministic runner for tests: returns queued outputs in order,
-/// then empty successes.
+/// then empty successes, recording every call so tests can assert
+/// directory choice, argv, and the locks flag instead of trusting
+/// that the right Git command ran somewhere.
 pub struct FakeGitRunner {
     outputs: Mutex<VecDeque<GitOutput>>,
+    calls: Arc<Mutex<Vec<RecordedGitCall>>>,
 }
 
 impl FakeGitRunner {
     pub fn new(outputs: Vec<GitOutput>) -> Self {
         FakeGitRunner {
             outputs: Mutex::new(outputs.into()),
+            calls: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -116,10 +130,28 @@ impl FakeGitRunner {
     pub fn arc(outputs: Vec<GitOutput>) -> Arc<dyn GitRunner> {
         Arc::new(Self::new(outputs))
     }
+
+    /// A recording fake plus its runner handle: keep the first to
+    /// assert on recorded calls after routing the second through
+    /// `Context::with_git_runner`.
+    pub fn recording_arc(outputs: Vec<GitOutput>) -> (Arc<FakeGitRunner>, Arc<dyn GitRunner>) {
+        let fake = Arc::new(Self::new(outputs));
+        let runner: Arc<dyn GitRunner> = fake.clone();
+        (fake, runner)
+    }
+
+    pub fn calls(&self) -> Vec<RecordedGitCall> {
+        self.calls.lock().unwrap().clone()
+    }
 }
 
 impl GitRunner for FakeGitRunner {
-    fn run(&self, _dir: Option<&Path>, _args: &[OsString], _no_optional_locks: bool) -> GitOutput {
+    fn run(&self, dir: Option<&Path>, args: &[OsString], no_optional_locks: bool) -> GitOutput {
+        self.calls.lock().unwrap().push(RecordedGitCall {
+            dir: dir.map(|d| d.to_path_buf()),
+            args: args.to_vec(),
+            no_optional_locks,
+        });
         self.outputs
             .lock()
             .unwrap()
@@ -196,6 +228,9 @@ pub fn is_inside_work_tree(ctx: &Context, dir: &Path) -> bool {
 }
 
 /// The main checkout directory for any checkout inside the repository.
+/// Add-source resolution only: it answers "which main checkout does
+/// this source belong to" for `worktree add`. It does not prove
+/// removal membership — that is [`inspect_checkout`]'s question.
 pub fn resolve_main_repo(ctx: &Context, repo_dir: &Path) -> WsResult<PathBuf> {
     if !is_inside_work_tree(ctx, repo_dir) {
         return Err(WsError::git_refused(format!(
@@ -230,12 +265,37 @@ pub fn remote_name(ctx: &Context, dir: &Path) -> WsResult<Option<String>> {
     }
 }
 
+/// One entry of `git worktree list --porcelain`, parsed into typed
+/// facts so callers never re-interpret raw porcelain fields.
 #[derive(Debug, Clone, PartialEq)]
 pub struct WorktreeRegistration {
     pub path: PathBuf,
-    pub fields: Vec<String>,
+    pub head: Option<String>,
+    /// Full branch ref (e.g. `refs/heads/main`), or `None` for a
+    /// detached HEAD.
+    pub branch_ref: Option<String>,
+    pub detached: bool,
     pub locked: bool,
     pub prunable: bool,
+}
+
+impl WorktreeRegistration {
+    /// Whether two registrations describe the same worktree state:
+    /// same path, HEAD, branch, detached/locked/prunable facts.
+    pub fn same_registration(&self, other: &Self) -> bool {
+        self.path == other.path
+            && self.head == other.head
+            && self.branch_ref == other.branch_ref
+            && self.detached == other.detached
+            && self.locked == other.locked
+            && self.prunable == other.prunable
+    }
+}
+
+/// Whether two registration lists are elementwise the same
+/// registrations in the same order.
+pub fn same_registrations(a: &[WorktreeRegistration], b: &[WorktreeRegistration]) -> bool {
+    a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x.same_registration(y))
 }
 
 pub fn worktree_list(ctx: &Context, dir: &Path) -> WsResult<Vec<WorktreeRegistration>> {
@@ -270,7 +330,16 @@ fn parse_worktree_list(text: &str, dir: &Path) -> WsResult<Vec<WorktreeRegistrat
         };
         let p = PathBuf::from(rest);
         let path = std::fs::canonicalize(&p).unwrap_or(p);
+        let field = |prefix: &str| {
+            fields
+                .iter()
+                .find_map(|f| f.strip_prefix(prefix))
+                .map(|v| v.to_string())
+        };
         result.push(WorktreeRegistration {
+            head: field("HEAD "),
+            branch_ref: field("branch "),
+            detached: fields.iter().any(|f| f == "detached"),
             locked: fields
                 .iter()
                 .any(|f| f == "locked" || f.starts_with("locked ")),
@@ -278,7 +347,6 @@ fn parse_worktree_list(text: &str, dir: &Path) -> WsResult<Vec<WorktreeRegistrat
                 .iter()
                 .any(|f| f == "prunable" || f.starts_with("prunable ")),
             path,
-            fields,
         });
     }
     Ok(result)
@@ -365,6 +433,18 @@ pub fn effective_kind(ctx: &Context, dir: &Path, kind: Kind) -> WsResult<Kind> {
     Ok(Kind::Default)
 }
 
+/// Removal classification as one step: filesystem detection followed
+/// by the effective-kind adjustment (bare-administrative promotion,
+/// non-bare-administrative refusal). Removal callers must not
+/// sequence [`detect_kind`] into [`effective_kind`] themselves; this
+/// is the only classification removal policy consumes. Record
+/// surfaces (`list`/`info`) deliberately keep using `detect_kind`
+/// alone — their kind is the detected checkout shape, not the
+/// removal-effective one.
+pub fn classify_checkout(ctx: &Context, dir: &Path) -> WsResult<Kind> {
+    effective_kind(ctx, dir, detect_kind(dir))
+}
+
 /// The `.git` entry is a directory or regular file, or absent without
 /// being a symlink — anything else is unexpected Git metadata.
 pub fn dotgit_type_ok(dir: &Path) -> bool {
@@ -414,7 +494,10 @@ pub struct CheckoutInspection {
 
 /// Validate that `dir` is a registered checkout of the given kind:
 /// exact common/admin paths, exactly one registration, linked-worktree
-/// backlink soundness, and no locked/prunable registration.
+/// backlink soundness, and no locked/prunable registration. This is
+/// the verified-removal question ("is this exact directory a
+/// registered member, safe to remove?"), distinct from add-source
+/// resolution in [`resolve_main_repo`].
 pub fn inspect_checkout(
     ctx: &Context,
     dir: &Path,
@@ -567,10 +650,9 @@ pub fn add_worktree(ctx: &Context, main: &Path, target: &Path, branch: &str) -> 
     Ok(())
 }
 
-/// `git worktree remove [--force] -- <dir>`; on failure the Git stderr.
-pub fn worktree_remove_cmd(
+fn worktree_remove_at(
     ctx: &Context,
-    common: &Path,
+    run_dir: &Path,
     dir: &Path,
     force: bool,
 ) -> Result<(), String> {
@@ -580,12 +662,36 @@ pub fn worktree_remove_cmd(
     }
     args.push("--".into());
     args.push(dir.as_os_str().into());
-    let out = ctx.git_runner.run(Some(common), &args, false);
+    let out = ctx.git_runner.run(Some(run_dir), &args, false);
     if out.success() {
         Ok(())
     } else {
         Err(out.stderr_text())
     }
+}
+
+/// Remove a verified linked worktree (removal): Git runs from the
+/// repository common directory, which removal inspection proved is
+/// this checkout's own. On failure, the Git stderr.
+pub fn remove_registered_worktree(
+    ctx: &Context,
+    common: &Path,
+    dir: &Path,
+    force: bool,
+) -> Result<(), String> {
+    worktree_remove_at(ctx, common, dir, force)
+}
+
+/// Roll back a just-created linked worktree (worktree-add cleanup):
+/// Git runs from the main checkout the add resolved. On failure,
+/// the Git stderr.
+pub fn remove_created_worktree(
+    ctx: &Context,
+    main: &Path,
+    dir: &Path,
+    force: bool,
+) -> Result<(), String> {
+    worktree_remove_at(ctx, main, dir, force)
 }
 
 /// Unset every local config value for `key` (result deliberately ignored,
@@ -625,14 +731,56 @@ fn read_or_err(ctx: &Context, dir: &Path, args: &[&str]) -> WsResult<String> {
     Ok(out.stdout_text())
 }
 
-/// `git ls-files --stage -z` output for the cleanliness gate.
-pub fn ls_files_stage(ctx: &Context, dir: &Path) -> WsResult<String> {
-    read_or_err(ctx, dir, &["ls-files", "--stage", "-z"])
+/// One tracked index entry from `git ls-files --stage -z`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TrackedFile {
+    /// Index mode (`100644`, `160000` for a submodule, …).
+    pub mode: String,
+    /// Repository-relative path joined onto the checkout directory.
+    pub path: PathBuf,
 }
 
-/// NUL-separated porcelain v1 status for the cleanliness gate.
-pub fn status_porcelain_v1_z(ctx: &Context, dir: &Path) -> WsResult<String> {
-    read_or_err(
+/// Tracked files with index modes, parsed once here so cleanliness
+/// policy never re-reads raw `ls-files` rows.
+pub fn tracked_files(ctx: &Context, dir: &Path) -> WsResult<Vec<TrackedFile>> {
+    let text = read_or_err(ctx, dir, &["ls-files", "--stage", "-z"])?;
+    let mut out = Vec::new();
+    for row in text.split('\0').filter(|r| !r.is_empty()) {
+        let (meta, name) = row.split_once('\t').unwrap_or((row, ""));
+        let mode = meta.split(' ').next().unwrap_or("").to_string();
+        out.push(TrackedFile {
+            mode,
+            path: dir.join(name),
+        });
+    }
+    Ok(out)
+}
+
+/// One entry of NUL-separated porcelain v1 status.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PorcelainEntry {
+    /// Two-column XY code (`??`, ` M`, `A `, …).
+    pub code: String,
+    /// Repository-relative path (renames are disabled, so there is
+    /// never a second path field).
+    pub path: String,
+}
+
+impl PorcelainEntry {
+    pub fn is_untracked(&self) -> bool {
+        self.code == "??"
+    }
+
+    /// The entry as a porcelain row (`XY path`), for diagnostics.
+    pub fn row(&self) -> String {
+        format!("{} {}", self.code, self.path)
+    }
+}
+
+/// Porcelain v1 status entries, parsed once here so cleanliness
+/// policy never re-reads raw status rows.
+pub fn porcelain_status(ctx: &Context, dir: &Path) -> WsResult<Vec<PorcelainEntry>> {
+    let text = read_or_err(
         ctx,
         dir,
         &[
@@ -645,7 +793,17 @@ pub fn status_porcelain_v1_z(ctx: &Context, dir: &Path) -> WsResult<String> {
             "--untracked-files=all",
             "--ignore-submodules=none",
         ],
-    )
+    )?;
+    let mut out = Vec::new();
+    for row in text.split('\0').filter(|r| !r.is_empty()) {
+        let (code, path) = if row.len() >= 3 {
+            (row[..2].to_string(), row[3..].to_string())
+        } else {
+            (row.to_string(), String::new())
+        };
+        out.push(PorcelainEntry { code, path });
+    }
+    Ok(out)
 }
 
 /// Parsed `git status --porcelain=v2 --branch --ahead-behind` for one row.
@@ -803,8 +961,83 @@ mod tests {
         let list = parse_worktree_list(text, Path::new("/a")).unwrap();
         assert_eq!(list.len(), 2);
         assert_eq!(list[0].path, PathBuf::from("/a/b"));
-        assert!(!list[0].locked && !list[0].prunable);
+        assert_eq!(list[0].head.as_deref(), Some("abc"));
+        assert_eq!(list[0].branch_ref.as_deref(), Some("refs/heads/main"));
+        assert!(!list[0].detached && !list[0].locked && !list[0].prunable);
+        assert_eq!(list[1].head.as_deref(), Some("def"));
+        assert_eq!(list[1].branch_ref, None);
         assert!(list[1].locked && list[1].prunable);
+
+        // Typed comparison: identical facts match; a changed HEAD,
+        // branch, or lock fact does not.
+        assert!(same_registrations(&list, &list));
+        let mut changed = list.clone();
+        changed[0].head = Some("other".to_string());
+        assert!(!same_registrations(&list, &changed));
+        let mut relocked = list.clone();
+        relocked[0].locked = true;
+        assert!(!same_registrations(&list, &relocked));
+        assert!(!same_registrations(&list, &list[..1]));
+    }
+
+    #[test]
+    fn parse_index_and_status_rows() {
+        let dir = Path::new("/wt");
+        // tracked_files/porcelain_status parse through the runner;
+        // drive them with queued output and assert typed facts.
+        let ctx_for = |outputs: Vec<GitOutput>| {
+            Context::from_env_pairs(dir.to_path_buf(), [("HOME".to_string(), "/wt".to_string())])
+                .with_git_runner(FakeGitRunner::arc(outputs))
+        };
+        let ctx = ctx_for(vec![GitOutput::new(0, "100644 abc 0\tfile.rs\0", "")]);
+        let tracked = tracked_files(&ctx, dir).unwrap();
+        assert_eq!(
+            tracked,
+            vec![TrackedFile {
+                mode: "100644".to_string(),
+                path: dir.join("file.rs"),
+            }]
+        );
+
+        let ctx = ctx_for(vec![GitOutput::new(0, "?? .ws.toml\0 M src/main.rs\0", "")]);
+        let entries = porcelain_status(&ctx, dir).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert!(entries[0].is_untracked());
+        assert_eq!(entries[0].row(), "?? .ws.toml");
+        assert!(!entries[1].is_untracked());
+        assert_eq!(entries[1].code, " M");
+        assert_eq!(entries[1].path, "src/main.rs");
+    }
+
+    #[test]
+    fn remove_wrappers_run_from_their_directory_role() {
+        let dir = temp_dir("rmroles");
+        let common = dir.join("common");
+        let main = dir.join("main");
+        let target = dir.join("wt");
+        let (fake, runner) = FakeGitRunner::recording_arc(Vec::new());
+        let ctx = Context::from_env_pairs(
+            dir.clone(),
+            [("HOME".to_string(), dir.to_string_lossy().into_owned())],
+        )
+        .with_git_runner(runner);
+        remove_registered_worktree(&ctx, &common, &target, false).unwrap();
+        remove_created_worktree(&ctx, &main, &target, true).unwrap();
+        let calls = fake.calls();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].dir.as_deref(), Some(common.as_path()));
+        assert_eq!(
+            calls[0].args,
+            vec![
+                OsString::from("worktree"),
+                OsString::from("remove"),
+                OsString::from("--"),
+                target.as_os_str().to_os_string(),
+            ]
+        );
+        assert_eq!(calls[1].dir.as_deref(), Some(main.as_path()));
+        assert_eq!(calls[1].args[2], OsString::from("--force"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -850,6 +1083,41 @@ mod tests {
         let info = status_info(&ctx, &dir, Kind::Repo);
         assert!(info.error.unwrap().contains("git status failed"));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fake_runner_records_dir_argv_and_locks_flag() {
+        let dir = temp_dir("record");
+        let (fake, runner) = FakeGitRunner::recording_arc(vec![GitOutput::new(0, "", "")]);
+        let ctx = Context::from_env_pairs(
+            dir.clone(),
+            [("HOME".to_string(), dir.to_string_lossy().into_owned())],
+        )
+        .with_git_runner(runner);
+        assert!(has_ref(&ctx, &dir, "refs/heads/main").unwrap());
+        let calls = fake.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].dir.as_deref(), Some(dir.as_path()));
+        assert_eq!(
+            calls[0].args,
+            vec![
+                OsString::from("show-ref"),
+                OsString::from("--verify"),
+                OsString::from("--quiet"),
+                OsString::from("--"),
+                OsString::from("refs/heads/main"),
+            ]
+        );
+        assert!(!calls[0].no_optional_locks);
+
+        // Inspection-style reads run with optional locks disabled;
+        // the recording must show that choice too.
+        let info = status_info(&ctx, &dir, Kind::Repo);
+        assert_eq!(info.error, None);
+        let calls = fake.calls();
+        assert_eq!(calls.len(), 2);
+        assert!(calls[1].no_optional_locks);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

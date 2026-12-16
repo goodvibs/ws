@@ -39,12 +39,53 @@ records live in `docs/rust-rewrite.md`, `docs/rust-mutations.md`, and
   - C5 discovery: a per-call snapshot type owns
     enumerate→canonicalize→filter→record; doctor folds its enumeration
     into the snapshot and keeps only check policy.
-  - C3 Rex installation: deepened as a `ws-core` module (REX_SPEC
-    becomes derive-generated); executable/template locations arrive as
-    an explicit install-paths value threaded from the CLI binary.
+  - C3 Rex installation: initially deepened into `ws-core`, then moved
+    back to the CLI binary (`crates/ws-cli/src/rex_install.rs`,
+    9adb016); the Rex spec remains derive-generated and
+    executable/template locations arrive as an explicit install-paths
+    value threaded from the CLI binary. Do not move installation back
+    into core on the basis of the original C3 wording.
   - C7 Lua client: full client section (structured results;
     `parse_ws_error` deleted). Missing-path resolution moves to a
     core lenient-resolve operation; Lua delegates. A stubbed-`rex`
     Lua test harness is built as part of this work.
   - Sequencing: C1 → C2 → C5 → C4 → C6 → C3 → C7, each behind the
     full verification gate, re-prioritizable at the C2 boundary.
+- 2026-12-15 (architecture review, round 2):
+  - R2.1 manifest read: `Snapshot::take` is the sole parsed-read path;
+    `ManifestData`/`read_manifest`/`manifest_children` are retired.
+    `Snapshot::children` derives Child records live on every call
+    (bytes stay frozen for currency checks), `Snapshot::disposable`
+    owns disposable classification, and symlink nodes are
+    `Snapshot::uninspected`. Bytes-vs-live-resolution is pinned by
+    the retargeted-reference revalidation test in `removal.rs`.
+  - R2.3 git seam: `classify_checkout` is the sole removal
+    classification (detect + effective kind); record surfaces keep
+    `detect_kind`. `WorktreeRegistration` carries typed facts
+    (head/branch_ref/detached/locked/prunable) with
+    `same_registrations` comparison; `tracked_files` and
+    `porcelain_status` own index/status parsing for the cleanliness
+    gate. Worktree removal names its directory role:
+    `remove_registered_worktree` (from the common dir, verified
+    removal) vs `remove_created_worktree` (from the main checkout,
+    add cleanup). `resolve_main_repo` (add-source) and
+    `inspect_checkout` (verified removal) stay distinct questions.
+    Tracking snapshot/restore pairing in worktree cleanup remains a
+    separate follow-up slice. `FakeGitRunner` records dir/argv/locks.
+  - R2.2 deferred, reframed: only the typed selected-entry vs
+    resolved-directory distinction (per `docs/rust-rewrite.md`) is in
+    scope for any follow-up; the lexical, alias-resolving, no-follow,
+    and canonical implementations must not be merged.
+  - R2.4 deferred: routing-walk unification only; `COMMANDS`/
+    `SIGMETAS`/`DISPATCH` stay generated projections, and the
+    unfiltered `parse_spec` stays as the test-corpus surface.
+  - R2.5 deferred pending contract: `finish_create`'s ≤1s replay of
+    an unconfirmed creation (`integrations/rex/ws.lua`) contradicts
+    the no-duplicate-RPC acceptance case in `docs/rust-rex.md`;
+    resolve that discrepancy explicitly before any claim-decision
+    move, and replace the source-grep contract test with real
+    cross-boundary open cases.
+  - R2.6 stopped: the Workspace display table (`WORKSPACE_FIELDS`,
+    5c5cc92) is retained; revisit only if serializer churn continues.
+  - Sequencing: R2.1 → gate → checkpoint → R2.3 → gate. Success is
+    deleted caller knowledge, not line savings (see 1d38201).

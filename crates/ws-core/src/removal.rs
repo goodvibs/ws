@@ -109,31 +109,29 @@ fn covered(path: &Path, roots: &[PathBuf]) -> bool {
 /// child action would dirty. Returns whether the disposable manifest must
 /// be moved aside for Git's own final check.
 fn check_clean(ctx: &Context, dir: &Path, roots: &[PathBuf], disposable: bool) -> WsResult<bool> {
-    let index = git::ls_files_stage(ctx, dir)?;
-    for row in index.split('\0').filter(|r| !r.is_empty()) {
-        let name = row.splitn(2, '\t').last().unwrap_or("");
-        if row.starts_with("160000 ") {
+    for tracked in git::tracked_files(ctx, dir)? {
+        if tracked.mode == "160000" {
             return Err(WsError::git_refused(format!(
                 "worktree contains a submodule; use --force: ({})",
                 dir.display()
             )));
         }
-        if covered(&dir.join(name), roots) {
+        if covered(&tracked.path, roots) {
             return Err(WsError::git_refused(format!(
                 "child removal would dirty tracked files in worktree: ({})",
                 dir.display()
             )));
         }
     }
-    let status = git::status_porcelain_v1_z(ctx, dir)?;
     let mut move_manifest = false;
-    for row in status.split('\0').filter(|r| !r.is_empty()) {
-        if row == "?? .ws.toml" && disposable {
+    for entry in git::porcelain_status(ctx, dir)? {
+        if entry.is_untracked() && entry.path == ".ws.toml" && disposable {
             move_manifest = true;
-        } else if !(row.starts_with("?? ") && covered(&dir.join(&row[3..]), roots)) {
+        } else if !(entry.is_untracked() && covered(&dir.join(&entry.path), roots)) {
             return Err(WsError::git_refused(format!(
-                "refusing to remove dirty worktree without --force: ({}) ({row})",
-                dir.display()
+                "refusing to remove dirty worktree without --force: ({}) ({})",
+                dir.display(),
+                entry.row()
             )));
         }
     }
@@ -167,7 +165,7 @@ fn git_worktree_remove(
         })?;
         hold = Some(hold_dir);
     }
-    if let Err(failure) = git::worktree_remove_cmd(ctx, common, dir, force) {
+    if let Err(failure) = git::remove_registered_worktree(ctx, common, dir, force) {
         if let Some(hold_dir) = &hold {
             let original_ok = paths::check_ancestors(dir).is_ok()
                 && paths::identity_of(dir).as_ref() == Some(dir_id)
@@ -279,8 +277,7 @@ fn collect_node(
     let kind = if id.ty == "symlink" {
         Kind::Symlink
     } else {
-        let detected = git::detect_kind(key);
-        let k = git::effective_kind(ctx, key, detected)?;
+        let k = git::classify_checkout(ctx, key)?;
         if !git::dotgit_type_ok(key) {
             return Err(WsError::git_refused(format!(
                 "unexpected .git entry at ({})",
@@ -290,23 +287,11 @@ fn collect_node(
         k
     };
     let (snapshot, edges, disposable) = if kind == Kind::Symlink {
-        (manifest::Snapshot::from_data(key, None), Vec::new(), false)
+        (manifest::Snapshot::uninspected(key), Vec::new(), false)
     } else {
-        let snapshot = manifest::Snapshot::from_data(key, manifest::read_manifest(key)?);
-        let disposable = snapshot
-            .content()
-            .as_ref()
-            .map(|c| manifest::is_disposable(c))
-            .unwrap_or(false);
-        let mut edges = Vec::new();
-        for e in snapshot.entries() {
-            edges.push(manifest::child_record(
-                key,
-                &ctx.home,
-                &e.raw_path,
-                e.owned,
-            )?);
-        }
+        let snapshot = manifest::Snapshot::take(key)?;
+        let disposable = snapshot.disposable();
+        let edges = snapshot.children(ctx)?;
         (snapshot, edges, disposable)
     };
     if !recursive && !edges.is_empty() {
@@ -476,7 +461,7 @@ fn revalidate(ctx: &Context, plan: &Plan, done: &[PathBuf]) -> WsResult<()> {
                 &auth.selected.child,
             )?;
         }
-        let fresh = manifest::manifest_children(ctx, &auth.parent_key)?;
+        let fresh = manifest::Snapshot::take(&auth.parent_key)?.children(ctx)?;
         check_references(&plan.nodes, &fresh)?;
     }
     for node in &plan.nodes {
@@ -506,7 +491,7 @@ fn revalidate(ctx: &Context, plan: &Plan, done: &[PathBuf]) -> WsResult<()> {
                 node.path.display()
             )));
         }
-        let fresh_edges = manifest::manifest_children(ctx, &node.path)?;
+        let fresh_edges = manifest::Snapshot::take(&node.path)?.children(ctx)?;
         check_references(&plan.nodes, &fresh_edges)?;
         for edge in fresh_edges.iter().filter(|e| e.child.owned) {
             let ekey = removal_key(&edge.entry)?;
@@ -537,8 +522,7 @@ fn check_action(ctx: &Context, node: &Node, done: &[PathBuf], force: bool) -> Ws
     if node.kind == Kind::Symlink {
         return Ok(false);
     }
-    let detected = git::detect_kind(&node.path);
-    let now_kind = git::effective_kind(ctx, &node.path, detected)?;
+    let now_kind = git::classify_checkout(ctx, &node.path)?;
     if now_kind != node.kind || !git::dotgit_type_ok(&node.path) {
         return Err(WsError::stale(format!(
             "workspace kind changed: ({})",
@@ -552,12 +536,6 @@ fn check_action(ctx: &Context, node: &Node, done: &[PathBuf], force: bool) -> Ws
                 node.path.display()
             ))
         })?;
-        let member_sig = |members: &[git::WorktreeRegistration]| -> Vec<(PathBuf, bool, bool)> {
-            members
-                .iter()
-                .map(|m| (m.path.clone(), m.locked, m.prunable))
-                .collect()
-        };
         let expected: Vec<_> = stored
             .members
             .iter()
@@ -566,7 +544,7 @@ fn check_action(ctx: &Context, node: &Node, done: &[PathBuf], force: bool) -> Ws
             .collect();
         if fresh.common != stored.common
             || fresh.admin != stored.admin
-            || member_sig(&fresh.members) != member_sig(&expected)
+            || !git::same_registrations(&fresh.members, &expected)
         {
             return Err(WsError::stale(format!(
                 "Git worktree registration changed: ({})",
@@ -978,8 +956,7 @@ fn find_child(
     hint_canonical: Option<&Path>,
 ) -> WsResult<SelectedChild> {
     let snapshot = manifest::Snapshot::take(parent_canonical)?;
-    let raw_entries = snapshot.entries();
-    if raw_entries.is_empty() {
+    if snapshot.entries().is_empty() {
         return Err(WsError::not_found(format!(
             "workspace has no children: ({})",
             parent_canonical.display()
@@ -988,15 +965,7 @@ fn find_child(
     if reference.trim().is_empty() {
         return Err(WsError::invalid_path("child reference must not be empty"));
     }
-    let mut records: Vec<ChildEntry> = Vec::new();
-    for e in raw_entries {
-        records.push(manifest::child_record(
-            parent_canonical,
-            &ctx.home,
-            &e.raw_path,
-            e.owned,
-        )?);
-    }
+    let records: Vec<ChildEntry> = snapshot.children(ctx)?;
     let ref_entry = manifest::child_entry_path(parent_canonical, &ctx.home, reference);
     let ref_canonical = std::fs::canonicalize(&ref_entry)
         .ok()
@@ -1292,7 +1261,7 @@ mod tests {
     }
 
     fn clean_snapshot(dir: &Path) -> manifest::Snapshot {
-        manifest::Snapshot::from_data(dir, None)
+        manifest::Snapshot::uninspected(dir)
     }
 
     /// Both gate halves would fail here — a kind mismatch (check half)
@@ -1387,7 +1356,7 @@ mod tests {
                 link_target: None,
             },
             kind,
-            snapshot: manifest::Snapshot::from_data(Path::new(path), None),
+            snapshot: manifest::Snapshot::uninspected(Path::new(path)),
             edges: Vec::new(),
             disposable: false,
             git,
@@ -1403,7 +1372,9 @@ mod tests {
                 .iter()
                 .map(|p| git::WorktreeRegistration {
                     path: PathBuf::from(p),
-                    fields: Vec::new(),
+                    head: None,
+                    branch_ref: None,
+                    detached: false,
                     locked: false,
                     prunable: false,
                 })
@@ -1552,6 +1523,56 @@ mod tests {
             check_references(std::slice::from_ref(&node), &[entry(&outside, "outside")]).is_ok()
         );
         assert!(check_references(&[node], &[entry(&inner.join("file.txt"), "file.txt")]).is_ok());
+        let _ = std::fs::remove_dir_all(&f.root);
+    }
+
+    /// Pins the snapshot contract: manifest bytes are a snapshot, but
+    /// resolved child filesystem state must stay live at revalidation.
+    /// A non-owned reference retargeted into the footprint after the
+    /// plan was built — with `.ws.toml` bytes untouched, so the
+    /// snapshot is still current — must still refuse removal.
+    #[test]
+    fn revalidation_refuses_retargeted_nonowned_reference() {
+        let f = fixture();
+        let outside = f.root.join("outside");
+        let inner = f.node_dir.join("inner");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(&inner).unwrap();
+        std::fs::write(
+            f.node_dir.join(".ws.toml"),
+            "[[children]]\npath = \"ref\"\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&outside, f.node_dir.join("ref")).unwrap();
+
+        let cfg = Config::default();
+        let mut known: Vec<Node> = Vec::new();
+        collect_node(&f.ctx, &cfg, &f.node_dir, true, &mut Vec::new(), &mut known).unwrap();
+        assert_eq!(known.len(), 1);
+        assert_eq!(
+            known[0].edges[0].child.path,
+            outside.to_string_lossy().into_owned()
+        );
+        let plan = plan_with(known);
+        revalidate(&f.ctx, &plan, &[]).unwrap();
+
+        // Retarget the reference into the footprint; bytes unchanged.
+        std::fs::remove_file(f.node_dir.join("ref")).unwrap();
+        std::os::unix::fs::symlink(&inner, f.node_dir.join("ref")).unwrap();
+        assert!(plan.nodes[0].snapshot.is_current());
+
+        let err = revalidate(&f.ctx, &plan, &[]).unwrap_err();
+        assert!(
+            err.message.contains("non-owned child would be destroyed"),
+            "{}",
+            err.message
+        );
+        let err = gate(&f.ctx, &plan, &[], false, GateOrder::RevalidateFirst, None).unwrap_err();
+        assert!(
+            err.message.contains("non-owned child would be destroyed"),
+            "{}",
+            err.message
+        );
         let _ = std::fs::remove_dir_all(&f.root);
     }
 }

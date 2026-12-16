@@ -206,18 +206,34 @@ fn workspace_checks(roots: Vec<PathBuf>, has_git: bool, ctx: &Context) -> Vec<Ch
                 ));
             }
         }
-        if let Some(problem) = manifest::manifest_problem(&canonical) {
-            checks.push(check(
-                "manifest",
-                manifest::manifest_path(&canonical)
-                    .to_string_lossy()
-                    .into_owned(),
-                false,
-                format!("invalid .ws.toml: {problem}"),
-            ));
-            continue;
-        }
-        let children = manifest::manifest_children(ctx, &canonical).unwrap_or_default();
+        let snapshot = match manifest::Snapshot::take(&canonical) {
+            Ok(s) => s,
+            Err(e) => {
+                checks.push(check(
+                    "manifest",
+                    manifest::manifest_path(&canonical)
+                        .to_string_lossy()
+                        .into_owned(),
+                    false,
+                    format!("invalid .ws.toml: {}", e.message),
+                ));
+                continue;
+            }
+        };
+        let children = match snapshot.children(ctx) {
+            Ok(c) => c,
+            Err(e) => {
+                checks.push(check(
+                    "manifest",
+                    manifest::manifest_path(&canonical)
+                        .to_string_lossy()
+                        .into_owned(),
+                    false,
+                    format!("invalid .ws.toml: {}", e.message),
+                ));
+                continue;
+            }
+        };
         for c in &children {
             let child = &c.child;
             let edge_label = format!("{} -> {}", canonical.display(), child.raw_path);

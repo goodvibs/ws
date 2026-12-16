@@ -17,13 +17,6 @@ pub struct RawEntry {
     pub owned: bool,
 }
 
-#[derive(Debug, Clone)]
-pub struct ManifestData {
-    /// Exact original bytes, for optimistic-concurrency checks.
-    pub content: String,
-    pub entries: Vec<RawEntry>,
-}
-
 /// A resolved child plus its selected entry spelling.
 #[derive(Debug, Clone)]
 pub struct ChildEntry {
@@ -48,8 +41,9 @@ fn entry_type(p: &Path) -> Option<&'static str> {
     })
 }
 
-/// Read the exact manifest bytes: `Ok(None)` when absent.
-pub fn read_manifest_content(parent: &Path) -> WsResult<Option<String>> {
+/// Read the exact manifest bytes: `Ok(None)` when absent. Private:
+/// callers read manifests only through [`Snapshot::take`].
+fn read_content(parent: &Path) -> WsResult<Option<String>> {
     let path = manifest_path(parent);
     match entry_type(&path) {
         None => Ok(None),
@@ -109,7 +103,7 @@ fn validate_entry_path(id: &str, item: &Item) -> WsResult<String> {
 }
 
 /// Parse and validate a manifest document body.
-pub fn parse_manifest(content: &str, path: &Path) -> WsResult<Vec<RawEntry>> {
+fn parse_manifest(content: &str, path: &Path) -> WsResult<Vec<RawEntry>> {
     let doc: DocumentMut = content.parse().map_err(|e| {
         WsError::invalid_manifest(format!("invalid manifest ({}): {e}", path.display()))
     })?;
@@ -164,32 +158,13 @@ fn parse_one(item: &Item, i: usize) -> WsResult<RawEntry> {
     Ok(RawEntry { raw_path, owned })
 }
 
-/// Read + validate the manifest in `parent` (canonical). Absent is valid-empty.
-pub fn read_manifest(parent: &Path) -> WsResult<Option<ManifestData>> {
-    match read_manifest_content(parent)? {
-        None => Ok(None),
-        Some(content) => {
-            let entries = parse_manifest(&content, &manifest_path(parent))?;
-            Ok(Some(ManifestData { content, entries }))
-        }
-    }
-}
-
-/// Problem description for `doctor`, or `None` when the manifest is fine.
-pub fn manifest_problem(parent: &Path) -> Option<String> {
-    match read_manifest(parent) {
-        Ok(_) => None,
-        Err(e) => Some(e.message),
-    }
-}
-
 /// Selected entry spelling for a stored raw path, relative to `parent`.
-pub fn child_entry_path(parent: &Path, home: &Path, raw: &str) -> PathBuf {
+pub(crate) fn child_entry_path(parent: &Path, home: &Path, raw: &str) -> PathBuf {
     let spelling = paths::absolute_spelling(parent, raw, home);
     paths::normalize_lexical(&spelling)
 }
 
-pub fn child_record(
+pub(crate) fn child_record(
     parent_canonical: &Path,
     home: &Path,
     raw_path: &str,
@@ -218,23 +193,6 @@ pub fn child_record(
         },
         entry,
     })
-}
-
-/// Records for every manifest entry. A malformed manifest is an error here;
-/// tolerant callers (`list`) catch it per-workspace.
-pub fn manifest_children(ctx: &Context, parent_canonical: &Path) -> WsResult<Vec<ChildEntry>> {
-    let mut out = Vec::new();
-    if let Some(data) = read_manifest(parent_canonical)? {
-        for e in &data.entries {
-            out.push(child_record(
-                parent_canonical,
-                &ctx.home,
-                &e.raw_path,
-                e.owned,
-            )?);
-        }
-    }
-    Ok(out)
 }
 
 /// Validate an owned child exactly as the legacy implementation did:
@@ -483,13 +441,17 @@ pub struct Snapshot {
     parent: PathBuf,
     content: Option<String>,
     entries: Vec<RawEntry>,
+    /// True when no manifest was read at all — a symlink node, whose
+    /// target's manifest must never be read through the alias.
+    uninspected: bool,
 }
 
 impl Snapshot {
-    /// Read + parse the manifest at `parent` as one step. A parse
-    /// failure surfaces as `invalid_manifest` here, once.
+    /// Read + parse the manifest at `parent` as one step. This is the
+    /// only parsed-read entry point; a parse failure surfaces as
+    /// `invalid_manifest` here, once.
     pub fn take(parent: &Path) -> WsResult<Self> {
-        let content = read_manifest_content(parent)?;
+        let content = read_content(parent)?;
         let entries = match &content {
             Some(text) => parse_manifest(text, &manifest_path(parent))?,
             None => Vec::new(),
@@ -498,31 +460,54 @@ impl Snapshot {
             parent: parent.to_path_buf(),
             content,
             entries,
+            uninspected: false,
         })
     }
 
-    /// Snapshot from an already-read manifest, for callers that loaded
-    /// `ManifestData` themselves and should not read twice.
-    pub fn from_data(parent: &Path, data: Option<ManifestData>) -> Self {
-        match data {
-            Some(d) => Self {
-                parent: parent.to_path_buf(),
-                content: Some(d.content),
-                entries: d.entries,
-            },
-            None => Self {
-                parent: parent.to_path_buf(),
-                content: None,
-                entries: Vec::new(),
-            },
+    /// A snapshot that deliberately read nothing: the node at
+    /// `parent` is a symlink, so its manifest stays uninspected.
+    pub fn uninspected(parent: &Path) -> Self {
+        Self {
+            parent: parent.to_path_buf(),
+            content: None,
+            entries: Vec::new(),
+            uninspected: true,
         }
+    }
+
+    pub fn is_uninspected(&self) -> bool {
+        self.uninspected
+    }
+
+    /// Freshly derived child records for this snapshot's
+    /// registrations, resolved against the snapshot's parent on
+    /// every call. Derivation is live filesystem state — the exact
+    /// bytes stay frozen in [`Snapshot::content`] for currency
+    /// checks, but a retargeted entry resolves to its new target
+    /// here. Callers that need current state (removal revalidation)
+    /// call this again instead of reusing an earlier result.
+    pub fn children(&self, ctx: &Context) -> WsResult<Vec<ChildEntry>> {
+        let mut out = Vec::new();
+        for e in &self.entries {
+            out.push(child_record(&self.parent, &ctx.home, &e.raw_path, e.owned)?);
+        }
+        Ok(out)
+    }
+
+    /// Whether this snapshot's manifest holds nothing but owned
+    /// `path`/`owned` registrations.
+    pub fn disposable(&self) -> bool {
+        self.content
+            .as_ref()
+            .map(|c| is_disposable(c))
+            .unwrap_or(false)
     }
 
     pub fn parent(&self) -> &Path {
         &self.parent
     }
 
-    pub fn content(&self) -> &Option<String> {
+    pub(crate) fn content(&self) -> &Option<String> {
         &self.content
     }
 
@@ -533,7 +518,7 @@ impl Snapshot {
     /// Whether the manifest on disk is still exactly these bytes. A
     /// read failure counts as changed — never silently current.
     pub fn is_current(&self) -> bool {
-        matches!(read_manifest_content(&self.parent), Ok(ref c) if c == &self.content)
+        matches!(read_content(&self.parent), Ok(ref c) if c == &self.content)
     }
 
     /// All registrations resolving to `target`.
@@ -604,7 +589,7 @@ pub fn update_manifest(
     let _ = guard;
     let _lock = crate::locking::manifest_lock(ctx, &manifest_path(parent_canonical))?;
     let path = manifest_path(parent_canonical);
-    let current = read_manifest_content(parent_canonical)?;
+    let current = read_content(parent_canonical)?;
     if current != *expected.content() {
         return Err(WsError::stale(format!(
             "manifest changed during update: {}; retry",
@@ -622,7 +607,7 @@ pub fn update_manifest(
     if rendered.trim().is_empty() {
         if current.is_some() {
             // Re-check right before unlinking.
-            if read_manifest_content(parent_canonical)? != current {
+            if read_content(parent_canonical)? != current {
                 return Err(WsError::stale(format!(
                     "manifest changed during update: {}; retry",
                     path.display()
@@ -646,7 +631,7 @@ pub fn update_manifest(
                 let _ = std::fs::set_permissions(&tmp, md.permissions());
             }
         }
-        if read_manifest_content(parent_canonical)? != current {
+        if read_content(parent_canonical)? != current {
             return Err(WsError::stale(format!(
                 "manifest changed during update: {}; retry",
                 path.display()
@@ -799,7 +784,7 @@ pub fn detach_registration(
 
 /// Whether a manifest holds nothing but owned `path`/`owned` registrations —
 /// the only shape allowed to ride along invisibly in a worktree removal.
-pub fn is_disposable(content: &str) -> bool {
+fn is_disposable(content: &str) -> bool {
     let doc: DocumentMut = match content.parse() {
         Ok(d) => d,
         Err(_) => return false,
@@ -981,13 +966,12 @@ mod tests {
         std::fs::write(parent.join(".ws.toml"), body).unwrap();
         let ctx = test_ctx(&parent);
         let guard = crate::locking::acquire_writer(&ctx).unwrap();
-        let snap = Snapshot::from_data(
-            &parent,
-            Some(ManifestData {
-                content: body.to_string(),
-                entries: Vec::new(),
-            }),
-        );
+        let snap = Snapshot {
+            parent: parent.clone(),
+            content: Some(body.to_string()),
+            entries: Vec::new(),
+            uninspected: false,
+        };
         assert!(snap.is_current());
         let err = detach_registration(&ctx, &guard, &snap, "a").unwrap_err();
         assert_eq!(err.code.as_str(), "invalid_manifest", "{}", err.message);
@@ -1028,5 +1012,60 @@ mod tests {
         assert!(assert_owned(&root, &parent, &parent, &non_owned).is_err());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn take_rejects_symlink_and_directory_manifests() {
+        let parent = temp_root("linkmanifest");
+        let real = parent.join("real.toml");
+        std::fs::write(&real, "[[children]]\npath = \"kid\"\n").unwrap();
+        std::os::unix::fs::symlink(&real, parent.join(".ws.toml")).unwrap();
+        let err = Snapshot::take(&parent).unwrap_err();
+        assert_eq!(err.code.as_str(), "invalid_manifest", "{}", err.message);
+
+        std::fs::remove_file(parent.join(".ws.toml")).unwrap();
+        std::fs::create_dir(parent.join(".ws.toml")).unwrap();
+        let err = Snapshot::take(&parent).unwrap_err();
+        assert_eq!(err.code.as_str(), "invalid_manifest", "{}", err.message);
+
+        // Absent is valid-empty and current.
+        std::fs::remove_dir(parent.join(".ws.toml")).unwrap();
+        let snap = Snapshot::take(&parent).unwrap();
+        assert!(snap.entries().is_empty());
+        assert!(snap.is_current());
+        let _ = std::fs::remove_dir_all(&parent);
+    }
+
+    #[test]
+    fn snapshot_children_derive_live_and_disposable_reads_snapshot() {
+        let parent = temp_root("liveresolve");
+        let kid = parent.join("kid");
+        std::fs::create_dir_all(&kid).unwrap();
+        std::fs::write(
+            parent.join(".ws.toml"),
+            "[[children]]\npath = \"kid\"\nowned = true\n",
+        )
+        .unwrap();
+        let ctx = test_ctx(&parent);
+        let snap = Snapshot::take(&parent).unwrap();
+        assert!(snap.disposable());
+        assert!(!snap.is_uninspected());
+        let children = snap.children(&ctx).unwrap();
+        assert_eq!(children.len(), 1);
+        assert_eq!(children[0].child.path, kid.to_string_lossy().into_owned());
+        assert!(!children[0].child.missing);
+
+        // A non-owned registration is not disposable.
+        std::fs::write(parent.join(".ws.toml"), "[[children]]\npath = \"kid\"\n").unwrap();
+        let snap = Snapshot::take(&parent).unwrap();
+        assert!(!snap.disposable());
+
+        // Uninspected snapshots carry no registrations or content.
+        let un = Snapshot::uninspected(&parent);
+        assert!(un.is_uninspected());
+        assert!(un.entries().is_empty());
+        assert!(un.children(&ctx).unwrap().is_empty());
+        assert!(!un.disposable());
+        let _ = std::fs::remove_dir_all(&parent);
     }
 }

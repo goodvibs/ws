@@ -125,23 +125,23 @@ fn cleanup_partial(
     if registered.iter().any(|w| w.path == target) {
         let own = reserved.iter().find(|r| r.path == target);
         let reg = registered.iter().find(|w| w.path == target).unwrap();
-        let branch_field = format!("branch refs/heads/{branch}");
+        let branch_ref = format!("refs/heads/{branch}");
         let own_matches = own
             .map(|o| o.id.is_some() && o.id == dir_id(target))
             .unwrap_or(false);
-        if !own_matches || !reg.fields.iter().any(|f| f == &branch_field) {
+        if !own_matches || reg.branch_ref.as_deref() != Some(branch_ref.as_str()) {
             return Err(WsError::io(format!(
                 "worktree identity changed; kept {} and branch ({branch})",
                 target.display()
             )));
         }
-        git::worktree_remove_cmd(ctx, main, target, true).map_err(WsError::git_failed)?;
+        git::remove_created_worktree(ctx, main, target, true).map_err(WsError::git_failed)?;
     }
     if let Some(oid) = created_oid {
         let reference = format!("refs/heads/{branch}");
         let in_use = git::worktree_list(ctx, main)?
             .iter()
-            .any(|w| w.fields.iter().any(|f| f == &format!("branch {reference}")));
+            .any(|w| w.branch_ref.as_deref() == Some(reference.as_str()));
         if in_use {
             return Err(WsError::io(format!("branch ({branch}) is in use; kept it")));
         }
