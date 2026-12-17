@@ -9,6 +9,7 @@
 //! `current_exe`, so the whole lifecycle is unit-testable without a
 //! Rex server or a real installation layout.
 
+use serde::Serialize;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use ws_commands::command_spec::suggest_from;
@@ -82,6 +83,12 @@ pub fn validate_force(action: RexAction, force: bool) -> WsResult<()> {
 pub enum RexOutcome {
     Setup {
         already_linked: bool,
+        /// Whether setup rewrote the module file this run (the
+        /// rendered bytes differed from the installed module).
+        /// Independent of `already_linked`: a correct link can
+        /// still carry a stale module, and a missing link can
+        /// point at an already-current module.
+        updated: bool,
         link: PathBuf,
         module: PathBuf,
         entry_file: PathBuf,
@@ -425,7 +432,8 @@ const ARTIFACT_BANNER_LINE: &str =
 /// How setup may treat the existing module file, and what status
 /// reports. `Current`/`Stale`/`Legacy` are intact or migratable
 /// (setup may overwrite); `Modified`/`Unknown` require `--force`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum ArtifactClass {
     /// v2, digest-verified, current template + protocol.
     Current,
@@ -454,7 +462,7 @@ impl ArtifactClass {
     }
 
     /// Setup may overwrite the file without `--force`.
-    fn overwritable(&self) -> bool {
+    pub(crate) fn overwritable(&self) -> bool {
         matches!(
             self,
             ArtifactClass::Current | ArtifactClass::Stale | ArtifactClass::Legacy
@@ -462,8 +470,18 @@ impl ArtifactClass {
     }
 }
 
+/// Whether `status` executes the bound helper's `probe`: only an
+/// executable helper bound by an intact artifact runs. Module
+/// read failures are errors before this gate is reached, so a
+/// `false` here always means "not probed by policy", never
+/// "probe failed" — the renderer keys its `not probed` /
+/// `unavailable` wording off this single predicate.
+pub(crate) fn probe_attempted(store_ok: bool, classification: ArtifactClass) -> bool {
+    store_ok && classification.overwritable()
+}
+
 /// What status learned about the installed module's provenance.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct ArtifactInfo {
     /// No recognized metadata header (pre-metadata installation).
     pub legacy: bool,
@@ -1088,7 +1106,8 @@ fn setup(
             .map_err(|e| WsError::io(format!("could not create {}: {e}", parent.display())))?;
     }
     let current = existing.unwrap_or_default();
-    if current != rendered {
+    let updated = current != rendered;
+    if updated {
         publish_file(module, rendered.as_bytes(), || {
             revalidate_dest(module, &module_snapshot)
         })?;
@@ -1110,6 +1129,7 @@ fn setup(
     }
     Ok(RexOutcome::Setup {
         already_linked: already,
+        updated,
         link: link_path.clone(),
         module: module.clone(),
         entry_file: entry_file.clone(),
@@ -1131,7 +1151,13 @@ fn status(ctx: &Context, resolved: &Resolved) -> WsResult<RexOutcome> {
             "module not linked to this installation (run ws rex setup)",
         ));
     }
-    let installed = std::fs::read_to_string(module).unwrap_or_default();
+    // A module that cannot be read (missing behind a correct
+    // link, unreadable, invalid UTF-8) is a failed inspection,
+    // never an invented empty module. The lenient template
+    // fallback below is only for verification against the
+    // shipped template.
+    let installed = std::fs::read_to_string(module)
+        .map_err(|e| WsError::io(format!("could not read {}: {e}", module.display())))?;
     let artifact = inspect_artifact(&installed, &template_source_lenient(ctx));
     let bindings = bound_paths_text(&installed);
     let ws_bin = bindings.get("PACKAGED_WS_BIN").cloned();
@@ -1149,7 +1175,7 @@ fn status(ctx: &Context, resolved: &Resolved) -> WsResult<RexOutcome> {
     // or recognized legacy). A modified or unrecognized module
     // never gets its helper run.
     let (helper_protocol, helper_coordinator) =
-        if store_ok && artifact.classification.overwritable() {
+        if probe_attempted(store_ok, artifact.classification) {
             match store_bin.as_deref().and_then(probe_helper) {
                 Some((protocol, coordinator)) => (Some(protocol), Some(coordinator)),
                 None => (None, None),
@@ -1615,15 +1641,30 @@ mod tests {
             outcome,
             RexOutcome::Setup {
                 already_linked: false,
+                updated: true,
                 ..
             }
         ));
-        // Second setup is a no-op link.
+        // Second setup is a no-op link and does not rewrite the module.
         let outcome = execute(&f.ctx, &f.paths, RexAction::Setup, None, false).unwrap();
         assert!(matches!(
             outcome,
             RexOutcome::Setup {
                 already_linked: true,
+                updated: false,
+                ..
+            }
+        ));
+        // A changed template makes the next setup rewrite the module
+        // even though the link is already correct.
+        let template_path = f.paths.exe_dir.as_ref().unwrap().join("ws.lua");
+        std::fs::write(&template_path, format!("{TEMPLATE}-- v2\n")).unwrap();
+        let outcome = execute(&f.ctx, &f.paths, RexAction::Setup, None, false).unwrap();
+        assert!(matches!(
+            outcome,
+            RexOutcome::Setup {
+                already_linked: true,
+                updated: true,
                 ..
             }
         ));

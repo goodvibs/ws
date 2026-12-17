@@ -392,6 +392,8 @@ fn rex_install_binary_lifecycle_and_overwrite_protection() {
             .env("XDG_DATA_HOME", &data_home)
             .env("XDG_CONFIG_HOME", &config_home)
             .env("WS_REX_HELPER", &stub)
+            .env_remove("REX_CONFIG")
+            .env_remove("WS_REX_LUA")
             .env_remove("XDG_STATE_HOME")
             .output()
             .unwrap()
@@ -513,6 +515,8 @@ fn rex_install_binary_lifecycle_and_overwrite_protection() {
             .env("XDG_DATA_HOME", &data_home)
             .env("XDG_CONFIG_HOME", &config_home)
             .env("WS_REX_HELPER", &stub)
+            .env_remove("REX_CONFIG")
+            .env_remove("WS_REX_LUA")
             .env_remove("XDG_STATE_HOME")
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
@@ -550,6 +554,101 @@ fn rex_install_binary_lifecycle_and_overwrite_protection() {
         .filter(|e| e.file_name().to_string_lossy().contains(".tmp"))
         .collect();
     assert!(debris.is_empty(), "staging debris left behind: {debris:?}");
+
+    // Doctor model: a successfully produced status report for a
+    // broken installation is result data (stdout, exit 0, empty
+    // stderr) in both modes. Remove the bound stub helper after
+    // setup so the artifact stays intact while the binding breaks.
+    std::fs::remove_file(&stub).unwrap();
+    let out = run_rex(&["rex", "status"]);
+    assert!(
+        out.status.success(),
+        "broken-binding status: {}",
+        stderr(&out)
+    );
+    assert!(stderr(&out).is_empty(), "stderr: {}", stderr(&out));
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(text.contains("unavailable"), "{text}");
+    assert!(text.contains("Artifact: current"), "{text}");
+    let out = run_rex(&["rex", "status", "--json"]);
+    assert!(
+        out.status.success(),
+        "broken-binding status --json: {}",
+        stderr(&out)
+    );
+    assert!(stderr(&out).is_empty());
+    let status = stdout_json(&out);
+    assert_eq!(status["artifact"]["classification"], "current");
+    assert_eq!(status["ws_ok"], true);
+    assert_eq!(status["store_ok"], false);
+    let obj = status.as_object().unwrap();
+    assert!(obj.contains_key("helper_protocol"), "{status}");
+    assert!(obj.contains_key("helper_coordinator"), "{status}");
+    assert_eq!(status["helper_protocol"], serde_json::Value::Null);
+
+    // Restore the stub helper (same script as the fixture head).
+    std::fs::write(
+        &stub,
+        format!(
+            "#!/bin/sh\necho probe >> {}\ncat >/dev/null\n\
+             printf '{{\"protocol\":3,\"capabilities\":\
+             [\"revision_bound_prepare\",\"generation_settlement\"]}}\\n'\n",
+            stub_log.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Failed inspections stay errors: module missing behind an
+    // otherwise correct symlink, and invalid UTF-8 module bytes.
+    std::fs::remove_file(&module).unwrap();
+    let out = run_rex(&["rex", "status", "--json"]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(
+        out.stdout.is_empty(),
+        "stdout: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let diag: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(diag["code"], "io", "{diag}");
+    std::fs::write(&module, [0xff, 0xfe]).unwrap();
+    let out = run_rex(&["rex", "status", "--json"]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(out.stdout.is_empty());
+    let diag: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(diag["code"], "io", "{diag}");
+
+    // Setup JSON surfaces the rediscovered already_linked/updated
+    // facts (fresh vs rerun differ only there); unlink JSON gains
+    // entry_file in both cases.
+    std::fs::remove_file(&module).unwrap();
+    std::fs::remove_file(&link).unwrap();
+    let out = run_rex(&["rex", "setup", "--json"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let setup = stdout_json(&out);
+    assert_eq!(setup["already_linked"], false, "{setup}");
+    assert_eq!(setup["updated"], true, "{setup}");
+    let out = run_rex(&["rex", "setup", "--json"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let setup = stdout_json(&out);
+    assert_eq!(setup["already_linked"], true, "{setup}");
+    assert_eq!(setup["updated"], false, "{setup}");
+    let out = run_rex(&["rex", "unlink", "--json"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let unlink = stdout_json(&out);
+    assert_eq!(unlink["removed"], true, "{unlink}");
+    assert!(
+        unlink.as_object().unwrap().contains_key("entry_file"),
+        "{unlink}"
+    );
+    let out = run_rex(&["rex", "unlink", "--json"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let unlink = stdout_json(&out);
+    assert_eq!(unlink["removed"], false, "{unlink}");
+    assert!(
+        unlink.as_object().unwrap().contains_key("entry_file"),
+        "{unlink}"
+    );
 }
 
 #[test]

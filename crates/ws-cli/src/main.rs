@@ -253,6 +253,64 @@ fn render(outcome: &Outcome, json: bool) {
     }
 }
 
+/// The single JSON projection for a successful `ws rex` outcome:
+/// one `"status":"ok"` envelope per variant, artifact details via
+/// the derived `Serialize` on `ArtifactInfo`. Human rendering
+/// projects from the same typed outcome in `format::rex`.
+fn rex_json(outcome: &rex_install::RexOutcome) -> serde_json::Value {
+    use rex_install::RexOutcome;
+    match outcome {
+        RexOutcome::Setup {
+            already_linked,
+            updated,
+            link,
+            module,
+            entry_file,
+        } => serde_json::json!({
+            "status": "ok",
+            "already_linked": already_linked,
+            "updated": updated,
+            "link": link.to_string_lossy(),
+            "module": module.to_string_lossy(),
+            "entry_file": entry_file.to_string_lossy(),
+        }),
+        RexOutcome::Status {
+            link,
+            module,
+            entry_file,
+            ws_bin,
+            store_bin,
+            ws_ok,
+            store_ok,
+            artifact,
+            helper_protocol,
+            helper_coordinator,
+        } => serde_json::json!({
+            "status": "ok",
+            "link": link.to_string_lossy(),
+            "module": module.to_string_lossy(),
+            "entry_file": entry_file.to_string_lossy(),
+            "ws_bin": ws_bin,
+            "store_bin": store_bin,
+            "ws_ok": ws_ok,
+            "store_ok": store_ok,
+            "artifact": serde_json::to_value(artifact).unwrap_or(serde_json::Value::Null),
+            "helper_protocol": helper_protocol,
+            "helper_coordinator": helper_coordinator,
+        }),
+        RexOutcome::Unlink {
+            removed,
+            link,
+            entry_file,
+        } => serde_json::json!({
+            "status": "ok",
+            "link": link.to_string_lossy(),
+            "removed": removed,
+            "entry_file": entry_file.to_string_lossy(),
+        }),
+    }
+}
+
 /// `ws rex setup|status|unlink`: the lifecycle lives in
 /// `rex_install`; this binary owns argv, machine locations
 /// (threaded via `InstallPaths` — the installer never calls
@@ -283,83 +341,15 @@ fn rex_run(
     };
     let outcome =
         rex_install::execute(ctx, &paths, action, p.get("config"), p.has("force")).map_err(err)?;
-    use rex_install::RexOutcome;
-    match &outcome {
-        RexOutcome::Setup {
-            already_linked: _,
-            link,
-            module,
-            entry_file,
-        } => {
-            if json {
-                print_json(&serde_json::json!({
-                    "status": "ok",
-                    "link": link.to_string_lossy(),
-                    "module": module.to_string_lossy(),
-                    "entry_file": entry_file.to_string_lossy(),
-                }));
-            } else {
-                println!("{}", format::rex(&outcome));
-            }
-        }
-        RexOutcome::Status {
-            link,
-            module,
-            entry_file,
-            ws_bin,
-            store_bin,
-            ws_ok,
-            store_ok,
-            artifact,
-            helper_protocol,
-            helper_coordinator,
-        } => {
-            if json {
-                print_json(&serde_json::json!({
-                    "status": "ok",
-                    "link": link.to_string_lossy(),
-                    "module": module.to_string_lossy(),
-                    "entry_file": entry_file.to_string_lossy(),
-                    "ws_bin": ws_bin,
-                    "store_bin": store_bin,
-                    "ws_ok": ws_ok,
-                    "store_ok": store_ok,
-                    "artifact": {
-                        "legacy": artifact.legacy,
-                        "format": artifact.format,
-                        "protocol": artifact.protocol,
-                        "template_sha256": artifact.template_sha256,
-                        "intact": artifact.intact,
-                        "current": artifact.current,
-                        "classification": artifact.classification.as_str(),
-                    },
-                    "helper_protocol": helper_protocol,
-                    "helper_coordinator": helper_coordinator,
-                }));
-            } else {
-                println!("{}", format::rex(&outcome));
-            }
-            if !ws_ok || !store_ok {
-                return Err(err(WsError::io(
-                    "module bindings point at missing executables (run ws rex setup)",
-                )));
-            }
-        }
-        RexOutcome::Unlink {
-            removed,
-            link,
-            entry_file: _,
-        } => {
-            if json {
-                print_json(&serde_json::json!({
-                    "status": "ok",
-                    "link": link.to_string_lossy(),
-                    "removed": removed,
-                }));
-            } else {
-                println!("{}", format::rex(&outcome));
-            }
-        }
+    // `execute` returning Ok means inspection/setup succeeded and
+    // the outcome is the result (stdout, exit 0) — including a
+    // status report describing broken bindings, whose health is
+    // in the payload. Only `execute` errors (cannot inspect)
+    // take the diagnostic path in `main`.
+    if json {
+        print_json(&rex_json(&outcome));
+    } else {
+        println!("{}", format::rex(&outcome));
     }
     Ok(0)
 }

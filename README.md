@@ -88,7 +88,7 @@ Use `.worktreeinclude` in the source repo to copy local files such as ignored do
 
 ## Rex integration (optional)
 
-With Rex installed, `ws rex setup` links the adapter module beside your Rex entry file (it never edits the entry file itself; add `require("ws_rex").setup()` there). `ws rex status` and `ws rex unlink` manage the link. Sessions are keyed by workspace address: picking a workspace focuses its existing session exactly as left; first open starts one shell at the workspace root (custom layouts run only at creation). Removing a workspace through Rex keeps its terminals open and forgets only the associations for confirmed deletions; closing sessions is always explicit by exact ID. Plain `ws rm` never touches Rex state.
+With Rex installed, `ws rex setup` links the adapter module beside your Rex entry file (it never edits the entry file itself; add `require("ws_rex").setup()` there). `ws rex status` and `ws rex unlink` manage the link. `ws rex status` always prints its report and exits 0 when inspection succeeds, even if bindings are broken — check health in the payload (`ws rex status --json | jq -e '.ws_ok and .store_ok'`), not the exit code. Sessions are keyed by workspace address: picking a workspace focuses its existing session exactly as left; first open starts one shell at the workspace root (custom layouts run only at creation). Removing a workspace through Rex keeps its terminals open and forgets only the associations for confirmed deletions; closing sessions is always explicit by exact ID. Plain `ws rm` never touches Rex state.
 
 ## Upgrading from the Nushell implementation
 

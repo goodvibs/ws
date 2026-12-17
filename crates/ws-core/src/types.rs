@@ -498,8 +498,10 @@ mod tests {
     }
 
     /// The serde JSON key order (struct declaration order) is the
-    /// contract the CLI field table and the Nushell record rendering
-    /// iterate (each pins this same literal list independently).
+    /// contract the Nushell record rendering iterates (pinned there
+    /// independently). The CLI detail renderer destructures the
+    /// struct without `..`, so new fields fail compilation there
+    /// rather than via this list.
     /// Compares positions in the serialized string, not a decoded map.
     #[test]
     fn workspace_json_key_order_pinned() {

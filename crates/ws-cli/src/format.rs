@@ -6,101 +6,7 @@ use nu_bridge::CmdFlag;
 use ws_commands::command_spec::{tree_children, tree_node, CommandNode, CommandSpec, COMMAND_TREE};
 use ws_commands::Outcome;
 use ws_core::error::WsError;
-use ws_core::types::{Child, ChildRmOutcome, Preview, RemovalOutcome, Timestamp, Workspace};
-
-/// One displayable value of a [`Workspace`], erased for table-driven
-/// rendering: the CLI record loop iterates [`WorkspaceField::ALL`]
-/// instead of hand-maintaining the field list. (Presentation lives
-/// in the CLI: core keeps only the serde shape and
-/// `TIMESTAMP_SER_NAME`; Nushell renders through generic serde.)
-pub enum FieldValue {
-    Text(String),
-    DateTime(Option<Timestamp>),
-    Children(Option<Vec<Child>>),
-    Nothing,
-}
-
-/// One displayable field of a [`Workspace`]: the closed identity set
-/// the CLI table renders from. The enum is the identity; [`as_str`]
-/// is the single spelling source for record keys and display labels
-/// (like `Kind`, the string form is a serialization edge only).
-/// There is deliberately no parallel getter registry: [`workspace_field_value`]
-/// matches exhaustively on the variant, so a field's identity and
-/// its value accessor cannot drift apart.
-///
-/// [`as_str`]: WorkspaceField::as_str
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WorkspaceField {
-    Name,
-    Entry,
-    Path,
-    Group,
-    Kind,
-    Modified,
-    Children,
-    ManifestError,
-}
-
-impl WorkspaceField {
-    /// Every field, in display/serialization order — the canonical
-    /// iteration list the CLI renders from. A new variant does not
-    /// force inclusion here; the pinning tests guard the order
-    /// against the `Workspace` serde shape.
-    pub const ALL: [WorkspaceField; 8] = [
-        WorkspaceField::Name,
-        WorkspaceField::Entry,
-        WorkspaceField::Path,
-        WorkspaceField::Group,
-        WorkspaceField::Kind,
-        WorkspaceField::Modified,
-        WorkspaceField::Children,
-        WorkspaceField::ManifestError,
-    ];
-
-    /// The stable wire/display spelling.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            WorkspaceField::Name => "name",
-            WorkspaceField::Entry => "entry",
-            WorkspaceField::Path => "path",
-            WorkspaceField::Group => "group",
-            WorkspaceField::Kind => "kind",
-            WorkspaceField::Modified => "modified",
-            WorkspaceField::Children => "children",
-            WorkspaceField::ManifestError => "manifest_error",
-        }
-    }
-}
-
-impl std::fmt::Display for WorkspaceField {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-/// Display value of one field of `rec`. Exhaustive by
-/// construction: every [`WorkspaceField`] variant maps to its
-/// value here, with `None` optionals (`group`, `manifest_error`)
-/// rendering as `Nothing`. A free function because inherent impls
-/// cannot live outside the defining crate.
-pub fn workspace_field_value(rec: &Workspace, field: WorkspaceField) -> FieldValue {
-    match field {
-        WorkspaceField::Name => FieldValue::Text(rec.name.clone()),
-        WorkspaceField::Entry => FieldValue::Text(rec.entry.clone()),
-        WorkspaceField::Path => FieldValue::Text(rec.path.clone()),
-        WorkspaceField::Group => rec
-            .group
-            .clone()
-            .map_or(FieldValue::Nothing, FieldValue::Text),
-        WorkspaceField::Kind => FieldValue::Text(rec.kind.as_str().to_string()),
-        WorkspaceField::Modified => FieldValue::DateTime(rec.modified),
-        WorkspaceField::Children => FieldValue::Children(rec.children.clone()),
-        WorkspaceField::ManifestError => rec
-            .manifest_error
-            .clone()
-            .map_or(FieldValue::Nothing, FieldValue::Text),
-    }
-}
+use ws_core::types::{ChildRmOutcome, Preview, RemovalOutcome, Workspace};
 
 /// Aligned column table: widths sized to the widest cell (header
 /// included), two-space gutters, last column unpadded.
@@ -160,18 +66,6 @@ pub fn section(title: &str, body: &str) -> String {
     format!("{title}:\n{indented}")
 }
 
-/// Numbered steps, each with indented command lines.
-pub fn steps(steps: &[(&str, &[&str])]) -> String {
-    let mut lines: Vec<String> = Vec::new();
-    for (i, (head, cmds)) in steps.iter().enumerate() {
-        lines.push(format!("  {}. {}", i + 1, head));
-        for cmd in *cmds {
-            lines.push(format!("       {cmd}"));
-        }
-    }
-    lines.join("\n")
-}
-
 /// One diagnostic: `error: <message>` plus an optional hint line.
 pub fn error(e: &WsError, hint: Option<&str>) -> String {
     let mut out = format!("error: {}", e.message);
@@ -201,82 +95,76 @@ fn preview(p: &Preview) -> String {
 pub fn outcome(outcome: &Outcome) -> String {
     match outcome {
         Outcome::Workspaces(rows) => {
-            // Column choice is CLI presentation; cell values come
-            // from the single field table below.
-            let cell =
-                |r: &ws_core::types::Workspace, field: WorkspaceField| match workspace_field_value(
-                    r, field,
-                ) {
-                    FieldValue::Text(s) => s,
-                    _ => "-".to_string(),
-                };
+            // Column choice is CLI presentation.
             let cells: Vec<Vec<String>> = rows
                 .iter()
                 .map(|r| {
                     vec![
-                        cell(r, WorkspaceField::Name),
-                        cell(r, WorkspaceField::Group),
-                        cell(r, WorkspaceField::Kind),
-                        cell(r, WorkspaceField::Path),
+                        r.name.clone(),
+                        r.group.clone().unwrap_or_else(|| "-".to_string()),
+                        r.kind.as_str().to_string(),
+                        r.path.clone(),
                     ]
                 })
                 .collect();
             table(&["NAME", "GROUP", "KIND", "PATH"], &cells)
         }
         Outcome::Workspace(rec) => {
-            let manifest_error = workspace_field_value(rec, WorkspaceField::ManifestError);
-            let mut chunks: Vec<String> = Vec::new();
-            let mut flat: Vec<(&'static str, String)> = Vec::new();
-            for f in WorkspaceField::ALL {
-                match workspace_field_value(rec, f) {
-                    FieldValue::Text(s) => {
-                        if f != WorkspaceField::ManifestError {
-                            flat.push((f.as_str(), s));
-                        }
-                    }
-                    FieldValue::Nothing => {
-                        if f == WorkspaceField::Group {
-                            flat.push((f.as_str(), "-".to_string()));
-                        }
-                    }
-                    FieldValue::DateTime(Some(m)) => {
-                        flat.push((f.as_str(), m.to_rfc3339()));
-                    }
-                    FieldValue::DateTime(None) => {}
-                    FieldValue::Children(Some(children)) => {
-                        if children.is_empty() {
-                            flat.push((f.as_str(), "(none)".to_string()));
-                        } else {
-                            if !flat.is_empty() {
-                                chunks.push(fields(&flat));
-                                flat.clear();
-                            }
-                            let lines: Vec<String> = children
-                                .iter()
-                                .map(|c| {
-                                    format!(
-                                        "- {} ({}{}) {}",
-                                        c.name,
-                                        c.kind,
-                                        if c.owned { ", owned" } else { "" },
-                                        c.path
-                                    )
-                                })
-                                .collect();
-                            chunks.push(section(f.as_str(), &items(&lines)));
-                        }
-                    }
-                    // Malformed manifest: the diagnostic rides in
-                    // place of the children block.
-                    FieldValue::Children(None) => {
-                        if let FieldValue::Text(e) = &manifest_error {
-                            flat.push((WorkspaceField::ManifestError.as_str(), e.clone()));
-                        }
-                    }
-                }
+            // Destructured without `..`: a new `Workspace` field
+            // fails compilation here until it is rendered.
+            let Workspace {
+                name,
+                entry,
+                path,
+                group,
+                kind,
+                modified,
+                children,
+                manifest_error,
+            } = rec;
+            let mut flat: Vec<(&'static str, String)> = vec![
+                ("name", name.clone()),
+                ("entry", entry.clone()),
+                ("path", path.clone()),
+                ("group", group.clone().unwrap_or_else(|| "-".to_string())),
+                ("kind", kind.as_str().to_string()),
+            ];
+            if let Some(m) = modified {
+                flat.push(("modified", m.to_rfc3339()));
             }
-            if !flat.is_empty() {
-                chunks.push(fields(&flat));
+            // Malformed manifest (`children: None`): the diagnostic
+            // rides in place of the children block. When children
+            // are present, `manifest_error` stays hidden.
+            let children_section = match children {
+                Some(list) if list.is_empty() => {
+                    flat.push(("children", "(none)".to_string()));
+                    None
+                }
+                Some(list) => {
+                    let lines: Vec<String> = list
+                        .iter()
+                        .map(|c| {
+                            format!(
+                                "- {} ({}{}) {}",
+                                c.name,
+                                c.kind,
+                                if c.owned { ", owned" } else { "" },
+                                c.path
+                            )
+                        })
+                        .collect();
+                    Some(section("children", &items(&lines)))
+                }
+                None => {
+                    if let Some(e) = manifest_error {
+                        flat.push(("manifest_error", e.clone()));
+                    }
+                    None
+                }
+            };
+            let mut chunks = vec![fields(&flat)];
+            if let Some(section_text) = children_section {
+                chunks.push(section_text);
             }
             chunks.join("\n")
         }
@@ -354,33 +242,57 @@ pub fn outcome(outcome: &Outcome) -> String {
     }
 }
 
+/// Quote a path for copy-paste into a shell command line: bare
+/// when it consists only of unremarkable path characters,
+/// single-quoted otherwise.
+fn shell_quote(path: &str) -> String {
+    let bare = !path.is_empty()
+        && path
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/'));
+    if bare {
+        path.to_string()
+    } else {
+        format!("'{}'", path.replace('\'', "'\\''"))
+    }
+}
+
 /// Human text for one `ws rex` lifecycle outcome.
 pub fn rex(outcome: &crate::rex_install::RexOutcome) -> String {
-    use crate::rex_install::RexOutcome;
+    use crate::rex_install::{probe_attempted, ArtifactClass, RexOutcome};
     match outcome {
         RexOutcome::Setup {
             already_linked,
+            updated,
             link,
             module,
             entry_file,
         } => {
-            let head = if *already_linked {
-                format!("Already linked: {} -> {}", link.display(), module.display())
+            let head = if !already_linked {
+                "Rex module linked."
+            } else if *updated {
+                "Rex module updated."
             } else {
-                format!("Linked: {} -> {}", link.display(), module.display())
+                "Rex module already linked."
             };
-            let add_line = format!("Add this line to {}:", entry_file.display());
-            format!(
-                "{head}\n\nNext steps (ws rex setup does not modify {}):\n{}",
-                entry_file.display(),
-                steps(&[
-                    (add_line.as_str(), &["require(\"ws_rex\").setup()"][..]),
-                    (
-                        "Verify and reload Rex:",
-                        &["rex config check", "rex config reload"][..],
-                    ),
+            let mut out = format!(
+                "{head}\n\n{}",
+                fields(&[
+                    ("Link", link.display().to_string()),
+                    ("Module", module.display().to_string()),
+                    ("Config", entry_file.display().to_string()),
                 ])
-            )
+            );
+            if !already_linked {
+                out.push_str(
+                    "\n\nNext steps:\n  1. Add this line to the config file (not modified by ws):\n     require(\"ws_rex\").setup()\n  2. Check and reload Rex:\n     rex config check\n     rex config reload",
+                );
+            } else {
+                out.push_str(
+                    "\n\nEnsure the config contains require(\"ws_rex\").setup().\nIf needed, run rex config check and rex config reload.",
+                );
+            }
+            out
         }
         RexOutcome::Status {
             link,
@@ -388,57 +300,97 @@ pub fn rex(outcome: &crate::rex_install::RexOutcome) -> String {
             entry_file,
             ws_bin,
             store_bin,
+            ws_ok,
+            store_ok,
             artifact,
             helper_protocol,
             helper_coordinator,
-            ..
         } => {
-            let mut rows = vec![
-                ("Module source", module.display().to_string()),
-                ("Rex entry file", entry_file.display().to_string()),
-                (
-                    "Module link",
-                    format!("{} -> {}", link.display(), module.display()),
+            let binding = |bin: &Option<String>, ok: bool| match bin {
+                None => "not configured".to_string(),
+                Some(p) => format!("{}  {p}", if ok { "ok" } else { "unavailable" }),
+            };
+            let (protocol, coordinator) = match helper_protocol {
+                Some(p) => (
+                    p.to_string(),
+                    match helper_coordinator {
+                        Some(true) => "supported".to_string(),
+                        Some(false) => "not supported".to_string(),
+                        None => "unknown".to_string(),
+                    },
                 ),
-                (
-                    "WS_BIN",
-                    ws_bin.as_deref().unwrap_or("not configured").to_string(),
+                None if probe_attempted(*store_ok, artifact.classification) => {
+                    ("unavailable".to_string(), "unknown".to_string())
+                }
+                None => ("not probed".to_string(), "not probed".to_string()),
+            };
+            let mut chunks = vec![
+                "Rex module linked.".to_string(),
+                fields(&[
+                    ("Artifact", artifact.classification.as_str().to_string()),
+                    ("Link", link.display().to_string()),
+                    ("Module", module.display().to_string()),
+                    ("Config", entry_file.display().to_string()),
+                ]),
+                section(
+                    "Bindings",
+                    &fields(&[
+                        ("ws", binding(ws_bin, *ws_ok)),
+                        ("ws-rex-helper", binding(store_bin, *store_ok)),
+                    ]),
                 ),
-                (
-                    "STORE_BIN",
-                    store_bin.as_deref().unwrap_or("not configured").to_string(),
+                section(
+                    "Helper",
+                    &fields(&[("Protocol", protocol), ("Coordinator", coordinator)]),
                 ),
             ];
-            if let Some(p) = helper_protocol {
-                rows.push(("Helper protocol", p.to_string()));
+            let config_arg = shell_quote(&entry_file.display().to_string());
+            let bindings_broken = !ws_ok || !store_ok;
+            let hint = match artifact.classification {
+                ArtifactClass::Modified | ArtifactClass::Unknown => {
+                    let what = if artifact.classification == ArtifactClass::Modified {
+                        "locally modified module"
+                    } else {
+                        "unrecognized module file"
+                    };
+                    if bindings_broken {
+                        format!(
+                            "hint: run `ws rex setup --force --config {config_arg}` to replace the {what} and restore the bindings."
+                        )
+                    } else {
+                        format!(
+                            "hint: run `ws rex setup --force --config {config_arg}` to replace the {what}."
+                        )
+                    }
+                }
+                ArtifactClass::Legacy | ArtifactClass::Stale => {
+                    let action = if artifact.classification == ArtifactClass::Legacy {
+                        "to migrate the legacy installation"
+                    } else {
+                        "to update the stale template"
+                    };
+                    if bindings_broken {
+                        format!(
+                            "hint: run `ws rex setup --config {config_arg}` {action} and restore the bindings."
+                        )
+                    } else {
+                        format!("hint: run `ws rex setup --config {config_arg}` {action}.")
+                    }
+                }
+                ArtifactClass::Current => {
+                    if bindings_broken {
+                        format!(
+                            "hint: run `ws rex setup --config {config_arg}` to restore the missing bindings."
+                        )
+                    } else {
+                        String::new()
+                    }
+                }
+            };
+            if !hint.is_empty() {
+                chunks.push(hint);
             }
-            if let Some(c) = helper_coordinator {
-                rows.push((
-                    "Helper coordinator",
-                    if *c { "supported" } else { "not supported" }.to_string(),
-                ));
-            }
-            use crate::rex_install::ArtifactClass;
-            match artifact.classification {
-                ArtifactClass::Legacy => rows.push((
-                    "Artifact",
-                    "legacy installation; run `ws rex setup` to migrate".to_string(),
-                )),
-                ArtifactClass::Modified => rows.push((
-                    "Artifact",
-                    "locally modified; run `ws rex setup --force` to overwrite".to_string(),
-                )),
-                ArtifactClass::Unknown => rows.push((
-                    "Artifact",
-                    "unrecognized module file; run `ws rex setup --force` to replace".to_string(),
-                )),
-                ArtifactClass::Stale => rows.push((
-                    "Artifact",
-                    "stale template; run `ws rex setup` to update".to_string(),
-                )),
-                ArtifactClass::Current => {}
-            }
-            fields(&rows)
+            chunks.join("\n\n")
         }
         RexOutcome::Unlink {
             removed,
@@ -447,12 +399,17 @@ pub fn rex(outcome: &crate::rex_install::RexOutcome) -> String {
         } => {
             if *removed {
                 format!(
-                    "Removed symlink: {}\nNote: remove any require(\"ws_rex\") calls from {} manually.",
-                    link.display(),
-                    entry_file.display()
+                    "Rex module unlinked.\n\n{}\n\nNext step:\n  Remove any require(\"ws_rex\") calls from the config file.",
+                    fields(&[
+                        ("Link", link.display().to_string()),
+                        ("Config", entry_file.display().to_string()),
+                    ])
                 )
             } else {
-                format!("No symlink at {}", link.display())
+                format!(
+                    "Rex module already unlinked.\n\n{}",
+                    fields(&[("Link", link.display().to_string())])
+                )
             }
         }
     }
@@ -621,6 +578,7 @@ pub fn help_for_path(path: &[&str]) -> Option<String> {
 mod tests {
     use super::*;
     use ws_commands::command_spec::COMMANDS;
+    use ws_core::types::{Child, Timestamp};
 
     #[test]
     fn usage_matches_golden() {
@@ -805,94 +763,270 @@ USAGE:
         }
     }
 
-    /// `ALL` order and spellings are the display contract this
-    /// module iterates; `Display` must agree with `as_str()`. The
-    /// spellings are pinned against the core `Workspace` serde
-    /// shape (core's own key-order test pins the same list).
-    #[test]
-    fn workspace_field_all_spellings_order_and_display_pinned() {
-        assert_eq!(
-            WorkspaceField::ALL,
-            [
-                WorkspaceField::Name,
-                WorkspaceField::Entry,
-                WorkspaceField::Path,
-                WorkspaceField::Group,
-                WorkspaceField::Kind,
-                WorkspaceField::Modified,
-                WorkspaceField::Children,
-                WorkspaceField::ManifestError,
-            ]
-        );
-        let spellings: Vec<&str> = WorkspaceField::ALL.iter().map(|f| f.as_str()).collect();
-        assert_eq!(
-            spellings,
-            [
-                "name",
-                "entry",
-                "path",
-                "group",
-                "kind",
-                "modified",
-                "children",
-                "manifest_error"
-            ]
-        );
-        for field in WorkspaceField::ALL {
-            assert_eq!(field.to_string(), field.as_str());
+    fn rex_path(suffix: &str) -> std::path::PathBuf {
+        std::path::PathBuf::from(format!("/tmp/demo/{suffix}"))
+    }
+
+    fn rex_artifact(
+        classification: crate::rex_install::ArtifactClass,
+    ) -> crate::rex_install::ArtifactInfo {
+        use crate::rex_install::ArtifactClass;
+        crate::rex_install::ArtifactInfo {
+            legacy: classification == ArtifactClass::Legacy,
+            format: Some(2),
+            protocol: Some(3),
+            template_sha256: Some("0e16".to_string()),
+            intact: classification != ArtifactClass::Modified,
+            current: classification == ArtifactClass::Current,
+            classification,
         }
     }
 
-    /// Every variant maps to its own value of the fixture workspace
-    /// (distinguishable per field, so a swapped match arm fails).
+    #[allow(clippy::too_many_arguments)]
+    fn rex_status(
+        classification: crate::rex_install::ArtifactClass,
+        ws_bin: Option<String>,
+        store_bin: Option<String>,
+        ws_ok: bool,
+        store_ok: bool,
+        helper_protocol: Option<i64>,
+        helper_coordinator: Option<bool>,
+    ) -> crate::rex_install::RexOutcome {
+        crate::rex_install::RexOutcome::Status {
+            link: rex_path("cfg/rex/ws_rex.lua"),
+            module: rex_path("data/ws/rex/ws.lua"),
+            entry_file: rex_path("cfg/rex/init.lua"),
+            ws_bin,
+            store_bin,
+            ws_ok,
+            store_ok,
+            artifact: rex_artifact(classification),
+            helper_protocol,
+            helper_coordinator,
+        }
+    }
+
     #[test]
-    fn workspace_field_values_cover_every_variant() {
-        let w = demo_workspace();
-        assert!(matches!(
-            workspace_field_value(&w, WorkspaceField::Name),
-            FieldValue::Text(ref s) if s == "demo-name"
-        ));
-        assert!(matches!(
-            workspace_field_value(&w, WorkspaceField::Entry),
-            FieldValue::Text(ref s) if s == "/entry/demo"
-        ));
-        assert!(matches!(
-            workspace_field_value(&w, WorkspaceField::Path),
-            FieldValue::Text(ref s) if s == "/tmp/demo"
-        ));
-        assert!(matches!(
-            workspace_field_value(&w, WorkspaceField::Group),
-            FieldValue::Text(ref s) if s == "work"
-        ));
-        assert!(matches!(
-            workspace_field_value(&w, WorkspaceField::Kind),
-            FieldValue::Text(ref s) if s == "repo"
-        ));
-        assert!(matches!(
-            workspace_field_value(&w, WorkspaceField::Modified),
-            FieldValue::DateTime(Some(dt)) if dt.0 == time::OffsetDateTime::UNIX_EPOCH
-        ));
-        assert!(matches!(
-            workspace_field_value(&w, WorkspaceField::Children),
-            FieldValue::Children(Some(ref list)) if list.len() == 1 && list[0].name == "kid"
-        ));
-        assert!(matches!(
-            workspace_field_value(&w, WorkspaceField::ManifestError),
-            FieldValue::Text(ref s) if s == "bad manifest"
-        ));
-        // Absent optionals render as Nothing, per variant.
-        let bare = Workspace {
-            group: None,
-            manifest_error: None,
-            ..demo_workspace()
+    fn rex_setup_goldens() {
+        use crate::rex_install::RexOutcome;
+        let fields_text = "Link  : /tmp/demo/cfg/rex/ws_rex.lua\nModule: /tmp/demo/data/ws/rex/ws.lua\nConfig: /tmp/demo/cfg/rex/init.lua";
+        let setup = |already_linked: bool, updated: bool| RexOutcome::Setup {
+            already_linked,
+            updated,
+            link: rex_path("cfg/rex/ws_rex.lua"),
+            module: rex_path("data/ws/rex/ws.lua"),
+            entry_file: rex_path("cfg/rex/init.lua"),
         };
-        assert!(matches!(
-            workspace_field_value(&bare, WorkspaceField::Group),
-            FieldValue::Nothing
-        ));
-        assert!(matches!(
-            workspace_field_value(&bare, WorkspaceField::ManifestError),
-            FieldValue::Nothing
-        ));
+        let linked = format!(
+            "Rex module linked.\n\n{fields_text}\n\nNext steps:\n  1. Add this line to the config file (not modified by ws):\n     require(\"ws_rex\").setup()\n  2. Check and reload Rex:\n     rex config check\n     rex config reload"
+        );
+        // Fresh link (module written) and re-link of an already
+        // current module render identically: both are first links
+        // from the user's point of view.
+        assert_eq!(super::rex(&setup(false, true)), linked);
+        assert_eq!(super::rex(&setup(false, false)), linked);
+        let ensure = "Ensure the config contains require(\"ws_rex\").setup().\nIf needed, run rex config check and rex config reload.";
+        assert_eq!(
+            super::rex(&setup(true, false)),
+            format!("Rex module already linked.\n\n{fields_text}\n\n{ensure}")
+        );
+        assert_eq!(
+            super::rex(&setup(true, true)),
+            format!("Rex module updated.\n\n{fields_text}\n\n{ensure}")
+        );
+    }
+
+    #[test]
+    fn rex_status_goldens() {
+        use crate::rex_install::ArtifactClass;
+        let (link, module, entry) = (
+            "/tmp/demo/cfg/rex/ws_rex.lua",
+            "/tmp/demo/data/ws/rex/ws.lua",
+            "/tmp/demo/cfg/rex/init.lua",
+        );
+        let (ws, store) = ("/tmp/demo/bin/ws", "/tmp/demo/bin/ws-rex-helper");
+        let top = |word: &str| {
+            format!(
+                "Rex module linked.\n\nArtifact: {word}\nLink    : {link}\nModule  : {module}\nConfig  : {entry}"
+            )
+        };
+        let bindings_ok =
+            format!("Bindings:\n  ws           : ok  {ws}\n  ws-rex-helper: ok  {store}");
+        // Healthy: probed helper, no remediation.
+        assert_eq!(
+            super::rex(&rex_status(
+                ArtifactClass::Current,
+                Some(ws.to_string()),
+                Some(store.to_string()),
+                true,
+                true,
+                Some(3),
+                Some(true),
+            )),
+            format!(
+                "{}\n\n{bindings_ok}\n\nHelper:\n  Protocol   : 3\n  Coordinator: supported",
+                top("current")
+            )
+        );
+        // Broken helper binding: report stays on the success path;
+        // the probe was never attempted (helper not executable).
+        assert_eq!(
+            super::rex(&rex_status(
+                ArtifactClass::Current,
+                Some(ws.to_string()),
+                Some(store.to_string()),
+                true,
+                false,
+                None,
+                None,
+            )),
+            format!(
+                "{}\n\nBindings:\n  ws           : ok  {ws}\n  ws-rex-helper: unavailable  {store}\n\nHelper:\n  Protocol   : not probed\n  Coordinator: not probed\n\nhint: run `ws rex setup --config {entry}` to restore the missing bindings.",
+                top("current")
+            )
+        );
+        // Modified artifact: never probed, --force remediation.
+        assert_eq!(
+            super::rex(&rex_status(
+                ArtifactClass::Modified,
+                Some(ws.to_string()),
+                Some(store.to_string()),
+                true,
+                true,
+                None,
+                None,
+            )),
+            format!(
+                "{}\n\n{bindings_ok}\n\nHelper:\n  Protocol   : not probed\n  Coordinator: not probed\n\nhint: run `ws rex setup --force --config {entry}` to replace the locally modified module.",
+                top("modified")
+            )
+        );
+        // Probe attempted (executable helper, intact artifact) but
+        // unanswered: `unavailable`/`unknown`, no hint.
+        assert_eq!(
+            super::rex(&rex_status(
+                ArtifactClass::Current,
+                Some(ws.to_string()),
+                Some(store.to_string()),
+                true,
+                true,
+                None,
+                None,
+            )),
+            format!(
+                "{}\n\n{bindings_ok}\n\nHelper:\n  Protocol   : unavailable\n  Coordinator: unknown",
+                top("current")
+            )
+        );
+        // Unconfigured bindings.
+        assert_eq!(
+            super::rex(&rex_status(
+                ArtifactClass::Current,
+                None,
+                None,
+                false,
+                false,
+                None,
+                None,
+            )),
+            format!(
+                "{}\n\nBindings:\n  ws           : not configured\n  ws-rex-helper: not configured\n\nHelper:\n  Protocol   : not probed\n  Coordinator: not probed\n\nhint: run `ws rex setup --config {entry}` to restore the missing bindings.",
+                top("current")
+            )
+        );
+        // Combined modified artifact + missing helper binding: one
+        // coherent --force remediation.
+        assert_eq!(
+            super::rex(&rex_status(
+                ArtifactClass::Modified,
+                Some(ws.to_string()),
+                None,
+                true,
+                false,
+                None,
+                None,
+            )),
+            format!(
+                "{}\n\nBindings:\n  ws           : ok  {ws}\n  ws-rex-helper: not configured\n\nHelper:\n  Protocol   : not probed\n  Coordinator: not probed\n\nhint: run `ws rex setup --force --config {entry}` to replace the locally modified module and restore the bindings.",
+                top("modified")
+            )
+        );
+    }
+
+    #[test]
+    fn rex_unlink_goldens() {
+        use crate::rex_install::RexOutcome;
+        let unlink = |removed: bool| RexOutcome::Unlink {
+            removed,
+            link: rex_path("cfg/rex/ws_rex.lua"),
+            entry_file: rex_path("cfg/rex/init.lua"),
+        };
+        assert_eq!(
+            super::rex(&unlink(true)),
+            "Rex module unlinked.\n\nLink  : /tmp/demo/cfg/rex/ws_rex.lua\nConfig: /tmp/demo/cfg/rex/init.lua\n\nNext step:\n  Remove any require(\"ws_rex\") calls from the config file."
+        );
+        assert_eq!(
+            super::rex(&unlink(false)),
+            "Rex module already unlinked.\n\nLink: /tmp/demo/cfg/rex/ws_rex.lua"
+        );
+    }
+
+    /// Byte-exact pins for the `Workspace` detail rendering,
+    /// captured from the pre-refactor field-table implementation.
+    /// `demo_workspace` deliberately carries both children and a
+    /// manifest error: the error stays hidden while children render.
+    #[test]
+    fn workspace_detail_goldens() {
+        let demo = demo_workspace();
+        assert_eq!(
+            super::outcome(&Outcome::Workspace(demo.clone())),
+            "name    : demo-name\nentry   : /entry/demo\npath    : /tmp/demo\ngroup   : work\nkind    : repo\nmodified: 1970-01-01T00:00:00Z\nchildren:\n  - kid (default, owned) /tmp/demo/kid"
+        );
+        let malformed = Workspace {
+            children: None,
+            manifest_error: Some("bad manifest".into()),
+            group: None,
+            modified: None,
+            ..demo.clone()
+        };
+        assert_eq!(
+            super::outcome(&Outcome::Workspace(malformed)),
+            "name          : demo-name\nentry         : /entry/demo\npath          : /tmp/demo\ngroup         : -\nkind          : repo\nmanifest_error: bad manifest"
+        );
+        let both_none = Workspace {
+            children: None,
+            manifest_error: None,
+            group: None,
+            modified: None,
+            ..demo.clone()
+        };
+        assert_eq!(
+            super::outcome(&Outcome::Workspace(both_none)),
+            "name : demo-name\nentry: /entry/demo\npath : /tmp/demo\ngroup: -\nkind : repo"
+        );
+        let empty_children = Workspace {
+            children: Some(vec![]),
+            manifest_error: None,
+            ..demo.clone()
+        };
+        assert_eq!(
+            super::outcome(&Outcome::Workspace(empty_children)),
+            "name    : demo-name\nentry   : /entry/demo\npath    : /tmp/demo\ngroup   : work\nkind    : repo\nmodified: 1970-01-01T00:00:00Z\nchildren: (none)"
+        );
+    }
+
+    #[test]
+    fn workspaces_table_golden() {
+        let demo = demo_workspace();
+        let bare = Workspace {
+            name: "bare".into(),
+            path: "/tmp/bare".into(),
+            group: None,
+            ..demo.clone()
+        };
+        assert_eq!(
+            super::outcome(&Outcome::Workspaces(vec![demo, bare])),
+            "NAME       GROUP  KIND  PATH\ndemo-name  work   repo  /tmp/demo\nbare       -      repo  /tmp/bare"
+        );
     }
 }

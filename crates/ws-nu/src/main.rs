@@ -195,8 +195,8 @@ mod tests {
     #[test]
     fn workspace_value_has_all_keys_native_date_and_children() {
         // Generic-serde rendering: field order is the `Workspace`
-        // struct declaration order (pinned here independently —
-        // the CLI field table moved to ws-cli), `modified` is a
+        // struct declaration order (pinned here independently of
+        // the CLI's destructuring renderer), `modified` is a
         // native date (not a string) via the Timestamp marker,
         // absent optionals are nothing, and children render as a
         // list of records.
