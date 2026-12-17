@@ -478,15 +478,6 @@ _ws_complete_dynamic() {
     done < <(ws complete "$kind" 2>/dev/null)
 }
 
-_ws_complete_dynamic_eq() {
-    local flag=$1 kind=$2 prefix=$3 line
-    while IFS= read -r line; do
-        if [[ $line == "$prefix"* ]]; then
-            COMPREPLY+=("$flag=$line")
-        fi
-    done < <(ws complete "$kind" 2>/dev/null)
-}
-
 _ws_reply_words() {
     local word
     for word in "$@"; do
@@ -537,23 +528,31 @@ _ws() {
     COMPREPLY=()
 "#,
     );
-    // --flag=value form (when '=' is not a wordbreak, cur keeps it).
+    // --flag=value form: when '=' is not a wordbreak, cur is the
+    // whole `--flag=partial` word, but Readline replaces only the
+    // after-= segment — so return bare values, never prefixed ones
+    // (prefixed candidates double the flag: --group=--group=…).
     out.push_str("    case \"$cmd:$cur\" in\n");
     for leaf in &leaves {
         for flag in &leaf.flags {
             if flag.takes_value {
                 if let Some(kind) = flag.completion {
                     out.push_str(&format!(
-                        "        \"{}:--{}=\"*) _ws_complete_dynamic_eq --{} {kind} \"${{cur#*=}}\"; return ;;\n",
-                        leaf.path, flag.long, flag.long
+                        "        \"{}:--{}=\"*) _ws_complete_dynamic {kind} \"${{cur#*=}}\"; return ;;\n",
+                        leaf.path, flag.long
                     ));
                 }
             }
         }
     }
     out.push_str("    esac\n");
-    // Previous-word flag values.
-    out.push_str("    case \"$cmd:$prev\" in\n");
+    // Previous-word flag values. With '=' as a wordbreak, the word
+    // before the value is literally "="; look back one more word.
+    // A trailing '=' on the flag word itself is stripped likewise.
+    out.push_str(
+        "    local eff_prev=$prev\n    if [[ $prev == \"=\" && $COMP_CWORD -ge 2 ]]; then\n        eff_prev=\"${COMP_WORDS[COMP_CWORD-2]}\"\n    fi\n    eff_prev=\"${eff_prev%=}\"\n",
+    );
+    out.push_str("    case \"$cmd:$eff_prev\" in\n");
     for leaf in &leaves {
         for flag in &leaf.flags {
             if !flag.takes_value {
@@ -586,11 +585,11 @@ _ws() {
     for leaf in &leaves {
         let mut words = vec!["\"-h\"".to_string(), "\"--help\"".to_string()];
         for flag in &leaf.flags {
-            words.push(format!(
-                "\"--{}{}\"",
-                flag.long,
-                if flag.takes_value { "=" } else { "" }
-            ));
+            // No trailing '=' on takes-value flags: bare `--group`
+            // completes to `--group `, and the value completes via
+            // the previous-word case (an inserted '=' would gain a
+            // stray space and confuse '=' wordbreak handling).
+            words.push(format!("\"--{}\"", flag.long));
             if let Some(s) = flag.short {
                 words.push(format!("\"-{s}\""));
             }
@@ -714,7 +713,7 @@ _ws() {
             if flag.takes_value {
                 if let Some(kind) = flag.completion {
                     out.push_str(&format!(
-                        "        \"{}:--{}=\"*) _ws_dynamic_eq --{} {kind} ;;\n",
+                        "        \"{}:--{}=\"*) _ws_dynamic_eq --{} {kind}; return ;;\n",
                         leaf.path, flag.long, flag.long
                     ));
                 }
@@ -817,6 +816,89 @@ _ws() {
 pub fn fish_completions() -> String {
     let leaves = completion_leaves();
     let mut out = String::from(COMPLETION_HEADER);
+    // Path conditions must match the command-path prefix of the
+    // tokenized line, not mere token presence anywhere on it
+    // (`__fish_seen_subcommand_from rm` also fires for
+    // `ws child rm …`). Helpers drop the partial current token,
+    // then compare the leading path segments exactly.
+    out.push_str(
+        r#"
+function _ws_tokens
+    # `commandline -poc` already excludes the token being completed.
+    for t in (commandline -poc)
+        echo $t
+    end
+end
+
+function _ws_at_path
+    set -l toks (_ws_tokens)
+    if test (count $toks) -lt (math 1 + (count $argv))
+        return 1
+    end
+    set -l idx 2
+    for a in $argv
+        if test "$toks[$idx]" != "$a"
+            return 1
+        end
+        set idx (math $idx + 1)
+    end
+end
+
+function _ws_exact_path
+    set -l toks (_ws_tokens)
+    if test (count $toks) -ne (math 1 + (count $argv))
+        return 1
+    end
+    _ws_at_path $argv
+end
+
+function _ws_first_positional
+    set -l toks (_ws_tokens)
+    set -l path_count 0
+    set -l seen_sep 0
+    set -l value_flags
+    for a in $argv
+        if test $seen_sep -eq 0
+            if test "$a" = "--"
+                set seen_sep 1
+            else
+                set path_count (math $path_count + 1)
+            end
+        else
+            set value_flags $value_flags $a
+        end
+    end
+    if test (count $toks) -lt (math 1 + $path_count)
+        return 1
+    end
+    set -l idx 2
+    set -l i 1
+    while test $i -le $path_count
+        if test "$toks[$idx]" != "$argv[$i]"
+            return 1
+        end
+        set idx (math $idx + 1)
+        set i (math $i + 1)
+    end
+    set -l count 0
+    set -l skip_next 0
+    set -l idx (math 2 + $path_count)
+    while test $idx -le (count $toks)
+        set t $toks[$idx]
+        if test $skip_next -eq 1
+            set skip_next 0
+        else if contains -- $t $value_flags
+            set skip_next 1
+        else if not string match -q -- '-*' $t
+            set count (math $count + 1)
+        end
+        set idx (math $idx + 1)
+    end
+    test $count -eq 0
+end
+
+"#,
+    );
     out.push_str("complete -c ws -s h -l help -d 'Show help' -f\n");
     out.push_str(
         "complete -c ws -n '__fish_use_subcommand' -s V -l version -d 'Print version' -f\n",
@@ -830,52 +912,61 @@ pub fn fish_completions() -> String {
     ));
     for prefix in completion_prefixes().iter().skip(1) {
         let segments = child_segments(&prefix.split(' ').collect::<Vec<_>>());
-        let cond = format!(
-            "__fish_seen_subcommand_from {}",
-            prefix.split(' ').collect::<Vec<_>>().join(" ")
-        );
-        // Only offer children before any leaf token has been typed:
-        // negate every child segment of this prefix.
-        let negated = format!("not __fish_seen_subcommand_from {}", segments.join(" "));
         let words: Vec<String> = segments.iter().map(|s| s.to_string()).collect();
         out.push_str(&format!(
-            "complete -c ws -n {} -n {} -a {} -f\n",
-            fish_single_quote(&cond),
-            fish_single_quote(&negated),
+            "complete -c ws -n {} -a {} -f\n",
+            fish_single_quote(&format!("_ws_exact_path {prefix}")),
             fish_single_quote(&words.join(" "))
         ));
     }
     // Per-leaf flags and first-positional dynamic values.
     for leaf in &leaves {
         let tokens: Vec<&str> = leaf.path.split(' ').collect();
-        // One condition per token: `__fish_seen_subcommand_from a b`
-        // means ANY token seen, so AND semantics need separate -n
-        // conditions per path segment.
-        let cond = tokens
-            .iter()
-            .map(|t| {
-                format!(
-                    "-n {}",
-                    fish_single_quote(&format!("__fish_seen_subcommand_from {t}"))
-                )
-            })
-            .collect::<Vec<_>>()
-            .join(" ");
+        let cond = fish_single_quote(&format!("_ws_at_path {}", tokens.join(" ")));
         if let Some(first) = leaf.positionals.first() {
             if let Some(kind) = first.completion {
-                // Token-count guard: only at the first positional
-                // slot (`ws` + path + current token). Flags typed
-                // before the positional defeat the count — accepted
-                // heuristic; flag values always complete correctly.
-                let max = tokens.len() + 2;
+                // Only at the first positional slot: `_ws_first_positional`
+                // verifies the exact leading path, then counts complete
+                // non-flag tokens after it (skipping takes-value flag
+                // values) and requires zero.
+                let spellings: Vec<String> = leaf
+                    .flags
+                    .iter()
+                    .filter(|f| f.takes_value)
+                    .flat_map(|f| {
+                        let mut v = vec![format!("--{}", f.long)];
+                        if let Some(s) = f.short {
+                            v.push(format!("-{s}"));
+                        }
+                        v
+                    })
+                    .collect();
+                let mut pcond = format!("_ws_first_positional {} --", tokens.join(" "));
+                if !spellings.is_empty() {
+                    pcond.push(' ');
+                    pcond.push_str(&spellings.join(" "));
+                }
                 out.push_str(&format!(
-                    "complete -c ws {cond} -n \"test (count (commandline -poc)) -le {max}\" -a {} -f\n",
+                    "complete -c ws -n {} -a {} -f\n",
+                    fish_single_quote(&pcond),
                     fish_single_quote(&format!("(ws complete {kind})"))
                 ));
             }
         }
+        // Suppress fish's default filename fallback at leaves with
+        // no positional to complete (or a dynamically-completed
+        // one): a matching condition-only -f entry still lets the
+        // positional/flag entries above contribute candidates.
+        if leaf.positionals.is_empty()
+            || leaf
+                .positionals
+                .first()
+                .is_some_and(|p| p.completion.is_some())
+        {
+            out.push_str(&format!("complete -c ws -n {cond} -f\n"));
+        }
         for flag in &leaf.flags {
-            let mut line = format!("complete -c ws {cond} -l {}", flag.long);
+            let mut line = format!("complete -c ws -n {cond} -l {}", flag.long);
             if let Some(s) = flag.short {
                 line.push_str(&format!(" -s {s}"));
             }
@@ -1025,7 +1116,7 @@ mod tests {
         // path strings.
         assert!(fish.contains("-a 'setup status unlink'"), "fish rex group");
         assert!(
-            fish.contains("'__fish_seen_subcommand_from setup'"),
+            fish.contains("_ws_at_path rex setup"),
             "fish rex setup condition"
         );
         // The hidden `complete` leaf is a data source, never a
@@ -1036,6 +1127,29 @@ mod tests {
             fish_completions()
                 .contains("-a 'list info path create child worktree rm status doctor rex help'"),
             "fish root candidates exclude hidden complete"
+        );
+        // Advisor regression cases: bash Readline inserts after `=`, so the
+        // eq-form branch must emit bare values (prefixed candidates doubled
+        // into `--group=--group=personal`), and fish conditions must pin the
+        // exact command path instead of matching tokens anywhere (which
+        // offered top-level `rm` flags at `ws child rm --`).
+        let bash = bash_completions();
+        let fish = fish_completions();
+        assert!(
+            bash.contains("_ws_complete_dynamic groups \"${cur#*=}\""),
+            "bash eq-form must complete bare values:\n{bash}"
+        );
+        assert!(
+            !bash.contains("_ws_complete_dynamic_eq"),
+            "prefixed eq helper must be gone:\n{bash}"
+        );
+        assert!(
+            fish.contains("_ws_exact_path") && fish.contains("_ws_first_positional"),
+            "fish must use exact-path helpers:\n{fish}"
+        );
+        assert!(
+            !fish.contains("__fish_seen_subcommand_from"),
+            "fish must not match tokens anywhere:\n{fish}"
         );
         // Per-action rex flags: setup offers --force, status does not
         // (bash flag-candidate lines are the readable projection).

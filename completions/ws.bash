@@ -10,15 +10,6 @@ _ws_complete_dynamic() {
     done < <(ws complete "$kind" 2>/dev/null)
 }
 
-_ws_complete_dynamic_eq() {
-    local flag=$1 kind=$2 prefix=$3 line
-    while IFS= read -r line; do
-        if [[ $line == "$prefix"* ]]; then
-            COMPREPLY+=("$flag=$line")
-        fi
-    done < <(ws complete "$kind" 2>/dev/null)
-}
-
 _ws_reply_words() {
     local word
     for word in "$@"; do
@@ -98,15 +89,20 @@ _ws() {
     done
     COMPREPLY=()
     case "$cmd:$cur" in
-        "list:--group="*) _ws_complete_dynamic_eq --group groups "${cur#*=}"; return ;;
-        "list:--kind="*) _ws_complete_dynamic_eq --kind kinds "${cur#*=}"; return ;;
-        "create:--group="*) _ws_complete_dynamic_eq --group groups "${cur#*=}"; return ;;
-        "child add:--parent="*) _ws_complete_dynamic_eq --parent targets "${cur#*=}"; return ;;
-        "child rm:--parent="*) _ws_complete_dynamic_eq --parent targets "${cur#*=}"; return ;;
-        "worktree add:--repo="*) _ws_complete_dynamic_eq --repo targets "${cur#*=}"; return ;;
-        "worktree add:--parent="*) _ws_complete_dynamic_eq --parent targets "${cur#*=}"; return ;;
+        "list:--group="*) _ws_complete_dynamic groups "${cur#*=}"; return ;;
+        "list:--kind="*) _ws_complete_dynamic kinds "${cur#*=}"; return ;;
+        "create:--group="*) _ws_complete_dynamic groups "${cur#*=}"; return ;;
+        "child add:--parent="*) _ws_complete_dynamic targets "${cur#*=}"; return ;;
+        "child rm:--parent="*) _ws_complete_dynamic targets "${cur#*=}"; return ;;
+        "worktree add:--repo="*) _ws_complete_dynamic targets "${cur#*=}"; return ;;
+        "worktree add:--parent="*) _ws_complete_dynamic targets "${cur#*=}"; return ;;
     esac
-    case "$cmd:$prev" in
+    local eff_prev=$prev
+    if [[ $prev == "=" && $COMP_CWORD -ge 2 ]]; then
+        eff_prev="${COMP_WORDS[COMP_CWORD-2]}"
+    fi
+    eff_prev="${eff_prev%=}"
+    case "$cmd:$eff_prev" in
         "list:--group"|"list:-g" ) _ws_complete_dynamic groups "$cur"; return ;;
         "list:--kind"|"list:-k" ) _ws_complete_dynamic kinds "$cur"; return ;;
         "create:--group"|"create:-g" ) _ws_complete_dynamic groups "$cur"; return ;;
@@ -126,20 +122,20 @@ _ws() {
             "child") _ws_reply_words "-h" "--help" ;;
             "worktree") _ws_reply_words "-h" "--help" ;;
             "rex") _ws_reply_words "-h" "--help" ;;
-            "list") _ws_reply_words "-h" "--help" "--group=" "-g" "--kind=" "-k" "--json" ;;
+            "list") _ws_reply_words "-h" "--help" "--group" "-g" "--kind" "-k" "--json" ;;
             "info") _ws_reply_words "-h" "--help" "--json" ;;
             "path") _ws_reply_words "-h" "--help" "--pick" "-p" "--lenient" ;;
-            "create") _ws_reply_words "-h" "--help" "--group=" "-g" "--git" "--json" ;;
-            "child add") _ws_reply_words "-h" "--help" "--parent=" "-p" "--owned" "--json" ;;
-            "child rm") _ws_reply_words "-h" "--help" "--parent=" "-p" "--delete" "--force" "-f" "--dry-run" "--json" ;;
-            "worktree add") _ws_reply_words "-h" "--help" "--repo=" "-r" "--base=" "-b" "--dest=" "-d" "--parent=" "-p" "--json" ;;
+            "create") _ws_reply_words "-h" "--help" "--group" "-g" "--git" "--json" ;;
+            "child add") _ws_reply_words "-h" "--help" "--parent" "-p" "--owned" "--json" ;;
+            "child rm") _ws_reply_words "-h" "--help" "--parent" "-p" "--delete" "--force" "-f" "--dry-run" "--json" ;;
+            "worktree add") _ws_reply_words "-h" "--help" "--repo" "-r" "--base" "-b" "--dest" "-d" "--parent" "-p" "--json" ;;
             "worktree rm") _ws_reply_words "-h" "--help" "--force" "-f" "--dry-run" "--json" ;;
             "rm") _ws_reply_words "-h" "--help" "--recursive" "-r" "--force" "-f" "--dry-run" "--json" ;;
             "status") _ws_reply_words "-h" "--help" "--json" ;;
             "doctor") _ws_reply_words "-h" "--help" "--json" ;;
-            "rex setup") _ws_reply_words "-h" "--help" "--config=" "--force" "--json" ;;
-            "rex status") _ws_reply_words "-h" "--help" "--config=" "--json" ;;
-            "rex unlink") _ws_reply_words "-h" "--help" "--config=" "--json" ;;
+            "rex setup") _ws_reply_words "-h" "--help" "--config" "--force" "--json" ;;
+            "rex status") _ws_reply_words "-h" "--help" "--config" "--json" ;;
+            "rex unlink") _ws_reply_words "-h" "--help" "--config" "--json" ;;
         esac
         return
     fi

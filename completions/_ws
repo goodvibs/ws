@@ -80,13 +80,13 @@ _ws() {
         fi
     done
     case "$cmd:$curword" in
-        "list:--group="*) _ws_dynamic_eq --group groups ;;
-        "list:--kind="*) _ws_dynamic_eq --kind kinds ;;
-        "create:--group="*) _ws_dynamic_eq --group groups ;;
-        "child add:--parent="*) _ws_dynamic_eq --parent targets ;;
-        "child rm:--parent="*) _ws_dynamic_eq --parent targets ;;
-        "worktree add:--repo="*) _ws_dynamic_eq --repo targets ;;
-        "worktree add:--parent="*) _ws_dynamic_eq --parent targets ;;
+        "list:--group="*) _ws_dynamic_eq --group groups; return ;;
+        "list:--kind="*) _ws_dynamic_eq --kind kinds; return ;;
+        "create:--group="*) _ws_dynamic_eq --group groups; return ;;
+        "child add:--parent="*) _ws_dynamic_eq --parent targets; return ;;
+        "child rm:--parent="*) _ws_dynamic_eq --parent targets; return ;;
+        "worktree add:--repo="*) _ws_dynamic_eq --repo targets; return ;;
+        "worktree add:--parent="*) _ws_dynamic_eq --parent targets; return ;;
     esac
     case "$cmd:$prevword" in
         "list:--group"|"list:-g" ) _ws_dynamic groups ;;
