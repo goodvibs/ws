@@ -173,9 +173,15 @@ fn render(outcome: &Outcome, json: bool) {
             Outcome::ChildRm(ChildRmOutcome::Preview(pr)) => print_json(pr),
             Outcome::ChildRm(ChildRmOutcome::Done(r)) => print_json(r),
             Outcome::Text(text) => println!("{text}"),
-            Outcome::Completions(_) => {}
+            Outcome::Completions(items) => print_json(items),
         }
-    } else if !matches!(outcome, Outcome::Completions(_)) {
+    } else if let Outcome::Completions(items) = outcome {
+        // Hidden `complete` data source: one candidate per line for
+        // the generated shell-completion scripts to consume.
+        for item in items {
+            println!("{item}");
+        }
+    } else {
         println!("{}", format::outcome(outcome));
     }
 }

@@ -66,6 +66,7 @@ struct CmdAttr {
     name: String,
     cli: bool,
     nu: bool,
+    hidden: bool,
     description: String,
     output: OutKind,
     note: Option<String>,
@@ -110,6 +111,7 @@ fn parse_cmd_attr(input: &DeriveInput) -> syn::Result<CmdAttr> {
         name: String::new(),
         cli: true,
         nu: true,
+        hidden: false,
         description: String::new(),
         output: OutKind::Any,
         note: None,
@@ -125,6 +127,7 @@ fn parse_cmd_attr(input: &DeriveInput) -> syn::Result<CmdAttr> {
                 Some("name") => a.name = lit_str(&meta)?,
                 Some("cli") => a.cli = meta.value()?.parse::<LitBool>()?.value(),
                 Some("nu") => a.nu = meta.value()?.parse::<LitBool>()?.value(),
+                Some("hidden") => a.hidden = meta.value()?.parse::<LitBool>()?.value(),
                 Some("description") => a.description = lit_str(&meta)?,
                 Some("note") => a.note = Some(lit_str(&meta)?),
                 Some("arg_usage") => a.arg_usage = Some(lit_str(&meta)?),
@@ -302,6 +305,7 @@ fn expand(input: &DeriveInput) -> syn::Result<TokenStream2> {
     let path_const = quote!(pub const PATH: &[&str] = &[#(#path_segs),*];);
     let is_cli = cmd.cli;
     let is_nu = cmd.nu;
+    let is_hidden = cmd.hidden;
     let out_ident = Ident::new(
         match cmd.output {
             OutKind::Text => "Text",
@@ -352,6 +356,7 @@ fn expand(input: &DeriveInput) -> syn::Result<TokenStream2> {
             cli_name: #cli_name_lit,
             cli: #is_cli,
             nu: #is_nu,
+            hidden: #is_hidden,
             description: #desc,
             output: #bp::OutputKind::#out_ident,
             arg_usage: #arg_usage,

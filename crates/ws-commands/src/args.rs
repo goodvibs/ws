@@ -264,8 +264,8 @@ pub struct DoctorArgs {}
 #[derive(NuArgs, Debug, Clone, PartialEq)]
 #[nu_command(
     name = "complete",
-    cli = false,
-    description = "Completion data for ws wrappers"
+    hidden = true,
+    description = "Completion candidates for shells (hidden data source)"
 )]
 pub struct CompleteArgs {
     #[arg(positional, help = "Completion kind: targets, groups, or kinds")]
@@ -570,7 +570,7 @@ mod tests {
         // only rex *execution* is feature-gated.
         let mut cli_names: HashSet<&str> = COMMANDS
             .iter()
-            .filter(|c| c.cli && c.slug != "rex")
+            .filter(|c| c.cli && !c.hidden && c.slug != "rex")
             .map(|c| c.cli_name)
             .collect();
         cli_names.insert("rex setup");

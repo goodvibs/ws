@@ -41,6 +41,10 @@ pub struct CommandSpec {
     pub cli: bool,
     /// Accepts `--json` on the CLI (everything except `path`).
     pub json: bool,
+    /// Invocable where `cli` admits it, but never listed (help,
+    /// suggestions, generated command lists). The hidden
+    /// `complete` data source shells call at tab time.
+    pub hidden: bool,
     pub positionals: &'static [CmdPositional],
     pub flags: &'static [CmdFlag],
 }
@@ -64,6 +68,7 @@ pub const fn ws_spec(spec: &nu_bridge::CmdSpec) -> CommandSpec {
         shell_owned: spec.shell_owned,
         output: spec.output,
         cli: spec.cli,
+        hidden: spec.hidden,
         json: match spec.output {
             OutputKind::Text => false,
             OutputKind::Any => spec.cli,
@@ -220,8 +225,10 @@ pub struct CommandNode {
     /// Flag longs this leaf accepts; `None` = the spec's full flag set.
     /// Only `rex` leaves need it (per-action flag sets over `RexArgs`).
     pub flags: Option<&'static [&'static str]>,
-    /// Nu-only leaves (`complete`) are in the tree as descriptors but
-    /// never match a CLI walk.
+    /// Never listed (help, suggestions, generated command lists).
+    /// A hidden leaf with `spec.cli` (the `complete` data source)
+    /// still routes on the CLI; a Nu-only leaf (`!spec.cli`) never
+    /// matches a CLI walk.
     pub hidden: bool,
 }
 
@@ -234,7 +241,7 @@ const fn tree_leaf(desc: &'static CommandDescriptor) -> CommandNode {
             None => None,
         },
         flags: None,
-        hidden: !desc.spec.cli,
+        hidden: !desc.spec.cli || desc.spec.hidden,
     }
 }
 
@@ -295,11 +302,13 @@ macro_rules! collect_tree {
 
 /// The CLI command tree: one node per inventory leaf, in display
 /// order, projected from the same descriptors (plus the explicit
-/// `rex` custom leaves). Nu-only leaves (`complete`) are present
-/// but `hidden`, so tree walks never match them on the CLI.
+/// `rex` custom leaves). Hidden leaves (`complete`) are present
+/// for routing but never listed; Nu-only leaves never match.
 pub const COMMAND_TREE: &[CommandNode] = command_inventory!(collect_tree);
 
-/// Tree nodes directly under `prefix` (empty prefix = top level).
+/// Visible tree nodes directly under `prefix` (empty prefix = top
+/// level). Presentation only (help topics, generated lists):
+/// hidden leaves are excluded even though they route.
 pub fn tree_children(prefix: &[&str]) -> Vec<&'static CommandNode> {
     COMMAND_TREE
         .iter()
@@ -309,19 +318,20 @@ pub fn tree_children(prefix: &[&str]) -> Vec<&'static CommandNode> {
         .collect()
 }
 
-/// The tree node at exactly `path`, if any (hidden leaves never match).
+/// The tree node at exactly `path`, if any. Routing predicate:
+/// hidden-but-CLI leaves (`complete`) match; Nu-only leaves don't.
 pub fn tree_node(path: &[&str]) -> Option<&'static CommandNode> {
-    COMMAND_TREE.iter().find(|n| !n.hidden && n.path == path)
+    COMMAND_TREE.iter().find(|n| n.spec.cli && n.path == path)
 }
 
 /// The child segment under `prefix` matching `segment` (as the static
-/// tree string) — `Some` when any node extends `prefix` by it. Covers
-/// both leaf children and not-yet-complete group prefixes.
+/// tree string) — `Some` when any CLI node extends `prefix` by it.
+/// Covers both leaf children and not-yet-complete group prefixes.
 pub fn tree_child_segment(prefix: &[&str], segment: &str) -> Option<&'static str> {
     COMMAND_TREE
         .iter()
         .find(|n| {
-            !n.hidden
+            n.spec.cli
                 && n.path.len() > prefix.len()
                 && &n.path[..prefix.len()] == prefix
                 && n.path[prefix.len()] == segment
@@ -510,8 +520,10 @@ mod tests {
                     );
                 }
             }
-            // Every CLI descriptor has exactly one visible tree leaf.
-            if desc.spec.cli {
+            // Every visible CLI descriptor has exactly one visible
+            // tree leaf; Nu-only and hidden-CLI descriptors (`complete`)
+            // have none, though the hidden one still routes.
+            if desc.spec.cli && !desc.spec.hidden {
                 let found: Vec<&CommandNode> = COMMAND_TREE
                     .iter()
                     .filter(|n| !n.hidden && n.spec.slug == slug)
@@ -521,7 +533,7 @@ mod tests {
             } else {
                 assert!(
                     COMMAND_TREE.iter().all(|n| n.hidden || n.spec.slug != slug),
-                    "{slug} is Nu-only but visible in the tree"
+                    "{slug} is hidden but visible in the tree"
                 );
             }
         }

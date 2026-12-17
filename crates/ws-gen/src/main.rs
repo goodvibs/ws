@@ -2,8 +2,11 @@
 //! checked-in generated regions:
 //!   ws-gen mod-nu    print the `nu/ws/mod.nu` wrapper region
 //!   ws-gen rex-lua   print the Rex Lua argv region
-//!   ws-gen check     exit nonzero if any checked-in region is stale
-//!   ws-gen write     splice fresh regions into the checked-in files
+//!   ws-gen check     exit nonzero if any checked-in region/file is stale
+//!   ws-gen write     splice fresh regions and rewrite generated files
+//!
+//! Whole generated files (the bash/zsh/fish completion scripts under
+//! `completions/`) are pinned byte-for-byte the same way regions are.
 //!
 //! Regions are distributed artifacts (interpreters consume them
 //! without a Cargo build), so they stay checked in and byte-pinned;
@@ -51,6 +54,20 @@ fn regions() -> [(&'static str, &'static str, &'static str, String); 2] {
     ]
 }
 
+fn generated_files() -> [(&'static str, String); 3] {
+    [
+        (
+            "completions/ws.bash",
+            ws_commands::codegen::bash_completions(),
+        ),
+        ("completions/_ws", ws_commands::codegen::zsh_completions()),
+        (
+            "completions/ws.fish",
+            ws_commands::codegen::fish_completions(),
+        ),
+    ]
+}
+
 fn check() -> i32 {
     let mut stale = 0;
     for (path, begin, end, region) in regions() {
@@ -63,6 +80,16 @@ fn check() -> i32 {
         if spliced(&text, begin, end, &region) != text {
             eprintln!("stale generated region in {path} (run: cargo run -p ws-gen -- write)");
             stale += 1;
+        }
+    }
+    for (path, generated) in generated_files() {
+        let file = root().join(path);
+        match std::fs::read_to_string(&file) {
+            Ok(text) if text == generated => {}
+            _ => {
+                eprintln!("stale generated file {path} (run: cargo run -p ws-gen -- write)");
+                stale += 1;
+            }
         }
     }
     if stale == 0 {
@@ -81,6 +108,21 @@ fn write() {
         let out = spliced(&text, begin, end, &region);
         if out != text {
             std::fs::write(&file, out).unwrap_or_else(|e| panic!("write {}: {e}", file.display()));
+            println!("updated {path}");
+        } else {
+            println!("fresh {path}");
+        }
+    }
+    for (path, generated) in generated_files() {
+        let file = root().join(path);
+        let current = std::fs::read_to_string(&file).unwrap_or_default();
+        if current != generated {
+            if let Some(parent) = file.parent() {
+                std::fs::create_dir_all(parent)
+                    .unwrap_or_else(|e| panic!("create {}: {e}", parent.display()));
+            }
+            std::fs::write(&file, &generated)
+                .unwrap_or_else(|e| panic!("write {}: {e}", file.display()));
             println!("updated {path}");
         } else {
             println!("fresh {path}");

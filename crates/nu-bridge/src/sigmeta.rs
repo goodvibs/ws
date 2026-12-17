@@ -101,6 +101,11 @@ pub struct CmdSpec {
     pub cli: bool,
     /// Has a plugin invocation.
     pub nu: bool,
+    /// Invocable on every front door that `cli`/`nu` admit, but
+    /// never listed (help, suggestions, generated command lists).
+    /// Used by the hidden `complete` data source the generated
+    /// shell-completion scripts call at tab time.
+    pub hidden: bool,
     pub description: &'static str,
     pub output: OutputKind,
     /// Positional placeholder for usage text, derived from the

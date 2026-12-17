@@ -47,7 +47,7 @@ fn plugin_name(desc: &CommandDescriptor) -> String {
 /// for it lists the subcommands sharing its name prefix.
 pub fn mod_nu_region() -> String {
     let mut out = format!("const WS_VERSION = \"{}\"\n", env!("CARGO_PKG_VERSION"));
-    for desc in DESCRIPTORS.iter().filter(|d| d.spec.cli) {
+    for desc in DESCRIPTORS.iter().filter(|d| d.spec.cli && !d.spec.hidden) {
         if !out.is_empty() {
             out.push('\n');
         }
@@ -277,7 +277,7 @@ fn group_wrapper(prefix: &[&str]) -> String {
 pub fn rex_lua_region() -> String {
     let mut cmds = String::from("local WS_COMMANDS = {\n");
     let mut flags = String::from("local WS_FLAGS = {\n");
-    for desc in DESCRIPTORS.iter().filter(|d| d.spec.cli) {
+    for desc in DESCRIPTORS.iter().filter(|d| d.spec.cli && !d.spec.hidden) {
         let meta = desc.sigmeta.expect("registered commands carry sigmeta");
         let key = desc.spec.cli_name.replace(' ', "_");
         let argv: Vec<String> = desc
@@ -304,6 +304,604 @@ pub fn rex_lua_region() -> String {
         "local function argv_for(key)\n    local argv = {}\n    for _, a in ipairs(WS_COMMANDS[key]) do\n        table.insert(argv, a)\n    end\n    return argv\nend",
     );
     format!("{cmds}{flags}")
+}
+
+// ---------------------------------------------------------------------------
+// Shell completion scripts (bash / zsh / fish)
+//
+// Whole-file generated artifacts, projected from the same descriptors
+// and command tree as the Nushell/Lua surfaces. Structure (subcommands,
+// flags) is static data emitted into each script; values are dynamic —
+// at tab time the script calls the hidden `ws complete <kind>` data
+// source, so targets/groups always reflect the user's live config.
+// Nushell needs no file here: its completion is the plugin hook plus
+// the `@complete-*` wrapper annotations above.
+
+struct CompletionFlag {
+    long: &'static str,
+    short: Option<char>,
+    takes_value: bool,
+    completion: Option<&'static str>,
+    is_path: bool,
+    description: &'static str,
+}
+
+struct CompletionPositional {
+    completion: Option<&'static str>,
+}
+
+struct CompletionLeaf {
+    path: String,
+    flags: Vec<CompletionFlag>,
+    positionals: Vec<CompletionPositional>,
+}
+
+fn completion_kind_tag(key: Option<&'static str>) -> Option<&'static str> {
+    key.map(|k| {
+        let kind: ws_core::types::CompletionKind = k
+            .parse()
+            .unwrap_or_else(|_| panic!("undeclared completion key '{k}' in argument metadata"));
+        crate::command_spec::completion_tag(kind)
+    })
+}
+
+/// Visible leaves with completion-relevant metadata merged from both
+/// spec fragments: flag identity from the CLI spec (`CmdFlag`, incl.
+/// `nu = false` transport flags the CLI parser accepts), completion
+/// keys and path shape from signature metadata.
+fn completion_leaves() -> Vec<CompletionLeaf> {
+    let mut leaves = Vec::new();
+    for node in COMMAND_TREE.iter().filter(|n| !n.hidden) {
+        let meta: &SigMeta = if node.spec.slug == "rex" {
+            &crate::args::RexArgs::SIGMETA
+        } else {
+            DESCRIPTORS
+                .iter()
+                .find(|d| d.path == node.path)
+                .unwrap_or_else(|| panic!("no descriptor for {}", node.display_name()))
+                .sigmeta
+                .expect("registered commands carry sigmeta")
+        };
+        let mut flags: Vec<CompletionFlag> = node
+            .spec
+            .flags
+            .iter()
+            .filter(|f| node.allows_flag(f.long))
+            .map(|f| {
+                let sig = meta.flags.iter().find(|s| s.long == f.long);
+                CompletionFlag {
+                    long: f.long,
+                    short: f.short,
+                    takes_value: f.takes_value,
+                    completion: sig.and_then(|s| completion_kind_tag(s.completion)),
+                    is_path: sig.is_some_and(|s| s.shape == SigShape::Path),
+                    description: f.description,
+                }
+            })
+            .collect();
+        if node.spec.json {
+            flags.push(CompletionFlag {
+                long: "json",
+                short: None,
+                takes_value: false,
+                completion: None,
+                is_path: false,
+                description: "Output JSON",
+            });
+        }
+        let positionals = meta
+            .positionals
+            .iter()
+            .map(|p| CompletionPositional {
+                completion: completion_kind_tag(p.completion),
+            })
+            .collect();
+        leaves.push(CompletionLeaf {
+            path: node.display_name(),
+            flags,
+            positionals,
+        });
+    }
+    leaves
+}
+
+/// `(parent path, segment, child path)` edges of the visible tree, in
+/// display order — the subcommand transitions every script encodes.
+fn completion_edges() -> Vec<(String, String, String)> {
+    let mut prefixes: Vec<Vec<&'static str>> = vec![Vec::new()];
+    prefixes.extend(tree_groups());
+    let mut edges = Vec::new();
+    for prefix in &prefixes {
+        for seg in child_segments(prefix) {
+            let mut child = prefix.clone();
+            child.push(seg);
+            edges.push((prefix.join(" "), seg.to_string(), child.join(" ")));
+        }
+    }
+    edges
+}
+
+fn completion_prefixes() -> Vec<String> {
+    let mut prefixes = vec![String::new()];
+    prefixes.extend(tree_groups().iter().map(|g| g.join(" ")));
+    prefixes
+}
+
+const COMPLETION_HEADER: &str = "# Generated by ws-gen from the ws command registry. Do not edit by hand;\n# regenerate with `just gen` (cargo run -p ws-gen -- write).\n";
+
+/// Shared scan prelude for bash/zsh: walk prior words down the tree,
+/// skipping flag values, ending with `cmd` (matched path) and `pos`
+/// (positionals already consumed at the leaf).
+fn scan_transition_cases() -> String {
+    let mut out = String::new();
+    for (parent, seg, child) in completion_edges() {
+        out.push_str(&format!(
+            "            \"{parent}:{seg}\") cmd=\"{child}\"; consumed=1 ;;\n"
+        ));
+    }
+    out
+}
+
+fn scan_skip_cases(leaves: &[CompletionLeaf]) -> String {
+    let mut out = String::new();
+    for leaf in leaves {
+        for flag in &leaf.flags {
+            if flag.takes_value {
+                out.push_str(&format!(
+                    "            \"{}:--{}\") skip_next=1 ;;\n",
+                    leaf.path, flag.long
+                ));
+                if let Some(s) = flag.short {
+                    out.push_str(&format!(
+                        "            \"{}:-{s}\") skip_next=1 ;;\n",
+                        leaf.path
+                    ));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The bash completion script (`completions/ws.bash`).
+pub fn bash_completions() -> String {
+    let leaves = completion_leaves();
+    let mut out = String::from(COMPLETION_HEADER);
+    out.push_str(
+        r#"
+_ws_complete_dynamic() {
+    local kind=$1 prefix=$2 line
+    while IFS= read -r line; do
+        if [[ $line == "$prefix"* ]]; then
+            COMPREPLY+=("$line")
+        fi
+    done < <(ws complete "$kind" 2>/dev/null)
+}
+
+_ws_complete_dynamic_eq() {
+    local flag=$1 kind=$2 prefix=$3 line
+    while IFS= read -r line; do
+        if [[ $line == "$prefix"* ]]; then
+            COMPREPLY+=("$flag=$line")
+        fi
+    done < <(ws complete "$kind" 2>/dev/null)
+}
+
+_ws_reply_words() {
+    local word
+    for word in "$@"; do
+        if [[ $word == "$cur"* ]]; then
+            COMPREPLY+=("$word")
+        fi
+    done
+}
+
+_ws_reply_file() {
+    local line
+    while IFS= read -r line; do
+        COMPREPLY+=("$line")
+    done < <(compgen -A file -- "$1")
+}
+
+_ws() {
+    local cur prev
+    cur="${COMP_WORDS[COMP_CWORD]}"
+    prev="${COMP_WORDS[COMP_CWORD-1]}"
+    local cmd="" pos=0 skip_next=0 consumed=0 i w
+    for ((i=1; i<COMP_CWORD; i++)); do
+        w="${COMP_WORDS[i]}"
+        consumed=0
+        if [[ $skip_next == 1 ]]; then
+            skip_next=0
+            continue
+        fi
+        if [[ $w == -* ]]; then
+            case "$cmd:$w" in
+"#,
+    );
+    out.push_str(&scan_skip_cases(&leaves));
+    out.push_str(
+        r#"            esac
+            continue
+        fi
+        case "$cmd:$w" in
+"#,
+    );
+    out.push_str(&scan_transition_cases());
+    out.push_str(
+        r#"        esac
+        if [[ $consumed == 0 ]]; then
+            pos=$((pos+1))
+        fi
+    done
+    COMPREPLY=()
+"#,
+    );
+    // --flag=value form (when '=' is not a wordbreak, cur keeps it).
+    out.push_str("    case \"$cmd:$cur\" in\n");
+    for leaf in &leaves {
+        for flag in &leaf.flags {
+            if flag.takes_value {
+                if let Some(kind) = flag.completion {
+                    out.push_str(&format!(
+                        "        \"{}:--{}=\"*) _ws_complete_dynamic_eq --{} {kind} \"${{cur#*=}}\"; return ;;\n",
+                        leaf.path, flag.long, flag.long
+                    ));
+                }
+            }
+        }
+    }
+    out.push_str("    esac\n");
+    // Previous-word flag values.
+    out.push_str("    case \"$cmd:$prev\" in\n");
+    for leaf in &leaves {
+        for flag in &leaf.flags {
+            if !flag.takes_value {
+                continue;
+            }
+            let body = match flag.completion {
+                Some(kind) => format!("_ws_complete_dynamic {kind} \"$cur\"; return"),
+                None if flag.is_path => "_ws_reply_file \"$cur\"; return".to_string(),
+                None => "return".to_string(),
+            };
+            let shorts = match flag.short {
+                Some(s) => format!("|\"{}:-{s}\"", leaf.path),
+                None => String::new(),
+            };
+            out.push_str(&format!(
+                "        \"{}:--{}\"{} ) {body} ;;\n",
+                leaf.path, flag.long, shorts
+            ));
+        }
+    }
+    out.push_str("    esac\n");
+    // Flag-name candidates.
+    out.push_str("    if [[ $cur == -* ]]; then\n        case \"$cmd\" in\n");
+    out.push_str("            \"\") _ws_reply_words \"-h\" \"--help\" \"-V\" \"--version\" ;;\n");
+    for prefix in completion_prefixes().iter().skip(1) {
+        out.push_str(&format!(
+            "            \"{prefix}\") _ws_reply_words \"-h\" \"--help\" ;;\n"
+        ));
+    }
+    for leaf in &leaves {
+        let mut words = vec!["\"-h\"".to_string(), "\"--help\"".to_string()];
+        for flag in &leaf.flags {
+            words.push(format!(
+                "\"--{}{}\"",
+                flag.long,
+                if flag.takes_value { "=" } else { "" }
+            ));
+            if let Some(s) = flag.short {
+                words.push(format!("\"-{s}\""));
+            }
+        }
+        out.push_str(&format!(
+            "            \"{}\") _ws_reply_words {} ;;\n",
+            leaf.path,
+            words.join(" ")
+        ));
+    }
+    out.push_str("        esac\n        return\n    fi\n");
+    // Subcommand and positional candidates.
+    out.push_str("    case \"$cmd\" in\n");
+    let mut root_words: Vec<String> = child_segments(&[])
+        .iter()
+        .map(|s| format!("\"{s}\""))
+        .collect();
+    root_words.push("\"help\"".to_string());
+    out.push_str(&format!(
+        "        \"\") if [[ $pos == 0 ]]; then _ws_reply_words {}; fi ;;\n",
+        root_words.join(" ")
+    ));
+    for prefix in completion_prefixes().iter().skip(1) {
+        let segments = child_segments(&prefix.split(' ').collect::<Vec<_>>());
+        let words: Vec<String> = segments.iter().map(|s| format!("\"{s}\"")).collect();
+        out.push_str(&format!(
+            "        \"{prefix}\") if [[ $pos == 0 ]]; then _ws_reply_words {}; fi ;;\n",
+            words.join(" ")
+        ));
+    }
+    for leaf in &leaves {
+        out.push_str(&format!("        \"{}\")", leaf.path));
+        if leaf.positionals.is_empty() {
+            out.push_str(" ;;\n");
+            continue;
+        }
+        out.push('\n');
+        for (idx, pos) in leaf.positionals.iter().enumerate() {
+            let body = match pos.completion {
+                Some(kind) => format!("_ws_complete_dynamic {kind} \"$cur\""),
+                None => "_ws_reply_file \"$cur\"".to_string(),
+            };
+            out.push_str(&format!(
+                "            if [[ $pos == {idx} ]]; then {body}; fi\n"
+            ));
+        }
+        out.push_str("            ;;\n");
+    }
+    out.push_str("    esac\n}\n\ncomplete -F _ws ws\n");
+    out
+}
+
+fn zsh_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+fn fish_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\\', "\\\\").replace('\'', "\\'"))
+}
+
+/// The zsh completion script (`completions/_ws`).
+pub fn zsh_completions() -> String {
+    let leaves = completion_leaves();
+    let mut out = String::from("#compdef ws\n");
+    out.push_str(COMPLETION_HEADER);
+    out.push_str(
+        r#"
+_ws_dynamic() {
+    local kind=$1
+    local -a candidates matched
+    candidates=(${(f)"$(ws complete "$kind" 2>/dev/null)"})
+    matched=(${(M)candidates:#${words[CURRENT]}*})
+    compadd -a matched
+}
+
+_ws_dynamic_eq() {
+    local flag=$1 kind=$2
+    local -a candidates matched
+    candidates=(${(f)"$(ws complete "$kind" 2>/dev/null)"})
+    matched=(${(M)candidates:#${words[CURRENT]#*=}*})
+    matched=("${(@)matched/#/${flag}=}")
+    compadd -a matched
+}
+
+_ws() {
+    local curword="${words[CURRENT]}"
+    local prevword="${words[CURRENT-1]}"
+    local cmd="" pos=0 skip_next=0 consumed=0 i w
+    for ((i=2; i<CURRENT; i++)); do
+        w="${words[i]}"
+        consumed=0
+        if (( skip_next )); then
+            skip_next=0
+            continue
+        fi
+        if [[ $w == -* ]]; then
+            case "$cmd:$w" in
+"#,
+    );
+    out.push_str(&scan_skip_cases(&leaves));
+    out.push_str(
+        r#"            esac
+            continue
+        fi
+        case "$cmd:$w" in
+"#,
+    );
+    out.push_str(&scan_transition_cases());
+    out.push_str(
+        r#"        esac
+        if (( ! consumed )); then
+            pos=$((pos+1))
+        fi
+    done
+"#,
+    );
+    // --flag=value form.
+    out.push_str("    case \"$cmd:$curword\" in\n");
+    for leaf in &leaves {
+        for flag in &leaf.flags {
+            if flag.takes_value {
+                if let Some(kind) = flag.completion {
+                    out.push_str(&format!(
+                        "        \"{}:--{}=\"*) _ws_dynamic_eq --{} {kind} ;;\n",
+                        leaf.path, flag.long, flag.long
+                    ));
+                }
+            }
+        }
+    }
+    out.push_str("    esac\n");
+    // Previous-word flag values.
+    out.push_str("    case \"$cmd:$prevword\" in\n");
+    for leaf in &leaves {
+        for flag in &leaf.flags {
+            if !flag.takes_value {
+                continue;
+            }
+            let body = match flag.completion {
+                Some(kind) => format!("_ws_dynamic {kind}"),
+                None if flag.is_path => "_path_files".to_string(),
+                None => "return 1".to_string(),
+            };
+            let shorts = match flag.short {
+                Some(s) => format!("|\"{}:-{s}\"", leaf.path),
+                None => String::new(),
+            };
+            out.push_str(&format!(
+                "        \"{}:--{}\"{} ) {body} ;;\n",
+                leaf.path, flag.long, shorts
+            ));
+        }
+    }
+    out.push_str("    esac\n");
+    // Flag-name candidates via _values (zsh filters by prefix itself).
+    out.push_str("    if [[ $curword == -* ]]; then\n        case \"$cmd\" in\n");
+    out.push_str("            \"\") _values 'flag' '-h' '--help[Show help]' '-V' '--version[Print version]' ;;\n");
+    for prefix in completion_prefixes().iter().skip(1) {
+        out.push_str(&format!(
+            "            \"{prefix}\") _values 'flag' '-h' '--help[Show help]' ;;\n"
+        ));
+    }
+    for leaf in &leaves {
+        let mut words = vec!["'-h'".to_string(), "'--help[Show help]'".to_string()];
+        for flag in &leaf.flags {
+            let desc = flag.description.replace('\'', "");
+            let entry = if flag.takes_value {
+                format!("--{}=[{desc}]", flag.long)
+            } else {
+                format!("--{}[{desc}]", flag.long)
+            };
+            words.push(zsh_single_quote(&entry));
+            if let Some(s) = flag.short {
+                words.push(format!("'-{s}'"));
+            }
+        }
+        out.push_str(&format!(
+            "            \"{}\") _values 'flag' {} ;;\n",
+            leaf.path,
+            words.join(" ")
+        ));
+    }
+    out.push_str("        esac\n        return\n    fi\n");
+    // Subcommand and positional candidates.
+    out.push_str("    case \"$cmd\" in\n");
+    let mut root_words: Vec<String> = child_segments(&[])
+        .iter()
+        .map(|s| zsh_single_quote(s))
+        .collect();
+    root_words.push(zsh_single_quote("help"));
+    out.push_str(&format!(
+        "        \"\") (( pos == 0 )) && _values 'command' {} ;;\n",
+        root_words.join(" ")
+    ));
+    for prefix in completion_prefixes().iter().skip(1) {
+        let segments = child_segments(&prefix.split(' ').collect::<Vec<_>>());
+        let words: Vec<String> = segments.iter().map(|s| zsh_single_quote(s)).collect();
+        out.push_str(&format!(
+            "        \"{prefix}\") (( pos == 0 )) && _values 'command' {} ;;\n",
+            words.join(" ")
+        ));
+    }
+    for leaf in &leaves {
+        out.push_str(&format!("        \"{}\")", leaf.path));
+        if leaf.positionals.is_empty() {
+            out.push_str(" ;;\n");
+            continue;
+        }
+        out.push('\n');
+        for (idx, pos) in leaf.positionals.iter().enumerate() {
+            let body = match pos.completion {
+                Some(kind) => format!("_ws_dynamic {kind}"),
+                None => "_path_files".to_string(),
+            };
+            out.push_str(&format!("            (( pos == {idx} )) && {body}\n"));
+        }
+        out.push_str("            ;;\n");
+    }
+    out.push_str("    esac\n}\n\n_ws \"$@\"\n");
+    out
+}
+
+/// The fish completion script (`completions/ws.fish`).
+pub fn fish_completions() -> String {
+    let leaves = completion_leaves();
+    let mut out = String::from(COMPLETION_HEADER);
+    out.push_str("complete -c ws -s h -l help -d 'Show help' -f\n");
+    out.push_str(
+        "complete -c ws -n '__fish_use_subcommand' -s V -l version -d 'Print version' -f\n",
+    );
+    // Subcommand candidates per tree prefix.
+    let mut root_words: Vec<String> = child_segments(&[]).iter().map(|s| s.to_string()).collect();
+    root_words.push("help".to_string());
+    out.push_str(&format!(
+        "complete -c ws -n '__fish_use_subcommand' -a {} -f\n",
+        fish_single_quote(&root_words.join(" "))
+    ));
+    for prefix in completion_prefixes().iter().skip(1) {
+        let segments = child_segments(&prefix.split(' ').collect::<Vec<_>>());
+        let cond = format!(
+            "__fish_seen_subcommand_from {}",
+            prefix.split(' ').collect::<Vec<_>>().join(" ")
+        );
+        // Only offer children before any leaf token has been typed:
+        // negate every child segment of this prefix.
+        let negated = format!("not __fish_seen_subcommand_from {}", segments.join(" "));
+        let words: Vec<String> = segments.iter().map(|s| s.to_string()).collect();
+        out.push_str(&format!(
+            "complete -c ws -n {} -n {} -a {} -f\n",
+            fish_single_quote(&cond),
+            fish_single_quote(&negated),
+            fish_single_quote(&words.join(" "))
+        ));
+    }
+    // Per-leaf flags and first-positional dynamic values.
+    for leaf in &leaves {
+        let tokens: Vec<&str> = leaf.path.split(' ').collect();
+        // One condition per token: `__fish_seen_subcommand_from a b`
+        // means ANY token seen, so AND semantics need separate -n
+        // conditions per path segment.
+        let cond = tokens
+            .iter()
+            .map(|t| {
+                format!(
+                    "-n {}",
+                    fish_single_quote(&format!("__fish_seen_subcommand_from {t}"))
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        if let Some(first) = leaf.positionals.first() {
+            if let Some(kind) = first.completion {
+                // Token-count guard: only at the first positional
+                // slot (`ws` + path + current token). Flags typed
+                // before the positional defeat the count — accepted
+                // heuristic; flag values always complete correctly.
+                let max = tokens.len() + 2;
+                out.push_str(&format!(
+                    "complete -c ws {cond} -n \"test (count (commandline -poc)) -le {max}\" -a {} -f\n",
+                    fish_single_quote(&format!("(ws complete {kind})"))
+                ));
+            }
+        }
+        for flag in &leaf.flags {
+            let mut line = format!("complete -c ws {cond} -l {}", flag.long);
+            if let Some(s) = flag.short {
+                line.push_str(&format!(" -s {s}"));
+            }
+            if !flag.description.is_empty() {
+                line.push_str(&format!(" -d {}", fish_single_quote(flag.description)));
+            }
+            if flag.takes_value {
+                line.push_str(" -r");
+                match flag.completion {
+                    Some(kind) => {
+                        line.push_str(&format!(
+                            " -f -a {}",
+                            fish_single_quote(&format!("(ws complete {kind})"))
+                        ));
+                    }
+                    None if flag.is_path => {}
+                    None => {}
+                }
+            } else {
+                line.push_str(" -f");
+            }
+            line.push('\n');
+            out.push_str(&line);
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -380,6 +978,80 @@ mod tests {
             "-- GENERATED-BEGIN",
             "-- GENERATED-END",
             &rex_lua_region(),
+        );
+    }
+
+    fn assert_file_fresh(path: &str, generated: &str) {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+        let text = std::fs::read_to_string(format!("{root}/{path}"))
+            .unwrap_or_else(|e| panic!("read {path}: {e}"));
+        assert_eq!(text, generated, "{path} generated file is stale");
+    }
+
+    #[test]
+    fn generated_completion_scripts_match() {
+        assert_file_fresh("completions/ws.bash", &bash_completions());
+        assert_file_fresh("completions/_ws", &zsh_completions());
+        assert_file_fresh("completions/ws.fish", &fish_completions());
+    }
+
+    #[test]
+    fn completions_cover_dynamic_kinds_and_rex_leaves() {
+        // Bash/zsh route kinds through a helper variable; fish
+        // inlines the call. Assert each script's own spelling.
+        let bash = bash_completions();
+        let zsh = zsh_completions();
+        let fish = fish_completions();
+        for kind in ["targets", "groups", "kinds"] {
+            assert!(
+                bash.contains(&format!("_ws_complete_dynamic {kind}")),
+                "bash missing dynamic {kind}"
+            );
+            assert!(
+                zsh.contains(&format!("_ws_dynamic {kind}")),
+                "zsh missing dynamic {kind}"
+            );
+            assert!(
+                fish.contains(&format!("(ws complete {kind})")),
+                "fish missing dynamic {kind}"
+            );
+        }
+        for script in [&bash, &zsh] {
+            for needle in ["rex setup", "rex unlink"] {
+                assert!(script.contains(needle), "script missing {needle:?}");
+            }
+        }
+        // Fish encodes paths as per-token conditions, not joined
+        // path strings.
+        assert!(fish.contains("-a 'setup status unlink'"), "fish rex group");
+        assert!(
+            fish.contains("'__fish_seen_subcommand_from setup'"),
+            "fish rex setup condition"
+        );
+        // The hidden `complete` leaf is a data source, never a
+        // candidate command in any script.
+        assert!(!bash_completions().contains("\"complete\""));
+        assert!(!zsh_completions().contains("'complete'"));
+        assert!(
+            fish_completions()
+                .contains("-a 'list info path create child worktree rm status doctor rex help'"),
+            "fish root candidates exclude hidden complete"
+        );
+        // Per-action rex flags: setup offers --force, status does not
+        // (bash flag-candidate lines are the readable projection).
+        let bash = bash_completions();
+        let setup_at = bash
+            .find("\"rex setup\") _ws_reply_words")
+            .expect("rex setup flag candidates");
+        let setup_line = &bash[setup_at..bash[setup_at..].find(";;").unwrap() + setup_at];
+        assert!(setup_line.contains("--force"), "rex setup offers --force");
+        let status_at = bash
+            .find("\"rex status\") _ws_reply_words")
+            .expect("rex status flag candidates");
+        let status_line = &bash[status_at..bash[status_at..].find(";;").unwrap() + status_at];
+        assert!(
+            !status_line.contains("--force"),
+            "rex status must not offer --force"
         );
     }
 }

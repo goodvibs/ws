@@ -297,12 +297,45 @@ fn cli_help_surface() {
         String::from_utf8_lossy(&out.stderr)
     );
 
-    // The hidden Nu-only `complete` leaf is unknown on the CLI and
-    // must not suggest itself.
+    // `complete` is a hidden CLI leaf: invocable by the generated
+    // shell-completion scripts as a data source, but never listed
+    // in help and never suggested for typos.
+    let out = fx.run(&["complete", "groups"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "work");
+    let out = fx.run(&["complete", "kinds"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let kinds = String::from_utf8_lossy(&out.stdout).into_owned();
+    for kind in ["default", "repo", "worktree"] {
+        assert!(
+            kinds.lines().any(|l| l == kind),
+            "kinds missing {kind}: {kinds}"
+        );
+    }
+    let out = fx.run(&["complete", "targets"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // Bare `complete` is a usage error (missing kind), not an
+    // unknown command.
     let out = fx.run(&["complete"]);
     assert_eq!(out.status.code(), Some(2));
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("unknown command: complete"), "{stderr}");
+    assert!(!stderr.contains("unknown command: complete"), "{stderr}");
+    // And it never suggests itself for typos.
+    let out = fx.run(&["complet"]);
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!stderr.contains("did you mean 'complete'"), "{stderr}");
 
     // Unknown help topic is a usage error naming the topic.

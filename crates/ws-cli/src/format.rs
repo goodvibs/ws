@@ -238,7 +238,7 @@ pub fn outcome(outcome: &Outcome) -> String {
                 ("deleted", r.deleted.to_string()),
             ]),
         },
-        Outcome::Completions(_) => String::new(),
+        Outcome::Completions(items) => items.join("\n"),
     }
 }
 
