@@ -45,13 +45,10 @@ pub enum RexAction {
 }
 
 impl RexAction {
-    /// Parse the subcommand token (the first token after `rex`).
-    pub fn from_token(token: Option<&str>) -> WsResult<Self> {
-        let Some(sub) = token else {
-            return Err(WsError::usage(
-                "usage: ws rex setup|status|unlink [--config PATH] [--force] [--json]",
-            ));
-        };
+    /// Parse the subcommand token (the first token after `rex`). A
+    /// bare `ws rex` never reaches here: like every bare group, it is
+    /// the generic group-usage error in the CLI front door.
+    pub fn from_token(sub: &str) -> WsResult<Self> {
         match sub {
             "setup" => Ok(Self::Setup),
             "status" => Ok(Self::Status),

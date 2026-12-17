@@ -8,9 +8,11 @@
 //!
 //! Remaining handwritten exceptions, by necessity: `rex` dispatch
 //! (its handler lives in the binaries; its leaves are tree nodes over
-//! the derived `RexArgs` spec), the `path --pick` wrapper and
-//! the shell-owned `cd`/`exec`/picker in `mod.nu`, dynamic completion
-//! content (discovery-driven), and `rex` dispatch itself.
+//! the derived `RexArgs` spec, and codegen projects those leaves and
+//! every group prefix into `mod.nu` — the shell section only owns the
+//! `rex-call` transport to the binary), the `path --pick` wrapper and
+//! the shell-owned `main`/`help` entry points, `cd`/`exec`/picker in
+//! `mod.nu`, and dynamic completion content (discovery-driven).
 
 use nu_bridge::{CmdFlag, CmdPositional, OutputKind};
 
@@ -384,10 +386,11 @@ pub fn suggest_from<'a>(input: &str, candidates: &[&'a str]) -> Option<&'a str> 
 }
 
 /// Suggestion for a mistyped top-level CLI command (tree first segments,
-/// in display order, plus `help`).
+/// in display order, plus `help`). Hidden (Nu-only) leaves never
+/// suggest themselves: `ws complete` is unknown, not a typo of itself.
 pub fn suggest_command(input: &str) -> Option<&'static str> {
     let mut names: Vec<&'static str> = Vec::new();
-    for node in COMMAND_TREE {
+    for node in COMMAND_TREE.iter().filter(|n| !n.hidden) {
         if !names.contains(&node.path[0]) {
             names.push(node.path[0]);
         }

@@ -288,6 +288,22 @@ fn cli_help_surface() {
         assert!(!out.stdout.is_empty(), "{args:?}");
     }
 
+    // Bare groups are usage errors with one shared shape, exit 2
+    // (the Nushell module generates the same message, same code).
+    for (group, usage) in [
+        ("rex", "usage: ws rex setup|status|unlink ..."),
+        ("child", "usage: ws child add|rm ..."),
+        ("worktree", "usage: ws worktree add|rm ..."),
+    ] {
+        let out = fx.run(&[group]);
+        assert_eq!(out.status.code(), Some(2), "{group}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(usage),
+            "{group}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
     // Unknown command suggests the closest match, exit 2.
     let out = fx.run(&["lst"]);
     assert_eq!(out.status.code(), Some(2));
@@ -296,6 +312,14 @@ fn cli_help_surface() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
+
+    // The hidden Nu-only `complete` leaf is unknown on the CLI and
+    // must not suggest itself.
+    let out = fx.run(&["complete"]);
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("unknown command: complete"), "{stderr}");
+    assert!(!stderr.contains("did you mean 'complete'"), "{stderr}");
 
     // Unknown help topic is a usage error naming the topic.
     let out = fx.run(&["help", "frobnicate"]);

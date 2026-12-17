@@ -148,6 +148,30 @@ def main [] {
         with-env {PATH: ($env.PATH | prepend $debug_bin | uniq)} {
             assert equal (ws --version) (^ws --version | str trim)
             assert equal (error-code { ws rex status }) io
+            # Bare groups exist as commands (generated from the tree):
+            # usage errors with the binary's message and code, not
+            # parser extra-positional fall-through to `main`.
+            assert equal (error-code { ws rex }) usage
+            rejects 'usage: ws child add|rm ...' { ws child }
+            rejects 'usage: ws worktree add|rm ...' { ws worktree }
+            rejects 'usage: ws rex setup|status|unlink ...' { ws rex }
+            # `ws help [topic]` mirrors the binary's help command, but
+            # rendered natively for this shell's surface: no `--json`
+            # (a CLI-only flag), and Nu-only `cd` resolves.
+            assert ((ws help rex) | str contains 'rex setup')
+            assert ((ws help rex setup) | str contains '--force')
+            assert ((ws help child add) | str contains 'child add')
+            assert (not ((ws help list) | str contains '--json'))
+            assert ((ws help cd) | str contains 'cd')
+            rejects 'unknown help topic: bogus' { ws help bogus }
+            # The original regression, automated: group `--help`
+            # parses and lists subcommands (typed leaves capture
+            # their help text via `any`).
+            assert ((ws rex --help) | str contains 'rex setup')
+            assert ((ws child --help) | str contains 'child add')
+            assert ((ws worktree --help) | str contains 'worktree add')
+            let rex_setup_help: any = (ws rex setup --help)
+            assert ($rex_setup_help | str contains '--force')
         }
     }
     print 'rust interfaces: ok'

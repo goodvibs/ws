@@ -150,8 +150,8 @@ fn run() -> CliResult<i32> {
         };
     }
     // One tree walk resolves the command path; group/unknown diagnostics
-    // keep their historical shapes (rex wording stays core-owned by
-    // `RexAction::from_token`).
+    // share one shape for every group (an unknown `rex` subcommand keeps
+    // its richer wording from `RexAction::from_token`).
     let res = ws_commands::command_spec::resolve_command_path(&argv);
     let Some(node) = res.node else {
         let group = res.path.join(" ");
@@ -172,9 +172,7 @@ fn run() -> CliResult<i32> {
                 ));
             }
             if group == "rex" {
-                return Err(err(
-                    rex_install::RexAction::from_token(Some(unknown)).unwrap_err()
-                ));
+                return Err(err(rex_install::RexAction::from_token(unknown).unwrap_err()));
             }
             let suggestion = ws_commands::command_spec::suggest_from(unknown, &segments)
                 .map(|s| format!(" (did you mean '{s}'?)"))
@@ -182,9 +180,6 @@ fn run() -> CliResult<i32> {
             return Err(err(WsError::usage(format!(
                 "unknown {group} command: {unknown}{suggestion}"
             ))));
-        }
-        if group == "rex" {
-            return Err(err(rex_install::RexAction::from_token(None).unwrap_err()));
         }
         return Err(err(WsError::usage(format!(
             "usage: ws {} {} ...",
@@ -322,7 +317,7 @@ fn rex_run(
     json_requested: bool,
 ) -> CliResult<i32> {
     let err = |e: WsError| (e, json_requested, None);
-    let action = rex_install::RexAction::from_token(Some(node.path[1]))
+    let action = rex_install::RexAction::from_token(node.path[1])
         .expect("tree leaf segment is a rex action");
     // Parse the full RexArgs spec for every leaf (per-leaf flag
     // filters still drive help/completion rendering), then apply

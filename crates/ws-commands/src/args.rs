@@ -276,12 +276,14 @@ pub struct CompleteArgs {
 /// resolved by the command tree in the CLI binary (which also threads
 /// install paths); this struct carries only the flags — enough to
 /// generate the `rex` inventory row that used to be hand-written. It
-/// deliberately stays out of `command_inventory!`: the dispatch and Nu
-/// tables are for handler-driven commands, and rex has neither a Nu
-/// surface nor a `Context`-only handler. The per-action flag sets
-/// (`--force` is setup-only) live on the tree leaves in
-/// `command_spec`, so `arg_usage` is empty: leaf names carry the
-/// subcommands.
+/// deliberately stays out of `command_inventory!`: the dispatch and
+/// plugin tables are for handler-driven commands, and rex has neither
+/// a plugin surface (`nu = false`) nor a `Context`-only handler. Its
+/// Nu wrappers are still generated — from the tree leaves in
+/// `command_spec` (per-action flag sets; `--force` is setup-only)
+/// over this spec — delegating to the binary through the shell-owned
+/// `rex-call` helper in `mod.nu`. `arg_usage` is empty: leaf names
+/// carry the subcommands.
 #[derive(NuArgs, Debug, Clone, PartialEq)]
 #[nu_command(
     name = "rex",
