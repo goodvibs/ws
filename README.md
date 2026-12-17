@@ -110,15 +110,15 @@ ws-commands  transport: one structural descriptor per command binds typed
 front doors  ws-cli (standalone `ws`), ws-nu (`nu_plugin_ws`), ws-gen
              (regeneration tooling). Thin: parse, dispatch, render.
 ws-rex       sibling installer library: renders the Rex Lua module
-             deterministically from the embedded template (artifact
-             format v3, with v1/v2 migration) and binds the absolute
+             deterministically from the embedded template (banner +
+             quoted-literal binding preamble) and binds the absolute
              `ws` path. Depends on ws-core only; ws-commands reaches
              it through an optional edge that only ws-cli enables.
 ```
 
 Each command's arguments are declared once on a typed args struct; the `NuArgs` derive in `nu-bridge-derive` generates the inventory row, the Nushell signature metadata, and the single parser both front doors share (via `nu-bridge`'s `ArgSource`, implemented by the CLI tokenizer and by the plugin's reduced call values). The plugin is one generic command instantiation (`nu_bridge::cmd`) fed by `ws-nu` hooks (context, error mapping, outcome rendering, completions). Context and settings are built once at each composition root from a captured environment; core never reads process env itself. The Lua Rex adapter is stateless — Rex RPCs, the picker, the validated layout callback, exactly one `session.create` per open — and persists nothing; there is no helper binary or registry.
 
-The mechanical regions of `nu/ws/mod.nu` and `integrations/rex/ws.lua` are generated from the same descriptors — regenerate and verify with `cargo run -p ws-gen -- write` / `-- check`. `ws rex setup` renders the canonical template embedded in `ws-rex` deterministically (artifact format v3: banner + metadata line + quoted-literal `ws` path binding preamble, covered by the body SHA-256); `ws rex status` verifies the installed module against those digests (current / stale / legacy / modified / unknown — setup refuses modified or unknown without `--force`) and reports whether the bound `ws` binary is executable. Intact v1/v2 installations migrate to v3 on setup.
+The mechanical regions of `nu/ws/mod.nu` and `integrations/rex/ws.lua` are generated from the same descriptors — regenerate and verify with `cargo run -p ws-gen -- write` / `-- check`. `ws rex setup` renders the canonical template embedded in `ws-rex` deterministically (banner + quoted-literal `ws` path binding preamble), publishes it via a sibling temp file + rename, and links it beside the Rex entry file; it overwrites locally edited current-format modules freely (back them up by hand if you care), refuses a pre-existing module without the banner+binding preamble (legacy/raw/older) without a one-time `--force`, and refuses a foreign `ws_rex.lua` file/link — or any directory — at the link path without `--force`. `ws rex status` parses the bound `ws` path back out of the installed module and reports whether that binary is executable.
 
 ## Verification
 

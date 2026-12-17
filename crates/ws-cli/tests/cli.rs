@@ -343,9 +343,9 @@ fn rex_template_keeps_installer_binding_points() {
     // Behavioral contract, not source-text: the canonical template
     // keeps the `nil` ws binding point the installer substitutes,
     // and no longer carries a store-helper binding point.
-    // That setup renders them as quoted literals under the artifact
-    // header (and status parses them back) is exercised end-to-end
-    // by `rex_install_binary_lifecycle_and_overwrite_protection`
+    // That setup renders it as a quoted literal (and status parses
+    // it back) is exercised end-to-end by
+    // `rex_install_binary_lifecycle_and_overwrite_protection`
     // below and by the installer's own unit tests in `ws-rex`.
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     let lua = std::fs::read_to_string(root.join("integrations/rex/ws.lua")).unwrap();
@@ -395,9 +395,8 @@ fn rex_install_binary_lifecycle_and_overwrite_protection() {
     let fx = Fixture::new();
     let data_home = fx.root.join("data-home");
     let config_home = fx.root.join("config-home");
-    // A stand-in executable for binding edits: an edited binding is
-    // never executed (there is no helper left to probe), but legacy
-    // pre-metadata recognition requires bound paths to be executable.
+    // A stand-in executable for binding edits: status reports the
+    // binding it finds and whether that path is executable.
     let other_stub = fx.root.join("other-ws");
     std::fs::write(&other_stub, "#!/bin/sh\nexit 0\n").unwrap();
     std::fs::set_permissions(&other_stub, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -420,108 +419,88 @@ fn rex_install_binary_lifecycle_and_overwrite_protection() {
     };
     let stderr = |out: &Output| String::from_utf8_lossy(&out.stderr).into_owned();
 
-    // Fresh setup installs a current (format v3) artifact; status
-    // reports the artifact and the single ws binding.
+    // Fresh setup renders the module; status reports the link and
+    // the single ws binding (no artifact/digest surface anymore).
     let out = run_rex(&["rex", "setup"]);
     assert!(out.status.success(), "fresh setup: {}", stderr(&out));
     assert!(module.exists(), "module rendered at {}", module.display());
     let out = run_rex(&["rex", "status", "--json"]);
     assert!(out.status.success(), "fresh status: {}", stderr(&out));
     let status = stdout_json(&out);
-    assert_eq!(status["artifact"]["classification"], "current");
-    assert_eq!(status["artifact"]["current"], true);
-    assert_eq!(status["artifact"]["format"], 3);
+    assert!(status.get("artifact").is_none(), "{status}");
     assert_eq!(status["ws_ok"], true);
+    assert!(status["ws_bin"].as_str().is_some_and(|s| !s.is_empty()));
     let obj = status.as_object().unwrap();
     assert!(!obj.contains_key("helper_protocol"), "{status}");
     assert!(!obj.contains_key("helper_coordinator"), "{status}");
     assert!(!obj.contains_key("store_bin"), "{status}");
     assert!(!obj.contains_key("store_ok"), "{status}");
 
-    // Binding-only edit: detected as modified, and setup refuses
-    // without --force.
-    let edited = std::fs::read_to_string(&module).unwrap().replace(
-        &exe.to_string_lossy().into_owned(),
-        &other_stub.to_string_lossy(),
-    );
+    // Binding-only edit: status reports the edited binding (the
+    // stub is executable, so ws_ok stays true), and plain setup
+    // rewrites the module back to the freshly rendered bytes.
+    let exe_str = exe.to_string_lossy().into_owned();
+    let edited = std::fs::read_to_string(&module)
+        .unwrap()
+        .replace(&exe_str, &other_stub.to_string_lossy());
     std::fs::write(&module, &edited).unwrap();
     let out = run_rex(&["rex", "status", "--json"]);
     assert!(out.status.success(), "edited status: {}", stderr(&out));
     let status = stdout_json(&out);
-    assert_eq!(status["artifact"]["classification"], "modified");
-    assert_eq!(status["artifact"]["intact"], false);
+    assert_eq!(
+        status["ws_bin"].as_str(),
+        Some(&*other_stub.to_string_lossy())
+    );
+    assert_eq!(status["ws_ok"], true);
     let out = run_rex(&["rex", "setup"]);
-    assert!(!out.status.success(), "setup must refuse a modified module");
     assert!(
-        stderr(&out).contains("locally modified"),
-        "{}",
+        out.status.success(),
+        "setup overwrites an edited module without --force: {}",
         stderr(&out)
     );
-    assert_eq!(std::fs::read_to_string(&module).unwrap(), edited);
-    let out = run_rex(&["rex", "setup", "--force"]);
-    assert!(out.status.success(), "forced setup: {}", stderr(&out));
+    let restored = std::fs::read_to_string(&module).unwrap();
+    assert!(restored.contains(&exe_str), "{restored}");
+    assert!(!restored.contains(&*other_stub.to_string_lossy()));
 
-    // Downgrading the header to format=1 yields an intact v1
-    // artifact (the v3 digest covers the same bytes the v1 rules
-    // cover): migratable without force. Editing its body makes it
-    // modified v1: refused without force.
-    let v1 = std::fs::read_to_string(&module)
-        .unwrap()
-        .replace("format=3", "format=1");
-    std::fs::write(&module, &v1).unwrap();
-    let out = run_rex(&["rex", "status", "--json"]);
-    assert!(out.status.success(), "v1 status: {}", stderr(&out));
-    let status = stdout_json(&out);
-    assert_eq!(status["artifact"]["classification"], "legacy");
-    assert_eq!(status["artifact"]["format"], 1);
-    assert_eq!(status["artifact"]["intact"], true);
-    let out = run_rex(&["rex", "setup"]);
-    assert!(out.status.success(), "v1 migration: {}", stderr(&out));
-    let v1_edited = std::fs::read_to_string(&module)
-        .unwrap()
-        .replace("format=3", "format=1")
-        .replace("local M = {}", "local M = { -- edited\n}");
-    std::fs::write(&module, &v1_edited).unwrap();
-    let out = run_rex(&["rex", "setup"]);
-    assert!(!out.status.success(), "modified v1 must be refused");
-    assert_eq!(std::fs::read_to_string(&module).unwrap(), v1_edited);
-    let out = run_rex(&["rex", "setup", "--force"]);
-    assert!(out.status.success(), "forced v1 replace: {}", stderr(&out));
-
-    // The raw canonical template (the old installer's copy) and a
-    // pre-metadata module with executable bindings both migrate
-    // without force.
+    // An edited current-format body is overwritten by plain
+    // setup. The raw canonical template (an old installer's
+    // copy) and a pre-metadata long-string module have no
+    // banner+binding preamble, so they need a one-time --force —
+    // there is no migration or digest verification anymore.
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     let template = std::fs::read_to_string(root.join("integrations/rex/ws.lua")).unwrap();
-    std::fs::write(&module, &template).unwrap();
-    let out = run_rex(&["rex", "setup"]);
-    assert!(
-        out.status.success(),
-        "raw template migration: {}",
-        stderr(&out)
-    );
-    std::fs::write(
-        &module,
-        format!(
-            "local PACKAGED_WS_BIN = [[{}]]\nlocal PACKAGED_STORE_BIN = [[{}]]\nreturn {{}}\n",
-            other_stub.display(),
-            other_stub.display()
+    let edited_body = std::fs::read_to_string(&module)
+        .unwrap()
+        .replace("local M = {}", "local M = { -- edited\n}");
+    for (label, content, force) in [
+        ("edited body", edited_body, false),
+        ("raw template", template, true),
+        (
+            "legacy long-string module",
+            format!(
+                "local PACKAGED_WS_BIN = [[{}]]\nlocal PACKAGED_STORE_BIN = [[{}]]\nreturn {{}}\n",
+                other_stub.display(),
+                other_stub.display()
+            ),
+            true,
         ),
-    )
-    .unwrap();
-    let out = run_rex(&["rex", "setup"]);
-    assert!(out.status.success(), "legacy migration: {}", stderr(&out));
-    let out = run_rex(&["rex", "status", "--json"]);
-    assert!(
-        out.status.success(),
-        "post-migration status: {}",
-        stderr(&out)
-    );
-    assert_eq!(stdout_json(&out)["artifact"]["classification"], "current");
+    ] {
+        std::fs::write(&module, &content).unwrap();
+        let mut args = vec!["rex", "setup"];
+        if force {
+            args.push("--force");
+        }
+        let out = run_rex(&args);
+        assert!(out.status.success(), "{label} overwrite: {}", stderr(&out));
+        let out = run_rex(&["rex", "status", "--json"]);
+        assert!(out.status.success(), "{label} status: {}", stderr(&out));
+        assert_eq!(stdout_json(&out)["ws_ok"], true, "{label}");
+    }
 
     // Concurrent double setup converges on one clean result: at
-    // least one wins, the loser (if any) reports the change, and
-    // no staging debris remains.
+    // least one wins, the loser (if any) fails with a plain io
+    // error rather than corrupting the install, and no temp-file
+    // debris remains.
     std::fs::remove_file(&module).unwrap();
     let link = config_home.join("rex").join("ws_rex.lua");
     let _ = std::fs::remove_file(&link);
@@ -556,8 +535,11 @@ fn rex_install_binary_lifecycle_and_overwrite_protection() {
     for out in [&out1, &out2] {
         if !out.status.success() {
             let msg = stderr(out);
+            let explained = ["could not link", "refusing to overwrite"]
+                .iter()
+                .any(|needle| msg.contains(needle));
             assert!(
-                msg.contains("changed during setup") || msg.contains("refusing to overwrite"),
+                explained,
                 "loser must explain itself: status={:?} stderr={msg} stdout={}",
                 out.status,
                 String::from_utf8_lossy(&out.stdout)
@@ -566,7 +548,16 @@ fn rex_install_binary_lifecycle_and_overwrite_protection() {
     }
     let out = run_rex(&["rex", "status", "--json"]);
     assert!(out.status.success(), "post-race status: {}", stderr(&out));
-    assert_eq!(stdout_json(&out)["artifact"]["classification"], "current");
+    assert_eq!(stdout_json(&out)["ws_ok"], true);
+    // The surviving module is the intact rendered text, not just
+    // a parseable binding.
+    let module_text = std::fs::read_to_string(&module).unwrap();
+    assert!(
+        module_text.starts_with("-- ws-rex managed module:"),
+        "{module_text}"
+    );
+    assert!(module_text.contains("local PACKAGED_WS_BIN = \""));
+    assert!(module_text.contains("local M = {}"));
     let debris: Vec<_> = std::fs::read_dir(module.parent().unwrap())
         .unwrap()
         .filter_map(|e| e.ok())
@@ -577,8 +568,8 @@ fn rex_install_binary_lifecycle_and_overwrite_protection() {
     // Doctor model: a successfully produced status report for a
     // broken installation is result data (stdout, exit 0, empty
     // stderr) in both modes. Install via a deletable copy of the
-    // ws binary, then remove the copy so the artifact stays intact
-    // while its ws binding breaks.
+    // ws binary, then remove the copy so the module stays
+    // installed while its ws binding breaks.
     let ws_copy = fx.root.join("ws-copy");
     std::fs::copy(&exe, &ws_copy).unwrap();
     std::fs::set_permissions(&ws_copy, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -606,7 +597,7 @@ fn rex_install_binary_lifecycle_and_overwrite_protection() {
     assert!(stderr(&out).is_empty(), "stderr: {}", stderr(&out));
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
     assert!(text.contains("unavailable"), "{text}");
-    assert!(text.contains("Artifact: current"), "{text}");
+    assert!(!text.contains("Artifact:"), "{text}");
     let out = run_rex(&["rex", "status", "--json"]);
     assert!(
         out.status.success(),
@@ -615,7 +606,7 @@ fn rex_install_binary_lifecycle_and_overwrite_protection() {
     );
     assert!(stderr(&out).is_empty());
     let status = stdout_json(&out);
-    assert_eq!(status["artifact"]["classification"], "current");
+    assert!(status.get("artifact").is_none(), "{status}");
     assert_eq!(status["ws_ok"], false);
 
     // Failed inspections stay errors: module missing behind an
@@ -668,6 +659,18 @@ fn rex_install_binary_lifecycle_and_overwrite_protection() {
         unlink.as_object().unwrap().contains_key("entry_file"),
         "{unlink}"
     );
+
+    // A directory at the link path is never replaced, even with
+    // --force.
+    std::fs::create_dir_all(&link).unwrap();
+    let out = run_rex(&["rex", "setup", "--force"]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("refusing to replace directory"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(link.is_dir());
 }
 
 #[test]

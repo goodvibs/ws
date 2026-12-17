@@ -251,8 +251,7 @@ fn execute_rex(_cli: &CliContext, _action: RexAction, _p: &Parsed) -> WsResult<C
 }
 
 /// The single JSON projection for a successful `ws rex` outcome:
-/// one `"status":"ok"` envelope per variant, artifact details via
-/// the derived `Serialize` on `ArtifactInfo`.
+/// one `"status":"ok"` envelope per variant.
 #[cfg(feature = "rex-install")]
 pub fn rex_json_value(outcome: &ws_rex::install::InstallOutcome) -> serde_json::Value {
     use ws_rex::install::InstallOutcome;
@@ -277,7 +276,6 @@ pub fn rex_json_value(outcome: &ws_rex::install::InstallOutcome) -> serde_json::
             entry_file,
             ws_bin,
             ws_ok,
-            artifact,
         } => {
             serde_json::json!({
                 "status": "ok",
@@ -286,7 +284,6 @@ pub fn rex_json_value(outcome: &ws_rex::install::InstallOutcome) -> serde_json::
                 "entry_file": entry_file.to_string_lossy(),
                 "ws_bin": ws_bin,
                 "ws_ok": ws_ok,
-                "artifact": serde_json::to_value(artifact).unwrap_or(serde_json::Value::Null),
             })
         }
         InstallOutcome::Unlink {

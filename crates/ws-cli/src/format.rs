@@ -259,7 +259,7 @@ fn shell_quote(path: &str) -> String {
 
 /// Human text for one `ws rex` lifecycle outcome.
 pub fn rex(outcome: &ws_commands::InstallOutcome) -> String {
-    use ws_commands::{ArtifactClass, InstallOutcome};
+    use ws_commands::InstallOutcome;
     match outcome {
         InstallOutcome::Setup {
             already_linked,
@@ -300,7 +300,6 @@ pub fn rex(outcome: &ws_commands::InstallOutcome) -> String {
             entry_file,
             ws_bin,
             ws_ok,
-            artifact,
         } => {
             let binding = match ws_bin {
                 None => "not configured".to_string(),
@@ -309,58 +308,17 @@ pub fn rex(outcome: &ws_commands::InstallOutcome) -> String {
             let mut chunks = vec![
                 "Rex module linked.".to_string(),
                 fields(&[
-                    ("Artifact", artifact.classification.as_str().to_string()),
                     ("Link", link.display().to_string()),
                     ("Module", module.display().to_string()),
                     ("Config", entry_file.display().to_string()),
                 ]),
                 section("Bindings", &fields(&[("ws", binding)])),
             ];
-            let config_arg = shell_quote(&entry_file.display().to_string());
-            let bindings_broken = !ws_ok;
-            let hint = match artifact.classification {
-                ArtifactClass::Modified | ArtifactClass::Unknown => {
-                    let what = if artifact.classification == ArtifactClass::Modified {
-                        "locally modified module"
-                    } else {
-                        "unrecognized module file"
-                    };
-                    if bindings_broken {
-                        format!(
-                            "hint: run `ws rex setup --force --config {config_arg}` to replace the {what} and restore the binding."
-                        )
-                    } else {
-                        format!(
-                            "hint: run `ws rex setup --force --config {config_arg}` to replace the {what}."
-                        )
-                    }
-                }
-                ArtifactClass::Legacy | ArtifactClass::Stale => {
-                    let action = if artifact.classification == ArtifactClass::Legacy {
-                        "to migrate the legacy installation"
-                    } else {
-                        "to update the stale template"
-                    };
-                    if bindings_broken {
-                        format!(
-                            "hint: run `ws rex setup --config {config_arg}` {action} and restore the binding."
-                        )
-                    } else {
-                        format!("hint: run `ws rex setup --config {config_arg}` {action}.")
-                    }
-                }
-                ArtifactClass::Current => {
-                    if bindings_broken {
-                        format!(
-                            "hint: run `ws rex setup --config {config_arg}` to restore the missing binding."
-                        )
-                    } else {
-                        String::new()
-                    }
-                }
-            };
-            if !hint.is_empty() {
-                chunks.push(hint);
+            if !ws_ok {
+                let config_arg = shell_quote(&entry_file.display().to_string());
+                chunks.push(format!(
+                    "hint: run `ws rex setup --config {config_arg}` to restore the missing binding."
+                ));
             }
             chunks.join("\n\n")
         }
@@ -739,30 +697,13 @@ USAGE:
         std::path::PathBuf::from(format!("/tmp/demo/{suffix}"))
     }
 
-    fn rex_artifact(classification: ws_commands::ArtifactClass) -> ws_commands::ArtifactInfo {
-        use ws_commands::ArtifactClass;
-        ws_commands::ArtifactInfo {
-            legacy: classification == ArtifactClass::Legacy,
-            format: Some(3),
-            template_sha256: Some("0e16".to_string()),
-            intact: classification != ArtifactClass::Modified,
-            current: classification == ArtifactClass::Current,
-            classification,
-        }
-    }
-
-    fn rex_status(
-        classification: ws_commands::ArtifactClass,
-        ws_bin: Option<String>,
-        ws_ok: bool,
-    ) -> ws_commands::InstallOutcome {
+    fn rex_status(ws_bin: Option<String>, ws_ok: bool) -> ws_commands::InstallOutcome {
         ws_commands::InstallOutcome::Status {
             link: rex_path("cfg/rex/ws_rex.lua"),
             module: rex_path("data/ws/rex/ws.lua"),
             entry_file: rex_path("cfg/rex/init.lua"),
             ws_bin,
             ws_ok,
-            artifact: rex_artifact(classification),
         }
     }
 
@@ -798,68 +739,32 @@ USAGE:
 
     #[test]
     fn rex_status_goldens() {
-        use ws_commands::ArtifactClass;
         let (link, module, entry) = (
             "/tmp/demo/cfg/rex/ws_rex.lua",
             "/tmp/demo/data/ws/rex/ws.lua",
             "/tmp/demo/cfg/rex/init.lua",
         );
         let ws = "/tmp/demo/bin/ws";
-        let top = |word: &str| {
-            format!(
-                "Rex module linked.\n\nArtifact: {word}\nLink    : {link}\nModule  : {module}\nConfig  : {entry}"
-            )
-        };
-        let bindings_ok = format!("Bindings:\n  ws: ok  {ws}");
-        // Healthy: current artifact, working ws binding, no hint.
+        let top =
+            format!("Rex module linked.\n\nLink  : {link}\nModule: {module}\nConfig: {entry}");
+        // Healthy: linked, working ws binding, no hint.
         assert_eq!(
-            super::rex(&rex_status(
-                ArtifactClass::Current,
-                Some(ws.to_string()),
-                true,
-            )),
-            format!("{}\n\n{bindings_ok}", top("current"))
+            super::rex(&rex_status(Some(ws.to_string()), true)),
+            format!("{top}\n\nBindings:\n  ws: ok  {ws}")
         );
         // Bound ws binary is not executable: report stays on the
         // success path with a restore hint.
         assert_eq!(
-            super::rex(&rex_status(
-                ArtifactClass::Current,
-                Some(ws.to_string()),
-                false,
-            )),
+            super::rex(&rex_status(Some(ws.to_string()), false)),
             format!(
-                "{}\n\nBindings:\n  ws: unavailable  {ws}\n\nhint: run `ws rex setup --config {entry}` to restore the missing binding.",
-                top("current")
-            )
-        );
-        // Modified artifact: --force remediation.
-        assert_eq!(
-            super::rex(&rex_status(
-                ArtifactClass::Modified,
-                Some(ws.to_string()),
-                true,
-            )),
-            format!(
-                "{}\n\n{bindings_ok}\n\nhint: run `ws rex setup --force --config {entry}` to replace the locally modified module.",
-                top("modified")
+                "{top}\n\nBindings:\n  ws: unavailable  {ws}\n\nhint: run `ws rex setup --config {entry}` to restore the missing binding."
             )
         );
         // Unconfigured binding.
         assert_eq!(
-            super::rex(&rex_status(ArtifactClass::Current, None, false)),
+            super::rex(&rex_status(None, false)),
             format!(
-                "{}\n\nBindings:\n  ws: not configured\n\nhint: run `ws rex setup --config {entry}` to restore the missing binding.",
-                top("current")
-            )
-        );
-        // Combined modified artifact + missing binding: one
-        // coherent --force remediation.
-        assert_eq!(
-            super::rex(&rex_status(ArtifactClass::Modified, None, false)),
-            format!(
-                "{}\n\nBindings:\n  ws: not configured\n\nhint: run `ws rex setup --force --config {entry}` to replace the locally modified module and restore the binding.",
-                top("modified")
+                "{top}\n\nBindings:\n  ws: not configured\n\nhint: run `ws rex setup --config {entry}` to restore the missing binding."
             )
         );
     }

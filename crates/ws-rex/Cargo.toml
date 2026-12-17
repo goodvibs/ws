@@ -7,8 +7,6 @@ description = "Rex integration installer for ws (used by the Lua adapter setup)"
 
 [dependencies]
 ws-core = { path = "../ws-core" }
-serde = { version = "1", features = ["derive"] }
-sha2 = "0.10"
 
 [lints]
 workspace = true

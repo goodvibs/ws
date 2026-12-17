@@ -12,11 +12,12 @@ local M = {}
 
 -- Bound by `ws rex setup` (or the installer), independent of GUI PATH.
 -- Setup embeds this exact template, removes the `nil`
--- placeholder line below, and prepends the artifact preamble:
--- banner, metadata (template/body SHA-256 covering the binding
--- assignments too), and the quoted absolute-path binding literals
--- that `ws rex status` verifies byte-for-byte. Keep the placeholder
--- lines verbatim: the installer removes them by line prefix.
+-- placeholder line below, and prepends a banner plus the quoted
+-- absolute-path binding literal (`ws rex status` parses it back
+-- to report the bound binary). Setup rewrites the installed
+-- module whenever the rendered bytes differ, so do not edit the
+-- installed copy. Keep the placeholder line verbatim: the
+-- installer removes it by line prefix.
 local PACKAGED_WS_BIN = nil
 
 -- GENERATED-BEGIN: argv prefixes and flag spellings from the ws-core registry (codegen.rs). Do not edit by hand; regenerate with: cargo run -p ws-gen -- rex-lua
