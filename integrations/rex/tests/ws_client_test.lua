@@ -15,6 +15,12 @@ package.path = here .. "/?.lua;" .. package.path
 
 -- Minimal JSON codec standing in for rex.json --------------------------------
 
+-- Optional: `utf8` only exists in Lua 5.3+ (absent under LuaJIT);
+-- bind it locally via rawget so the lua51-based Selene std stays
+-- honest without a fake global declaration.
+-- selene: allow(global_usage)
+local utf8 = rawget(_G, "utf8")
+
 local function json_decode(text)
   local i, n = 1, #text
   local parse_value
@@ -335,6 +341,7 @@ rex.client = {
 }
 rex.setup = function() end
 
+-- selene: allow(global_usage)
 _G.rex = rex
 
 local M = dofile(here .. "/../ws.lua")

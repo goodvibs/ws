@@ -1,0 +1,7 @@
+# Selene lint configuration.
+#
+# `rex` std (rex.yml, checked in beside this file) layers the
+# host-injected Rex API on stock lua51. Everything else stays at
+# Selene defaults — undefined variables, mismatched argument counts,
+# unused variables, and shadowing all gate `just check`.
+std = "rex"

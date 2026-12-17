@@ -1,0 +1,50 @@
+# Selene standard library for the Rex-embedded `ws` adapter.
+#
+# Selene comes with stock stds (lua51, lua54, ...), but the Rex host
+# injects a `rex` global that no stock std knows. This file layers
+# the used `rex.*` API surface on top of lua51 (a conservative
+# compatibility baseline — the repo does not establish which Lua
+# runtime Rex embeds). Dotted keys create implicit read-only parent
+# tables, so `rex` is a table global, not a function; undeclared
+# members such as `rex.nonexistent` still error.
+#
+# `selene.toml` selects this std with `std = "rex"`. Keep the member
+# list in sync with the calls in integrations/rex/ws.lua and the
+# fake in integrations/rex/tests/ws_client_test.lua.
+base: lua51
+name: rex
+globals:
+  rex.action:
+    args:
+      - type: table
+  rex.bind:
+    args:
+      - type: string
+      - type: string
+  rex.call:
+    args:
+      - type: string
+      - type: table
+  rex.exec:
+    args:
+      - type: table
+      - type: table
+  rex.json.decode:
+    args:
+      - type: string
+  rex.json.encode:
+    args:
+      - type: any
+  rex.layout.block:
+    args:
+      - type: table
+  rex.client.queue:
+    args:
+      - type: string
+      - type: table
+  rex.ui.pick:
+    args:
+      - type: table
+  rex.ui.input:
+    args:
+      - type: table
