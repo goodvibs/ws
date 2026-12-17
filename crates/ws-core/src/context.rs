@@ -15,7 +15,6 @@ pub const ENV_KEYS: &[&str] = &[
     "XDG_DATA_HOME",
     "PATH",
     "REX_CONFIG",
-    "WS_REX_LUA",
 ];
 
 /// Typed snapshot of the environment variables core selection reads.
@@ -31,7 +30,6 @@ pub struct CapturedEnv {
     pub xdg_data_home: Option<String>,
     pub path: Option<String>,
     pub rex_config: Option<String>,
-    pub ws_rex_lua: Option<String>,
 }
 
 impl CapturedEnv {
@@ -49,7 +47,6 @@ impl CapturedEnv {
                 "XDG_DATA_HOME" => captured.xdg_data_home = Some(value),
                 "PATH" => captured.path = Some(value),
                 "REX_CONFIG" => captured.rex_config = Some(value),
-                "WS_REX_LUA" => captured.ws_rex_lua = Some(value),
                 _ => {}
             }
         }
@@ -69,7 +66,6 @@ impl CapturedEnv {
             "XDG_DATA_HOME" => self.xdg_data_home.as_deref(),
             "PATH" => self.path.as_deref(),
             "REX_CONFIG" => self.rex_config.as_deref(),
-            "WS_REX_LUA" => self.ws_rex_lua.as_deref(),
             _ => None,
         }
     }

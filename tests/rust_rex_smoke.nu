@@ -145,8 +145,8 @@ start
             | save --force ($tmp | path join cfg ws.toml)
         # Real setup path: renders the embedded template with only
         # the ws path bound, links it beside init.lua. Run under
-        # `env -i` so an inherited WS_REX_LUA/WS_REX_HELPER from the
-        # developer environment cannot leak into the exercise.
+        # `env -i` so developer-environment variables cannot leak
+        # into the exercise.
         let setup_envs = [
             $"HOME=($tmp | path join home)"
             'PATH=/usr/bin:/bin:/usr/sbin:/sbin'

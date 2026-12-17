@@ -412,7 +412,6 @@ fn rex_install_binary_lifecycle_and_overwrite_protection() {
             .env("XDG_DATA_HOME", &data_home)
             .env("XDG_CONFIG_HOME", &config_home)
             .env_remove("REX_CONFIG")
-            .env_remove("WS_REX_LUA")
             .env_remove("XDG_STATE_HOME")
             .output()
             .unwrap()
@@ -463,10 +462,9 @@ fn rex_install_binary_lifecycle_and_overwrite_protection() {
     assert!(!restored.contains(&*other_stub.to_string_lossy()));
 
     // An edited current-format body is overwritten by plain
-    // setup. The raw canonical template (an old installer's
-    // copy) and a pre-metadata long-string module have no
-    // banner+binding preamble, so they need a one-time --force —
-    // there is no migration or digest verification anymore.
+    // setup. The raw canonical template and an unrecognized
+    // long-string module have no banner+binding preamble, so
+    // they need a one-time --force.
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     let template = std::fs::read_to_string(root.join("integrations/rex/ws.lua")).unwrap();
     let edited_body = std::fs::read_to_string(&module)
@@ -476,7 +474,7 @@ fn rex_install_binary_lifecycle_and_overwrite_protection() {
         ("edited body", edited_body, false),
         ("raw template", template, true),
         (
-            "legacy long-string module",
+            "unrecognized long-string module",
             format!(
                 "local PACKAGED_WS_BIN = [[{}]]\nlocal PACKAGED_STORE_BIN = [[{}]]\nreturn {{}}\n",
                 other_stub.display(),
@@ -514,7 +512,6 @@ fn rex_install_binary_lifecycle_and_overwrite_protection() {
             .env("XDG_DATA_HOME", &data_home)
             .env("XDG_CONFIG_HOME", &config_home)
             .env_remove("REX_CONFIG")
-            .env_remove("WS_REX_LUA")
             .env_remove("XDG_STATE_HOME")
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
@@ -582,7 +579,6 @@ fn rex_install_binary_lifecycle_and_overwrite_protection() {
         .env("XDG_DATA_HOME", &data_home)
         .env("XDG_CONFIG_HOME", &config_home)
         .env_remove("REX_CONFIG")
-        .env_remove("WS_REX_LUA")
         .env_remove("XDG_STATE_HOME")
         .output()
         .unwrap();
