@@ -6,4 +6,4 @@
 -- user's palette runs.
 local M = require("ws_rex")
 
-M.setup({})
+M.setup {}

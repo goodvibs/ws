@@ -1,0 +1,13 @@
+# StyLua configuration — matched to the pre-existing hand style of the
+# Lua sources (2-space indent, double quotes) so adoption is a pure
+# reformat. See README "Verification" / justfile.
+column_width = 120
+line_endings = "Unix"
+indent_type = "Spaces"
+indent_width = 2
+quote_style = "AutoPreferDouble"
+# Keep the idiomatic single-table-argument call form
+# (rex.action{ ... }, rex.layout.block{ ... }).
+call_parentheses = "NoSingleTable"
+# Expand one-liner guards onto their own lines (canonical StyLua).
+collapse_simple_statement = "Never"

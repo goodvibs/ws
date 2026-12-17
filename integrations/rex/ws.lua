@@ -20,6 +20,7 @@ local M = {}
 -- installer removes it by line prefix.
 local PACKAGED_WS_BIN = nil
 
+-- stylua: ignore start
 -- GENERATED-BEGIN: argv prefixes and flag spellings from the ws-core registry (codegen.rs). Do not edit by hand; regenerate with: cargo run -p ws-gen -- rex-lua
 local WS_COMMANDS = {
     list = { "list" },
@@ -57,13 +58,16 @@ local function argv_for(key)
     return argv
 end
 -- GENERATED-END
+-- stylua: ignore end
 
 local function home_dir()
   return os.getenv("HOME") or ""
 end
 
 local function trim(s)
-  if type(s) ~= "string" then return "" end
+  if type(s) ~= "string" then
+    return ""
+  end
   return (s:gsub("^%s+", ""):gsub("%s+$", ""))
 end
 
@@ -89,24 +93,34 @@ end
 
 local function basename(path)
   local cleaned = path:gsub("/+$", "")
-  if cleaned == "" then return "/" end
+  if cleaned == "" then
+    return "/"
+  end
   return cleaned:match("([^/]+)$") or cleaned
 end
 
 local function dirname(path)
-  if type(path) ~= "string" then return nil end
+  if type(path) ~= "string" then
+    return nil
+  end
   return path:match("^(.*)/[^/]+$")
 end
 
 local function shell_quote(s)
-  if s:match("^[%w%-%._/:%+=,@]+$") then return s end
+  if s:match("^[%w%-%._/:%+=,@]+$") then
+    return s
+  end
   return "'" .. s:gsub("'", "'\\''") .. "'"
 end
 
 local function ws_bin(opts)
   local explicit = trim(opts and opts.ws_bin)
-  if explicit == "" then explicit = trim(os.getenv("WS_BIN")) end
-  if explicit ~= "" then return expand_path(explicit) end
+  if explicit == "" then
+    explicit = trim(os.getenv("WS_BIN"))
+  end
+  if explicit ~= "" then
+    return expand_path(explicit)
+  end
   assert(PACKAGED_WS_BIN, "Run ws rex setup to bind the ws executable")
   return PACKAGED_WS_BIN
 end
@@ -123,7 +137,9 @@ local function exec_env(opts)
   end
 
   local wb = ws_bin(opts)
-  if wb:sub(1, 1) == "/" then add_dir(dirname(wb)) end
+  if wb:sub(1, 1) == "/" then
+    add_dir(dirname(wb))
+  end
 
   local base_path = os.getenv("PATH") or "/usr/bin:/bin"
   for dir in base_path:gmatch("[^:]+") do
@@ -177,7 +193,9 @@ local function client_exec(cmd, stdin, opts)
 end
 
 local function raise_for(result)
-  if result.ok then return result.stdout end
+  if result.ok then
+    return result.stdout
+  end
   error(result.diag and result.diag.message or result.message, 0)
 end
 
@@ -198,9 +216,13 @@ local function exec_json(cmd, stdin, opts)
 end
 
 local function workspace_path(target, opts)
-  if trim(target) == "" then error("Workspace path is required", 0) end
+  if trim(target) == "" then
+    error("Workspace path is required", 0)
+  end
   local path_cmd = { ws_bin(opts) }
-  for _, a in ipairs(argv_for("path")) do table.insert(path_cmd, a) end
+  for _, a in ipairs(argv_for("path")) do
+    table.insert(path_cmd, a)
+  end
   table.insert(path_cmd, target)
   local out = exec(path_cmd, nil, opts)
   return (out:gsub("\n$", ""))
@@ -208,7 +230,9 @@ end
 
 local function run_ws_json(argv, opts)
   local cmd = { ws_bin(opts) }
-  for _, arg in ipairs(argv) do table.insert(cmd, arg) end
+  for _, arg in ipairs(argv) do
+    table.insert(cmd, arg)
+  end
   table.insert(cmd, "--json")
   return exec_json(cmd, nil, opts)
 end
@@ -217,11 +241,15 @@ end
 
 function M.terminal_block(cwd, command, extra_opts)
   local options = { cwd = cwd }
-  if command ~= nil then options.command = command end
-  if type(extra_opts) == "table" then
-    for k, v in pairs(extra_opts) do options[k] = v end
+  if command ~= nil then
+    options.command = command
   end
-  return rex.layout.block{
+  if type(extra_opts) == "table" then
+    for k, v in pairs(extra_opts) do
+      options[k] = v
+    end
+  end
+  return rex.layout.block {
     flavor = "com.superlogical.terminal.shell",
     options = options,
   }
@@ -281,7 +309,9 @@ function M.agent_argv(base_argv, agent)
   if base_argv == nil then
     argv = { "agent" }
   elseif type(base_argv) == "string" then
-    if trim(base_argv) == "" then error("agent command must be non-empty", 0) end
+    if trim(base_argv) == "" then
+      error("agent command must be non-empty", 0)
+    end
     argv = { base_argv }
   elseif type(base_argv) == "table" and #base_argv > 0 then
     for i, item in ipairs(base_argv) do
@@ -294,8 +324,7 @@ function M.agent_argv(base_argv, agent)
     error("agent_argv base must be a command string or non-empty array of strings", 0)
   end
 
-  local normalized = (type(agent) == "table" and type(agent.flags) == "table")
-    and agent or normalize_agent(agent)
+  local normalized = (type(agent) == "table" and type(agent.flags) == "table") and agent or normalize_agent(agent)
   for _, flag in ipairs(normalized.flags) do
     table.insert(argv, flag)
   end
@@ -326,18 +355,24 @@ end
 
 function M.ws_config_path()
   local from_env = trim(os.getenv("WS_CONFIG") or "")
-  if from_env ~= "" then return expand_path(from_env) end
+  if from_env ~= "" then
+    return expand_path(from_env)
+  end
   local xdg = trim(os.getenv("XDG_CONFIG_HOME") or "")
-  if xdg ~= "" then return expand_path(xdg) .. "/ws/config.toml" end
+  if xdg ~= "" then
+    return expand_path(xdg) .. "/ws/config.toml"
+  end
   return home_dir() .. "/.config/ws/config.toml"
 end
 
 function M.empty_picker_guidance()
   local cfg = tilde_path(M.ws_config_path())
-  return "No workspaces found. Add a group or pin to " .. cfg .. ", for example:\n\n"
+  return "No workspaces found. Add a group or pin to "
+    .. cfg
+    .. ", for example:\n\n"
     .. "[groups]\n"
-    .. "projects = \"~/Projects\"\n\n"
-    .. "pins = [\"~/dotfiles\"]\n\n"
+    .. 'projects = "~/Projects"\n\n'
+    .. 'pins = ["~/dotfiles"]\n\n'
     .. "Then run `ws list` to verify."
 end
 
@@ -367,9 +402,15 @@ local function select_session(ctx, sid, window_id)
   -- instead of recommending a blind re-create.
   if interactive(ctx) and ctx.client_id then
     local ok, res, err = pcall(rex.client.queue, "session.select", { session_id = sid, window_id = window_id })
-    if not ok then return false, res end
-    if err ~= nil then return false, err end
-    if res == false then return false, "session.select refused" end
+    if not ok then
+      return false, res
+    end
+    if err ~= nil then
+      return false, err
+    end
+    if res == false then
+      return false, "session.select refused"
+    end
   end
   return true
 end
@@ -386,7 +427,11 @@ local function fresh_idempotency_key()
   idempotency_counter = idempotency_counter + 1
   local entropy = tostring({}):gsub("[^%w]", "")
   return table.concat({
-    "ws", tostring(os.time()), tostring(os.clock()), tostring(idempotency_counter), entropy,
+    "ws",
+    tostring(os.time()),
+    tostring(os.clock()),
+    tostring(idempotency_counter),
+    entropy,
   }, "-")
 end
 
@@ -437,9 +482,15 @@ local function reason_of(err)
   if type(err) == "table" then
     local msg = trim(err.message or "")
     local code = trim(err.code or "")
-    if msg ~= "" and code ~= "" then return msg .. " (code=" .. code .. ")" end
-    if msg ~= "" then return msg end
-    if code ~= "" then return code end
+    if msg ~= "" and code ~= "" then
+      return msg .. " (code=" .. code .. ")"
+    end
+    if msg ~= "" then
+      return msg
+    end
+    if code ~= "" then
+      return code
+    end
     return "session.create failed"
   end
   return tostring(err)
@@ -452,8 +503,10 @@ local function uncertain_create(path, reason)
   return {
     kind = "uncertain",
     path = path,
-    message = "Uncertain session.create outcome (" .. reason
-      .. "): a session may have been created for " .. path
+    message = "Uncertain session.create outcome ("
+      .. reason
+      .. "): a session may have been created for "
+      .. path
       .. ". Verify with `rex ls --short=false` before opening it again.",
   }
 end
@@ -509,29 +562,34 @@ local function attempt_open(ctx, target, open_opts, setup_opts)
   local window_id = type(first) == "table" and first.window_id or nil
   local selected, sel_err = select_session(ctx, sid, window_id)
   if not selected then
-    return nil, {
-      kind = "selection_failed",
-      path = path,
-      session_id = sid,
-      message = "Session " .. sid .. " was created for " .. path
-        .. " but selecting it failed: " .. tostring(sel_err),
-    }
+    return nil,
+      {
+        kind = "selection_failed",
+        path = path,
+        session_id = sid,
+        message = "Session " .. sid .. " was created for " .. path .. " but selecting it failed: " .. tostring(sel_err),
+      }
   end
   return { session_id = sid, path = path }
 end
 
 function M.open(ctx, target, open_opts, opts)
   local result, failure = attempt_open(ctx, target, open_opts, opts)
-  if not result then error(failure.message, 0) end
+  if not result then
+    error(failure.message, 0)
+  end
   return result
 end
-
 
 function M.create_worktree(ctx, repo, branch, base, parent, agent_opts, setup_opts)
   repo = trim(repo)
   branch = trim(branch)
-  if repo == "" then error("Repository target is required", 0) end
-  if branch == "" then error("Branch name is required", 0) end
+  if repo == "" then
+    error("Repository target is required", 0)
+  end
+  if branch == "" then
+    error("Branch name is required", 0)
+  end
 
   validate_launch(agent_opts, setup_opts)
 
@@ -569,7 +627,9 @@ end
 -- Action & keybinding registration --------------------------------------------
 
 local function icon_for_kind(kind)
-  if kind == "worktree" then return "branch" end
+  if kind == "worktree" then
+    return "branch"
+  end
   return "folder"
 end
 
@@ -585,7 +645,9 @@ local function format_detail(entry)
     table.insert(parts, tostring(#entry.children) .. (#entry.children == 1 and " child" or " children"))
   end
 
-  if #parts == 0 then return nil end
+  if #parts == 0 then
+    return nil
+  end
   return table.concat(parts, " · ")
 end
 
@@ -595,7 +657,7 @@ function M.setup(opts)
     error("ws_rex.setup({ layout = ... }) must be a function", 0)
   end
 
-  rex.action{
+  rex.action {
     name = "workspace_session_open",
     title = "Open Workspace Session (Path)",
     description = "Create a new Rex session for the given directory (always creates; duplicates allowed).",
@@ -607,8 +669,7 @@ function M.setup(opts)
     },
     run = function(ctx, args)
       for key in pairs(args) do
-        if key ~= "path" and key ~= "agent_model" and key ~= "agent_mode"
-          and key ~= "agent_prompt" then
+        if key ~= "path" and key ~= "agent_model" and key ~= "agent_mode" and key ~= "agent_prompt" then
           error("unknown option: " .. tostring(key), 0)
         end
       end
@@ -622,7 +683,7 @@ function M.setup(opts)
     end,
   }
 
-  rex.action{
+  rex.action {
     name = "workspace_session_picker",
     title = "Open Workspace Session",
     description = "Choose a workspace and create a new Rex session for it.",
@@ -644,13 +705,15 @@ function M.setup(opts)
         })
       end
 
-      local chosen, why, detail = rex.ui.pick{
+      local chosen, why, detail = rex.ui.pick {
         title = "Open Workspace Session",
         placeholder = "Filter workspaces…",
         items = items,
       }
       if chosen == nil then
-        if why == "cancelled" then return end
+        if why == "cancelled" then
+          return
+        end
         error("Workspace picker failed (" .. tostring(why) .. (detail and (": " .. detail) or "") .. ")", 0)
       end
 
@@ -658,7 +721,7 @@ function M.setup(opts)
     end,
   }
 
-  rex.action{
+  rex.action {
     name = "workspace_session_create",
     title = "New Workspace Session",
     description = "Create a new workspace directory (optionally with git init) and open its Rex session.",
@@ -673,40 +736,60 @@ function M.setup(opts)
           table.insert(group_items, { id = e.group, title = e.group, icon = "folder" })
         end
       end
-      table.sort(group_items, function(a, b) return a.title < b.title end)
+      table.sort(group_items, function(a, b)
+        return a.title < b.title
+      end)
       table.insert(group_items, { id = "__path__", title = "Custom path…", subtitle = "Enter a full or ~ path" })
 
-      local group_choice, why, detail = rex.ui.pick{
+      local group_choice, why, detail = rex.ui.pick {
         title = "New Workspace: Choose Group",
         placeholder = "Select group or custom path…",
         items = group_items,
       }
       if group_choice == nil then
-        if why == "cancelled" then return end
+        if why == "cancelled" then
+          return
+        end
         error("Group picker failed (" .. tostring(why) .. (detail and (": " .. detail) or "") .. ")", 0)
       end
 
-      local prompt_title = group_choice == "__path__" and "New Workspace Path" or ("New Workspace Name (" .. group_choice .. ")")
+      local prompt_title = group_choice == "__path__" and "New Workspace Path"
+        or ("New Workspace Name (" .. group_choice .. ")")
       local prompt_placeholder = group_choice == "__path__" and "~/Projects/my-idea" or "my-idea"
-      local name_or_path, input_why, input_detail = rex.ui.input{
+      local name_or_path, input_why, input_detail = rex.ui.input {
         title = prompt_title,
         placeholder = prompt_placeholder,
       }
       if name_or_path == nil then
-        if input_why == "cancelled" then return end
-        error("Workspace name prompt failed (" .. tostring(input_why) .. (input_detail and (": " .. input_detail) or "") .. ")", 0)
+        if input_why == "cancelled" then
+          return
+        end
+        error(
+          "Workspace name prompt failed ("
+            .. tostring(input_why)
+            .. (input_detail and (": " .. input_detail) or "")
+            .. ")",
+          0
+        )
       end
 
-      local git_choice, git_why = rex.ui.pick{
+      local git_choice, git_why = rex.ui.pick {
         title = "Initialize git repository?",
         placeholder = "Select workspace kind…",
         items = {
-          { id = "default", title = "Plain directory", subtitle = "No git repository (can git init later)", icon = "folder" },
+          {
+            id = "default",
+            title = "Plain directory",
+            subtitle = "No git repository (can git init later)",
+            icon = "folder",
+          },
           { id = "git", title = "Git repository", subtitle = "Run git init -b main", icon = "branch" },
         },
       }
       if git_choice == nil then
-        if git_why == "cancelled" then return end
+        if git_why == "cancelled" then
+          return
+        end
         return
       end
 
@@ -735,7 +818,7 @@ function M.setup(opts)
     end,
   }
 
-  rex.action{
+  rex.action {
     name = "worktree_session_create",
     title = "Create Worktree Session (Path)",
     description = "Create a git worktree via ws and open a Rex session for it.",
@@ -757,7 +840,7 @@ function M.setup(opts)
     end,
   }
 
-  rex.action{
+  rex.action {
     name = "worktree_session_new",
     title = "New Worktree Session",
     description = "Create a sibling git worktree for a repo and open its Rex session.",
@@ -779,24 +862,31 @@ function M.setup(opts)
         })
       end
 
-      local repo_dir, why, detail = rex.ui.pick{
+      local repo_dir, why, detail = rex.ui.pick {
         title = "New Worktree: Choose Repository",
         placeholder = "Filter repositories…",
         items = items,
       }
       if repo_dir == nil then
-        if why == "cancelled" then return end
+        if why == "cancelled" then
+          return
+        end
         error("Repository picker failed (" .. tostring(why) .. (detail and (": " .. detail) or "") .. ")", 0)
       end
 
       local repo_name = basename(repo_dir)
-      local branch, input_why, input_detail = rex.ui.input{
+      local branch, input_why, input_detail = rex.ui.input {
         title = "New Worktree Branch (" .. repo_name .. ")",
         placeholder = "feat/my-branch",
       }
       if branch == nil then
-        if input_why == "cancelled" then return end
-        error("Branch prompt failed (" .. tostring(input_why) .. (input_detail and (": " .. input_detail) or "") .. ")", 0)
+        if input_why == "cancelled" then
+          return
+        end
+        error(
+          "Branch prompt failed (" .. tostring(input_why) .. (input_detail and (": " .. input_detail) or "") .. ")",
+          0
+        )
       end
 
       return M.create_worktree(ctx, repo_dir, branch, nil, nil, nil, opts)
