@@ -1,8 +1,6 @@
-//! Behavioral fixtures for the Rust rewrite, ported from the legacy Nu test
-//! suites (`tests/interfaces.nu`, `diagnostics.nu`, `manifest.nu`,
-//! `worktree_add.nu`, `removal.nu`) with retry-receipt semantics replaced by
-//! fresh-replan semantics. Everything runs against temporary real
-//! filesystems and Git repositories.
+//! Behavioral fixtures for core operations, against temporary real
+//! filesystems and Git repositories. Removal retry semantics are
+//! fresh-replan: rerunning a command replans from current disk state.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -1370,7 +1368,7 @@ fn unsafe_include_symlink_is_skipped() {
 }
 
 #[test]
-fn legacy_external_owned_detaches_but_never_deletes() {
+fn external_owned_detaches_but_never_deletes() {
     let fx = Fixture::new();
     let parent = fx.work.join("task");
     std::fs::create_dir_all(&parent).unwrap();
@@ -1388,6 +1386,20 @@ fn legacy_external_owned_detaches_but_never_deletes() {
             parent: Some(parent.to_string_lossy().into_owned()),
             delete: true,
             force: false,
+            dry_run: false,
+        },
+    )
+    .unwrap_err();
+    assert_eq!(e.code.as_str(), "ownership");
+    assert!(ext.exists());
+    // --force does not bypass invalid ownership either.
+    let e = child_remove(
+        &fx.ctx,
+        &ChildRmArgs {
+            target: "ext".into(),
+            parent: Some(parent.to_string_lossy().into_owned()),
+            delete: true,
+            force: true,
             dry_run: false,
         },
     )

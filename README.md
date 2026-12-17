@@ -72,7 +72,7 @@ A new worktree branch starts from the selected checkout's local HEAD unless `--b
 
 ## Children and safe removal
 
-`ws child add ... --owned` is for directories physically inside the parent. Omit `--owned` to reference an external workspace. Older `.ws.toml` files with external `owned = true` entries still appear in `ws info`; they can be detached with `ws child rm CHILD --parent PARENT` **without `--delete`**, but physical deletion is refused until re-registered correctly. Reads never rewrite manifests. `ws doctor` reports invalid manifests; fix them before changing registrations or removing that workspace.
+`ws child add ... --owned` is for directories physically inside the parent. Omit `--owned` to reference an external workspace. An external entry registered with `owned = true` is invalid ownership: it still appears in `ws info` and can be detached with `ws child rm CHILD --parent PARENT` **without `--delete`** (also under `--force`), but physical deletion is refused until it is re-registered correctly. Reads never rewrite manifests. `ws doctor` reports invalid manifests; fix them before changing registrations or removing that workspace.
 
 Removal is planned, checked, then executed once per invocation (`ws rm --dry-run` prints the same plan without touching anything). Owned descendants are removed first. External non-owned references are left on disk. An unregistered clone inside a removed directory is ordinary content and is consumed with it (the preview says so via `consumes_contents`). `--force` permits deleting a repo or dirty worktree, not a protected path. A repo cannot be removed while it still has linked worktrees outside the plan.
 
@@ -89,10 +89,6 @@ Use `.worktreeinclude` in the source repo to copy local files such as ignored do
 ## Rex integration (optional)
 
 With Rex installed, `ws rex setup` links the adapter module beside your Rex entry file (it never edits the entry file itself; add `require("ws_rex").setup()` there). `ws rex status` and `ws rex unlink` manage the link. `ws rex status` always prints its report and exits 0 when inspection succeeds, even if the bound `ws` binary is missing — check health in the payload (`ws rex status --json | jq -e '.ws_ok'`), not the exit code. The adapter is stateless: picking a workspace starts one shell at the workspace root (custom layouts run at creation), and opening the same workspace again creates another session — use Rex's own UI to switch between sessions. There is no close/associate/remove action; plain `ws rm` never touches Rex sessions.
-
-## Upgrading from the Nushell implementation
-
-Older `.ws-removal-*.nuon` retry receipts are ignored by this implementation — they are never deletion authority and are not imported. Verify the workspace state by hand, then delete stale receipts manually. Manifests (`.ws.toml`) are read as-is; reads never rewrite them.
 
 ## Architecture
 
