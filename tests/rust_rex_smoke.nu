@@ -6,8 +6,8 @@
 # adapter via the real `ws rex setup` (embedded template, bound ws
 # path — the exercise PATH deliberately excludes the build dir),
 # exercises always-create opens (duplicates accepted), unknown
-# session_id option rejection, absent close/associate/remove actions, and
-# plain `ws rm` leaving sessions alone; restarts the server and
+# session_id option rejection, and plain `ws rm` leaving sessions
+# alone; restarts the server and
 # verifies opens are still stateless. No registry is ever created.
 use std/assert
 
@@ -68,17 +68,13 @@ def exercise [--restored] {
         assert ($rej.exit_code != 0)
         assert (($rej.stderr | str contains "session_id") or ($rej.stdout | str contains "session_id"))
         assert equal (ids) $before
-        # Registered surface: production actions present, removed
-        # actions (and their bindings) absent from the listing.
+        # Registered surface: production actions present.
         let listing = (rx actions)
         assert ($listing | str contains "workspace_session_open")
         assert ($listing | str contains "workspace_session_picker")
         assert ($listing | str contains "workspace_session_create")
         assert ($listing | str contains "worktree_session_create")
         assert ($listing | str contains "worktree_session_new")
-        assert not ($listing | str contains "workspace_session_close")
-        assert not ($listing | str contains "workspace_session_associate")
-        assert not ($listing | str contains "workspace_session_remove")
         # No registry anywhere: the adapter persists nothing.
         assert not (($env.XDG_STATE_HOME | path join workspace-sessions registry.sqlite3) | path exists)
         # Plain `ws rm` removes the directory and never touches

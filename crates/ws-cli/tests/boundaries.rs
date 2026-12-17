@@ -1,7 +1,7 @@
-//! Architecture boundary pins (advisor-findings plan, Phase G).
+//! Architecture boundary pins.
 //!
-//! The dependency direction established by the migration is
-//! enforced here by tests, not by convention:
+//! The dependency direction is enforced here by tests, not by
+//! convention:
 //!
 //! ```text
 //! nu-bridge (generic plugin machinery)
@@ -20,9 +20,10 @@
 //! ```
 //!
 //! Dependency edges are read from `cargo metadata` JSON (package
-//! ids resolved to names; dependency kinds honored, so a banned
-//! edge cannot hide as a dev-dependency, a renamed dependency, or
-//! a target-specific one). The source-level scan additionally
+//! ids resolved to names). Only normal dependencies are read —
+//! dev/build edges are not, so these pins govern the shipped
+//! dependency graph, not test-only wiring. The source-level scan
+//! additionally
 //! pins that no transport machinery (`nu_bridge`, the bridge
 //! traits, the CLI tokenizer) appears in core sources at all:
 //! core owns strict `FromStr` spellings, and the bridge
@@ -47,31 +48,49 @@ struct DepEdge {
     optional: bool,
 }
 
-/// `(from, to)` -> declared edge shape for every normal dependency.
-fn dep_edges() -> HashMap<(String, String), DepEdge> {
-    let out = Command::new(env!("CARGO"))
-        .args(["metadata", "--format-version", "1", "--no-deps"])
-        .current_dir(root())
-        .output()
-        .expect("cargo metadata should run");
-    assert!(
-        out.status.success(),
-        "cargo metadata failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let meta: serde_json::Value =
-        serde_json::from_slice(&out.stdout).expect("cargo metadata emits JSON");
+/// `cargo metadata` output, parsed once for the whole test binary.
+fn cargo_metadata() -> &'static serde_json::Value {
+    static META: std::sync::OnceLock<serde_json::Value> = std::sync::OnceLock::new();
+    META.get_or_init(|| {
+        let out = Command::new(env!("CARGO"))
+            .args(["metadata", "--format-version", "1", "--no-deps"])
+            .current_dir(root())
+            .output()
+            .expect("cargo metadata should run");
+        assert!(
+            out.status.success(),
+            "cargo metadata failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).expect("cargo metadata emits JSON")
+    })
+}
+
+/// `(member name, package JSON)` for every workspace member.
+fn member_packages(
+    meta: &'static serde_json::Value,
+) -> Vec<(&'static str, &'static serde_json::Value)> {
     let packages: HashMap<&str, &serde_json::Value> = meta["packages"]
         .as_array()
         .expect("packages array")
         .iter()
         .map(|p| (p["id"].as_str().expect("package id"), p))
         .collect();
+    meta["workspace_members"]
+        .as_array()
+        .expect("members")
+        .iter()
+        .map(|id| {
+            let pkg = packages[id.as_str().expect("member id")];
+            (pkg["name"].as_str().expect("package name"), pkg)
+        })
+        .collect()
+}
+
+/// `(from, to)` -> declared edge shape for every normal dependency.
+fn dep_edges() -> HashMap<(String, String), DepEdge> {
     let mut edges = HashMap::new();
-    for member_id in meta["workspace_members"].as_array().expect("members") {
-        let id = member_id.as_str().expect("member id");
-        let pkg = packages[id];
-        let from = pkg["name"].as_str().expect("package name").to_string();
+    for (from, pkg) in member_packages(cargo_metadata()) {
         for dep in pkg["dependencies"].as_array().expect("dependencies") {
             if !dep["kind"].is_null() {
                 continue;
@@ -84,7 +103,7 @@ fn dep_edges() -> HashMap<(String, String), DepEdge> {
                 .map(|f| f.as_str().expect("feature name").to_string())
                 .collect();
             edges.insert(
-                (from.clone(), to),
+                (from.to_string(), to),
                 DepEdge {
                     features,
                     uses_default_features: dep["uses_default_features"]
@@ -98,41 +117,20 @@ fn dep_edges() -> HashMap<(String, String), DepEdge> {
     edges
 }
 
-/// Workspace member name -> set of normal-dependency package names,
-/// from `cargo metadata --no-deps`.
+/// Workspace member name -> set of normal-dependency package names.
 fn normal_dep_names() -> HashMap<String, HashSet<String>> {
-    let out = Command::new(env!("CARGO"))
-        .args(["metadata", "--format-version", "1", "--no-deps"])
-        .current_dir(root())
-        .output()
-        .expect("cargo metadata should run");
-    assert!(
-        out.status.success(),
-        "cargo metadata failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let meta: serde_json::Value =
-        serde_json::from_slice(&out.stdout).expect("cargo metadata emits JSON");
-    let packages: HashMap<&str, &serde_json::Value> = meta["packages"]
-        .as_array()
-        .expect("packages array")
-        .iter()
-        .map(|p| (p["id"].as_str().expect("package id"), p))
-        .collect();
     let mut graph = HashMap::new();
-    for member_id in meta["workspace_members"].as_array().expect("members") {
-        let id = member_id.as_str().expect("member id");
-        let pkg = packages[id];
-        let name = pkg["name"].as_str().expect("package name").to_string();
-        let mut deps = HashSet::new();
-        for dep in pkg["dependencies"].as_array().expect("dependencies") {
-            // `kind` is null for normal deps, "dev"/"build" otherwise;
-            // target-specific normal deps (`target` set) still count.
-            if dep["kind"].is_null() {
-                deps.insert(dep["name"].as_str().expect("dep name").to_string());
-            }
-        }
-        graph.insert(name, deps);
+    for (name, pkg) in member_packages(cargo_metadata()) {
+        // `kind` is null for normal deps, "dev"/"build" otherwise;
+        // target-specific normal deps (`target` set) still count.
+        let deps = pkg["dependencies"]
+            .as_array()
+            .expect("dependencies")
+            .iter()
+            .filter(|dep| dep["kind"].is_null())
+            .map(|dep| dep["name"].as_str().expect("dep name").to_string())
+            .collect();
+        graph.insert(name.to_string(), deps);
     }
     graph
 }

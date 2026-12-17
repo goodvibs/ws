@@ -45,7 +45,6 @@ Invariants the suites pin:
 
 - Setup twice with `--config` outside the default directory, then status and unlink: only the link beside the selected entry is installed/removed; entry file bytes unchanged; an unrelated replacement link survives unlink.
 - Opening the same workspace twice plus a second workspace yields three distinct session IDs and no registry file under the state home; after a server restart a previously opened workspace still gets a fresh session.
-- Close/associate/remove actions are unknown; `bindings.remove` binds nothing.
 - A custom layout throwing after a successful worktree add leaves the worktree with session-only retry guidance and no session; a lost creation ack issues exactly one create RPC with "may have been created" guidance pointing at `rex ls --short=false`.
 - Plain `ws rm` on a workspace with open sessions removes the directory and leaves every session live.
 - A locally edited current-format module is overwritten by plain setup; a raw-template or otherwise unrecognized module is refused without `--force`.

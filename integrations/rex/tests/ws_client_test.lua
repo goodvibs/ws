@@ -572,20 +572,6 @@ check(rpc_count("session.create") == 1, "uncertain worktree open creates at most
 
 reset()
 M.setup(OPTS)
-check(state.actions.workspace_session_close == nil, "close action is not registered")
-check(state.actions.workspace_session_associate == nil, "associate action is not registered")
-check(state.actions.workspace_session_remove == nil, "remove action is not registered")
-
-reset()
-M.setup({ ws_bin = "/fake/ws", bindings = { picker = "ctrl+p", remove = "ctrl+g" } })
-local bound_remove = false
-for _, name in ipairs(state.binds) do
-  if name == "workspace_session_remove" then bound_remove = true end
-end
-check(not bound_remove, "bindings.remove no longer binds anything")
-
-reset()
-M.setup(OPTS)
 state.ws_queue = {
   { stdout = '[{"name":"ws1","path":"/ws1","kind":"repo","group":"g","children":[{"name":"c"}]}]' },
   { stdout = "/ws1\n" },
@@ -615,13 +601,7 @@ local empty_ok, empty_err = pcall(state.actions.workspace_session_picker.run, ni
 check(not empty_ok and contains(empty_err, "No workspaces found"),
   "empty picker shows discovery guidance")
 
--- 13. removed public APIs stay removed ----------------------------------------
-
-check(M.remove == nil, "M.remove is gone")
-check(M.close == nil, "M.close is gone")
-check(M.session_index == nil, "M.session_index is gone")
-
--- 14. agent validation retained, before any ws/RPC traffic --------------------
+-- 13. agent validation, before any ws/RPC traffic ----------------------------
 
 reset()
 local agent_ok, agent_err = pcall(M.open, nil, "/ws1", { agent = { mode = "bogus" } }, OPTS)

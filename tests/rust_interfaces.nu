@@ -95,7 +95,8 @@ def main [] {
 
         # partial removal: refused stage returns the detach to
         # pending (uncertain stays null); labeled error carries the
-        # structured details as help, and a retry detaches.
+        # structured details as help. (Retry choreography is owned
+        # by the core integration test.)
         let p2 = ($group | path join p2)
         mkdir $p2
         let c2 = ($p2 | path join c2)
@@ -117,11 +118,7 @@ def main [] {
         assert (($partial_err.details.help? | default '' | str contains 'detach_child'))
         assert (not ($c2 | path exists))
         assert (($p2 | path join .ws.toml | path exists))
-        rm -f $locks
-        let retried = (ws child rm c2 --parent 'g/p2' --delete)
-        assert equal $retried.deleted false
-        assert (not (($p2 | path join .ws.toml | path exists)))
-        ws rm 'g/p2' | ignore
+        rm -rf $p2
 
         # ambiguous bare names and stable error codes
         let other = ($root | path join other)

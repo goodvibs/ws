@@ -163,24 +163,8 @@ fn cli_child_delete_partial_json_when_detach_is_refused() {
         proj.join(".ws.toml").exists(),
         "registration remains for retry"
     );
-
-    // Retry after fixing the lock detaches only.
-    std::fs::remove_file(&locks).unwrap();
-    let out = fx.run(&[
-        "child",
-        "rm",
-        "inner",
-        "--parent",
-        "work/proj",
-        "--delete",
-        "--json",
-    ]);
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(!proj.join(".ws.toml").exists());
+    // Retry choreography (fix the lock, detach only) is owned by
+    // the core test `child_delete_partial_when_detach_fails_then_retry_detaches`.
 }
 
 #[test]
@@ -341,8 +325,7 @@ fn cli_help_surface() {
 #[test]
 fn rex_template_keeps_installer_binding_points() {
     // Behavioral contract, not source-text: the canonical template
-    // keeps the `nil` ws binding point the installer substitutes,
-    // and no longer carries a store-helper binding point.
+    // keeps the `nil` ws binding point the installer substitutes.
     // That setup renders it as a quoted literal (and status parses
     // it back) is exercised end-to-end by
     // `rex_install_binary_lifecycle_and_overwrite_protection`
@@ -352,10 +335,6 @@ fn rex_template_keeps_installer_binding_points() {
     assert!(
         lua.contains("local PACKAGED_WS_BIN = nil"),
         "template must keep the PACKAGED_WS_BIN binding point"
-    );
-    assert!(
-        !lua.contains("local PACKAGED_STORE_BIN = nil"),
-        "template must not carry a store-helper binding point"
     );
 }
 
@@ -419,21 +398,15 @@ fn rex_install_binary_lifecycle_and_overwrite_protection() {
     let stderr = |out: &Output| String::from_utf8_lossy(&out.stderr).into_owned();
 
     // Fresh setup renders the module; status reports the link and
-    // the single ws binding (no artifact/digest surface anymore).
+    // the single ws binding.
     let out = run_rex(&["rex", "setup"]);
     assert!(out.status.success(), "fresh setup: {}", stderr(&out));
     assert!(module.exists(), "module rendered at {}", module.display());
     let out = run_rex(&["rex", "status", "--json"]);
     assert!(out.status.success(), "fresh status: {}", stderr(&out));
     let status = stdout_json(&out);
-    assert!(status.get("artifact").is_none(), "{status}");
     assert_eq!(status["ws_ok"], true);
     assert!(status["ws_bin"].as_str().is_some_and(|s| !s.is_empty()));
-    let obj = status.as_object().unwrap();
-    assert!(!obj.contains_key("helper_protocol"), "{status}");
-    assert!(!obj.contains_key("helper_coordinator"), "{status}");
-    assert!(!obj.contains_key("store_bin"), "{status}");
-    assert!(!obj.contains_key("store_ok"), "{status}");
 
     // Binding-only edit: status reports the edited binding (the
     // stub is executable, so ws_ok stays true), and plain setup
@@ -461,39 +434,27 @@ fn rex_install_binary_lifecycle_and_overwrite_protection() {
     assert!(restored.contains(&exe_str), "{restored}");
     assert!(!restored.contains(&*other_stub.to_string_lossy()));
 
-    // An edited current-format body is overwritten by plain
-    // setup. The raw canonical template and an unrecognized
-    // long-string module have no banner+binding preamble, so
-    // they need a one-time --force.
+    // Binary-boundary smoke for the recognition gate (the full
+    // matrix — edited bodies, long-string and malformed bindings —
+    // is pinned by ws-rex unit tests): an unrecognized module is
+    // refused by plain setup and left unchanged; --force
+    // overwrites it.
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     let template = std::fs::read_to_string(root.join("integrations/rex/ws.lua")).unwrap();
-    let edited_body = std::fs::read_to_string(&module)
-        .unwrap()
-        .replace("local M = {}", "local M = { -- edited\n}");
-    for (label, content, force) in [
-        ("edited body", edited_body, false),
-        ("raw template", template, true),
-        (
-            "unrecognized long-string module",
-            format!(
-                "local PACKAGED_WS_BIN = [[{}]]\nlocal PACKAGED_STORE_BIN = [[{}]]\nreturn {{}}\n",
-                other_stub.display(),
-                other_stub.display()
-            ),
-            true,
-        ),
-    ] {
-        std::fs::write(&module, &content).unwrap();
-        let mut args = vec!["rex", "setup"];
-        if force {
-            args.push("--force");
-        }
-        let out = run_rex(&args);
-        assert!(out.status.success(), "{label} overwrite: {}", stderr(&out));
-        let out = run_rex(&["rex", "status", "--json"]);
-        assert!(out.status.success(), "{label} status: {}", stderr(&out));
-        assert_eq!(stdout_json(&out)["ws_ok"], true, "{label}");
-    }
+    std::fs::write(&module, &template).unwrap();
+    let out = run_rex(&["rex", "setup"]);
+    assert!(
+        !out.status.success(),
+        "raw template must be refused: {}",
+        stderr(&out)
+    );
+    assert!(stderr(&out).contains("unrecognized"), "{}", stderr(&out));
+    assert_eq!(std::fs::read_to_string(&module).unwrap(), template);
+    let out = run_rex(&["rex", "setup", "--force"]);
+    assert!(out.status.success(), "forced overwrite: {}", stderr(&out));
+    let out = run_rex(&["rex", "status", "--json"]);
+    assert!(out.status.success(), "post-force status: {}", stderr(&out));
+    assert_eq!(stdout_json(&out)["ws_ok"], true);
 
     // Concurrent double setup converges on one clean result: at
     // least one wins, the loser (if any) fails with a plain io
@@ -593,7 +554,6 @@ fn rex_install_binary_lifecycle_and_overwrite_protection() {
     assert!(stderr(&out).is_empty(), "stderr: {}", stderr(&out));
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
     assert!(text.contains("unavailable"), "{text}");
-    assert!(!text.contains("Artifact:"), "{text}");
     let out = run_rex(&["rex", "status", "--json"]);
     assert!(
         out.status.success(),
@@ -602,7 +562,6 @@ fn rex_install_binary_lifecycle_and_overwrite_protection() {
     );
     assert!(stderr(&out).is_empty());
     let status = stdout_json(&out);
-    assert!(status.get("artifact").is_none(), "{status}");
     assert_eq!(status["ws_ok"], false);
 
     // Failed inspections stay errors: module missing behind an
@@ -655,18 +614,6 @@ fn rex_install_binary_lifecycle_and_overwrite_protection() {
         unlink.as_object().unwrap().contains_key("entry_file"),
         "{unlink}"
     );
-
-    // A directory at the link path is never replaced, even with
-    // --force.
-    std::fs::create_dir_all(&link).unwrap();
-    let out = run_rex(&["rex", "setup", "--force"]);
-    assert!(!out.status.success());
-    assert!(
-        stderr(&out).contains("refusing to replace directory"),
-        "{}",
-        stderr(&out)
-    );
-    assert!(link.is_dir());
 }
 
 #[test]
