@@ -390,13 +390,12 @@ local function fresh_idempotency_key()
   }, "-")
 end
 
-local function build_create_payload(plan, agent, is_new, opts)
+local function build_create_payload(plan, agent, opts)
   assert(trim(plan.path) ~= "", "Missing workspace path")
   local layout_fn = (opts and opts.layout) or default_layout
   local layout_ctx = {
     path = plan.path,
     name = basename(plan.path),
-    new = is_new == true,
     agent = agent,
     helpers = {
       terminal_block = M.terminal_block,
@@ -478,16 +477,17 @@ end
 --   selection_failed session exists (ID attached); never re-create blindly
 local function attempt_open(ctx, target, open_opts, setup_opts)
   open_opts = open_opts or {}
-  if open_opts.session_id ~= nil then
-    error("session_id is no longer supported (sessions are not tracked by workspace);"
-      .. " omit it to open a new session", 0)
+  for key in pairs(open_opts) do
+    if key ~= "agent" then
+      error("unknown option: " .. tostring(key), 0)
+    end
   end
   local agent = validate_launch(open_opts.agent, setup_opts)
   local resolved, path = pcall(workspace_path, target, setup_opts)
   if not resolved then
     return nil, { kind = "pre_rpc", path = target, message = tostring(path) }
   end
-  local built, payload = pcall(build_create_payload, { path = path }, agent, open_opts.new == true, setup_opts)
+  local built, payload = pcall(build_create_payload, { path = path }, agent, setup_opts)
   if not built then
     return nil, { kind = "pre_rpc", path = path, message = tostring(payload) }
   end
@@ -517,7 +517,7 @@ local function attempt_open(ctx, target, open_opts, setup_opts)
         .. " but selecting it failed: " .. tostring(sel_err),
     }
   end
-  return { session_id = sid, path = path, existing = false }
+  return { session_id = sid, path = path }
 end
 
 function M.open(ctx, target, open_opts, opts)
@@ -598,19 +598,21 @@ function M.setup(opts)
   rex.action{
     name = "workspace_session_open",
     title = "Open Workspace Session (Path)",
-    description = "Create a new Rex session for the given directory (always creates; duplicates allowed). session_id is deprecated and rejected.",
+    description = "Create a new Rex session for the given directory (always creates; duplicates allowed).",
     args = {
       path = "string",
       agent_model = "string?",
       agent_mode = "string?",
       agent_prompt = "string?",
-      new = "boolean?",
-      session_id = "string?",
     },
     run = function(ctx, args)
+      for key in pairs(args) do
+        if key ~= "path" and key ~= "agent_model" and key ~= "agent_mode"
+          and key ~= "agent_prompt" then
+          error("unknown option: " .. tostring(key), 0)
+        end
+      end
       return M.open(ctx, args.path, {
-        new = args.new,
-        session_id = args.session_id,
         agent = {
           model = args.agent_model,
           mode = args.agent_mode,

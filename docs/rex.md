@@ -8,13 +8,13 @@ The palette (and `rex do`) dispatches registered Rex actions with structured arg
 
 The Rust surface is exactly three commands: `ws rex setup|status|unlink` (the installer, in `crates/ws-rex`). Everything session-shaped (`open`, worktree create, picker) is a Lua action invoked via `rex do`, not a CLI command.
 
-- `workspace_session_open` (`path`, optional `new`, `agent_model/mode/prompt`): resolve the canonical workspace path via `ws path`, build the layout payload, issue exactly one `session.create`, select the new session when interactive. Always creates; `new` only informs the layout callback (`ctx.new`). Sessions are not tracked by workspace, so there is no selecting by ID through this adapter — use Rex's native session UI to switch.
+- `workspace_session_open` (`path`, `agent_model/mode/prompt`): resolve the canonical workspace path via `ws path`, build the layout payload, issue exactly one `session.create`, select the new session when interactive. Always creates. Sessions are not tracked by workspace, so there is no selecting by ID through this adapter — use Rex's native session UI to switch. Unknown action arguments and unknown `M.open` options are rejected before any `ws` call or RPC.
 - `workspace_session_picker`: list workspaces via `ws list`, pick one (item IDs are entry paths, never labels), then open — which creates a new session. Picker cancellation creates nothing. Detail text is group/kind/children only; there is no "already open" indicator.
 - `workspace_session_create` / `worktree_session_create` / `worktree_session_new`: run core create/worktree-add once, then open the returned canonical path. Disk state is kept on session failure (see Failure guidance).
 
 There is no close/associate/remove action. Closing sessions is Rex-native (`rex kill`, session UI); removal is CLI-only (`ws rm` never touches Rex sessions, and there is no combined remove+close shortcut).
 
-Launch options for open/create/worktree: `agent_model`, `agent_mode` (`plan`|`ask`), `agent_prompt` action arguments; each value is one string even with whitespace or newlines. Validate before any disk mutation or RPC; reject agent launch args when the default single-shell layout cannot consume them (a custom layout via `setup({ layout = ... })` receives `{path,name,new,agent,helpers}` and may return native split/window layouts, optionally with a `label`).
+Launch options for open/create/worktree: `agent_model`, `agent_mode` (`plan`|`ask`), `agent_prompt` action arguments; each value is one string even with whitespace or newlines. Validate before any disk mutation or RPC; reject agent launch args when the default single-shell layout cannot consume them (a custom layout via `setup({ layout = ... })` receives `{path,name,agent,helpers}` and may return native split/window layouts, optionally with a `label`).
 
 ## Creation and failure guidance
 
@@ -27,7 +27,7 @@ Each create carries a fresh, per-invocation `idempotency_key` (never derived fro
 
 If worktree/workspace creation succeeded before a session-open failure, the created path is reported with the outcome-appropriate guidance above. No rollback spanning Git and Rex.
 
-Open success returns `{path, session_id, existing: false}`. Picker items display readable names; their identifiers are entry paths, never labels.
+Open success returns `{path, session_id}`. Picker items display readable names; their identifiers are entry paths, never labels.
 
 ## Installer: `ws rex setup|status|unlink`
 

@@ -397,7 +397,6 @@ local first = M.open(nil, "/ws1", {}, OPTS)
 local second = M.open(nil, "/ws1", {}, OPTS)
 check(first.session_id == "s-auto-1" and second.session_id == "s-auto-2",
   "two opens of the same workspace create distinct sessions")
-check(first.existing == false and second.existing == false, "opens report existing=false")
 check(first.path == "/ws1", "open result carries the canonical path")
 check(rpc_count("session.create") == 2, "exactly one create RPC per open")
 check(rpc_count("session.list") == 0, "open never lists sessions (no reuse lookup)")
@@ -417,7 +416,7 @@ local env_path = state.exec_envs[1].PATH or ""
 check(env_path:sub(1, 6) == "/fake:" and not contains(env_path, "helper"),
   "exec PATH puts the ws dir first and no helper dir")
 
--- 5. layout contract: ctx fields, new passthrough, default payload -----------
+-- 5. layout contract: ctx fields, default payload ----------------------------
 
 reset()
 state.ws_queue = { { stdout = "/ws1\n" }, { stdout = "/ws1\n" } }
@@ -430,10 +429,8 @@ local layout_opts = {
   end,
 }
 M.open(nil, "/ws1", {}, layout_opts)
-M.open(nil, "/ws1", { new = true }, layout_opts)
+M.open(nil, "/ws1", {}, layout_opts)
 check(seen_ctx[1].path == "/ws1" and seen_ctx[1].name == "ws1", "layout ctx carries canonical path and name")
-check(seen_ctx[1].new == false and seen_ctx[2].new == true,
-  "layout ctx.new reflects the caller's explicit boolean (creation policy ignores it)")
 check(type(seen_ctx[1].helpers.terminal_block) == "function"
   and type(seen_ctx[1].helpers.agent_argv) == "function", "layout ctx exposes helpers")
 local payload = create_payloads()[1]
@@ -441,29 +438,23 @@ local win = payload.initial_windows[1]
 check(win.layout.flavor == "com.superlogical.terminal.shell" and win.layout.options.cwd == "/ws1",
   "default-style window targets the workspace cwd")
 
--- 6. session_id is rejected everywhere, creating nothing ----------------------
+-- 6. unknown open options are rejected everywhere, creating nothing ----------
 
 reset()
 local sid_ok, sid_err = pcall(M.open, nil, "/ws1", { session_id = "s1" }, OPTS)
-check(not sid_ok and contains(sid_err, "session_id"), "M.open rejects the obsolete session_id opt")
+check(not sid_ok and contains(sid_err, "unknown option: session_id"),
+  "M.open rejects unknown open options")
 check(#state.ws_calls == 0 and rpc_count("session.create") == 0,
-  "session_id rejection happens before any ws call or RPC")
-
-for _, bad_sid in ipairs({ "", "   " }) do
-  reset()
-  local empty_ok, empty_err = pcall(M.open, nil, "/ws1", { session_id = bad_sid }, OPTS)
-  check(not empty_ok and contains(empty_err, "session_id"),
-    "M.open rejects empty/whitespace session_id")
-  check(rpc_count("session.create") == 0, "empty session_id creates nothing")
-end
+  "unknown-option rejection happens before any ws call or RPC")
 
 reset()
 M.setup(OPTS)
 local open_action = state.actions.workspace_session_open
 check(open_action ~= nil, "open action registered by setup")
 local act_ok, act_err = pcall(open_action.run, nil, { path = "/ws1", session_id = "s1" })
-check(not act_ok and contains(act_err, "session_id"), "registered open action rejects session_id")
-check(rpc_count("session.create") == 0, "action session_id rejection creates nothing")
+check(not act_ok and contains(act_err, "unknown option: session_id"),
+  "registered open action rejects unknown options")
+check(rpc_count("session.create") == 0, "action unknown-option rejection creates nothing")
 
 -- 7. definite rejection: fails once, never replayed ---------------------------
 
@@ -532,7 +523,7 @@ reset()
 state.ws_queue = { { stdout = "/ws1\n" } }
 state.create_queue = { { result = { session_id = "s-win", initial_windows = { 4 } } } }
 local win_opened = M.open(nil, "/ws1", {}, OPTS)
-check(win_opened.session_id == "s-win" and win_opened.existing == false,
+check(win_opened.session_id == "s-win",
   "malformed window metadata does not lose the confirmed session ID")
 
 reset()
@@ -603,7 +594,7 @@ state.pick_queue = { "/ws1" }
 local picker_action = state.actions.workspace_session_picker
 check(picker_action ~= nil, "picker action registered by setup")
 local picked = picker_action.run(nil)
-check(picked.session_id == "s-auto-1" and picked.existing == false, "picker pick creates a fresh session")
+check(picked.session_id == "s-auto-1", "picker pick creates a fresh session")
 local items = state.pick_history[1]
 check(items ~= nil and #items == 1 and items[1].id == "/ws1", "picker item id is the workspace path")
 check(items ~= nil and contains(items[1].detail, "repo"), "picker detail describes the entry kind")

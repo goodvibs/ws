@@ -5,8 +5,8 @@
 # Spins up a throwaway Rex server (temp HOME/XDG/socket), renders the
 # adapter via the real `ws rex setup` (embedded template, bound ws
 # path — the exercise PATH deliberately excludes the build dir),
-# exercises always-create opens (duplicates accepted), obsolete
-# session_id rejection, absent close/associate/remove actions, and
+# exercises always-create opens (duplicates accepted), unknown
+# session_id option rejection, absent close/associate/remove actions, and
 # plain `ws rm` leaving sessions alone; restarts the server and
 # verifies opens are still stateless. No registry is ever created.
 use std/assert
@@ -51,21 +51,18 @@ def exercise [--restored] {
     let proj2 = ($work | path join proj2)
     if not $restored {
         let first = (action workspace_session_open $"path=($proj)")
-        assert equal $first.existing false
         let s1 = $first.session_id
         assert equal (ids) [$s1]
         # Stateless: a second open of the same workspace creates a
         # second (duplicate) session instead of resuming the first.
         let again = (action workspace_session_open $"path=($proj)")
-        assert equal $again.existing false
         assert not ($again.session_id == $s1)
         let other = (action workspace_session_open $"path=($proj2)")
-        assert equal $other.existing false
         assert not ($other.session_id == $s1)
         assert not ($other.session_id == $again.session_id)
         assert equal (ids) ([$s1 $again.session_id $other.session_id] | sort)
         $other.session_id | save --force ($env.WS_SANDBOX | path join proj2.session)
-        # session_id is obsolete and rejected, creating nothing.
+        # An undeclared session_id option is rejected, creating nothing.
         let before = (ids)
         let rej = (rx_result do workspace_session_open $"path=($proj2)" $"session_id=($other.session_id)" -- --json)
         assert ($rej.exit_code != 0)
@@ -95,7 +92,6 @@ def exercise [--restored] {
         # pre-restart one.
         let s2 = (open --raw ($env.WS_SANDBOX | path join proj2.session) | str trim)
         let reopened = (action workspace_session_open $"path=($proj2)")
-        assert equal $reopened.existing false
         assert not ($reopened.session_id == $s2)
         assert ($reopened.session_id in (ids))
         assert ($s2 in (ids))
