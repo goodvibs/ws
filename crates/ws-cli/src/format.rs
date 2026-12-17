@@ -6,7 +6,101 @@ use nu_bridge::CmdFlag;
 use ws_commands::command_spec::{tree_children, tree_node, CommandNode, CommandSpec, COMMAND_TREE};
 use ws_commands::Outcome;
 use ws_core::error::WsError;
-use ws_core::types::{ChildRmOutcome, FieldValue, Preview, RemovalOutcome, WorkspaceField};
+use ws_core::types::{Child, ChildRmOutcome, Preview, RemovalOutcome, Timestamp, Workspace};
+
+/// One displayable value of a [`Workspace`], erased for table-driven
+/// rendering: the CLI record loop iterates [`WorkspaceField::ALL`]
+/// instead of hand-maintaining the field list. (Presentation lives
+/// in the CLI: core keeps only the serde shape and
+/// `TIMESTAMP_SER_NAME`; Nushell renders through generic serde.)
+pub enum FieldValue {
+    Text(String),
+    DateTime(Option<Timestamp>),
+    Children(Option<Vec<Child>>),
+    Nothing,
+}
+
+/// One displayable field of a [`Workspace`]: the closed identity set
+/// the CLI table renders from. The enum is the identity; [`as_str`]
+/// is the single spelling source for record keys and display labels
+/// (like `Kind`, the string form is a serialization edge only).
+/// There is deliberately no parallel getter registry: [`workspace_field_value`]
+/// matches exhaustively on the variant, so a field's identity and
+/// its value accessor cannot drift apart.
+///
+/// [`as_str`]: WorkspaceField::as_str
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkspaceField {
+    Name,
+    Entry,
+    Path,
+    Group,
+    Kind,
+    Modified,
+    Children,
+    ManifestError,
+}
+
+impl WorkspaceField {
+    /// Every field, in display/serialization order — the canonical
+    /// iteration list the CLI renders from. A new variant does not
+    /// force inclusion here; the pinning tests guard the order
+    /// against the `Workspace` serde shape.
+    pub const ALL: [WorkspaceField; 8] = [
+        WorkspaceField::Name,
+        WorkspaceField::Entry,
+        WorkspaceField::Path,
+        WorkspaceField::Group,
+        WorkspaceField::Kind,
+        WorkspaceField::Modified,
+        WorkspaceField::Children,
+        WorkspaceField::ManifestError,
+    ];
+
+    /// The stable wire/display spelling.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            WorkspaceField::Name => "name",
+            WorkspaceField::Entry => "entry",
+            WorkspaceField::Path => "path",
+            WorkspaceField::Group => "group",
+            WorkspaceField::Kind => "kind",
+            WorkspaceField::Modified => "modified",
+            WorkspaceField::Children => "children",
+            WorkspaceField::ManifestError => "manifest_error",
+        }
+    }
+}
+
+impl std::fmt::Display for WorkspaceField {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Display value of one field of `rec`. Exhaustive by
+/// construction: every [`WorkspaceField`] variant maps to its
+/// value here, with `None` optionals (`group`, `manifest_error`)
+/// rendering as `Nothing`. A free function because inherent impls
+/// cannot live outside the defining crate.
+pub fn workspace_field_value(rec: &Workspace, field: WorkspaceField) -> FieldValue {
+    match field {
+        WorkspaceField::Name => FieldValue::Text(rec.name.clone()),
+        WorkspaceField::Entry => FieldValue::Text(rec.entry.clone()),
+        WorkspaceField::Path => FieldValue::Text(rec.path.clone()),
+        WorkspaceField::Group => rec
+            .group
+            .clone()
+            .map_or(FieldValue::Nothing, FieldValue::Text),
+        WorkspaceField::Kind => FieldValue::Text(rec.kind.as_str().to_string()),
+        WorkspaceField::Modified => FieldValue::DateTime(rec.modified),
+        WorkspaceField::Children => FieldValue::Children(rec.children.clone()),
+        WorkspaceField::ManifestError => rec
+            .manifest_error
+            .clone()
+            .map_or(FieldValue::Nothing, FieldValue::Text),
+    }
+}
 
 /// Aligned column table: widths sized to the widest cell (header
 /// included), two-space gutters, last column unpadded.
@@ -108,9 +202,11 @@ pub fn outcome(outcome: &Outcome) -> String {
     match outcome {
         Outcome::Workspaces(rows) => {
             // Column choice is CLI presentation; cell values come
-            // from the single core field table.
+            // from the single field table below.
             let cell =
-                |r: &ws_core::types::Workspace, field: WorkspaceField| match r.field_value(field) {
+                |r: &ws_core::types::Workspace, field: WorkspaceField| match workspace_field_value(
+                    r, field,
+                ) {
                     FieldValue::Text(s) => s,
                     _ => "-".to_string(),
                 };
@@ -128,11 +224,11 @@ pub fn outcome(outcome: &Outcome) -> String {
             table(&["NAME", "GROUP", "KIND", "PATH"], &cells)
         }
         Outcome::Workspace(rec) => {
-            let manifest_error = rec.field_value(WorkspaceField::ManifestError);
+            let manifest_error = workspace_field_value(rec, WorkspaceField::ManifestError);
             let mut chunks: Vec<String> = Vec::new();
             let mut flat: Vec<(&'static str, String)> = Vec::new();
             for f in WorkspaceField::ALL {
-                match rec.field_value(f) {
+                match workspace_field_value(rec, f) {
                     FieldValue::Text(s) => {
                         if f != WorkspaceField::ManifestError {
                             flat.push((f.as_str(), s));
@@ -294,6 +390,7 @@ pub fn rex(outcome: &crate::rex_install::RexOutcome) -> String {
             store_bin,
             artifact,
             helper_protocol,
+            helper_coordinator,
             ..
         } => {
             let mut rows = vec![
@@ -315,22 +412,31 @@ pub fn rex(outcome: &crate::rex_install::RexOutcome) -> String {
             if let Some(p) = helper_protocol {
                 rows.push(("Helper protocol", p.to_string()));
             }
-            if artifact.legacy {
+            if let Some(c) = helper_coordinator {
                 rows.push((
-                    "Artifact",
-                    "legacy installation (no metadata header); run `ws rex setup` to migrate"
-                        .to_string(),
+                    "Helper coordinator",
+                    if *c { "supported" } else { "not supported" }.to_string(),
                 ));
-            } else if !artifact.intact {
-                rows.push((
+            }
+            use crate::rex_install::ArtifactClass;
+            match artifact.classification {
+                ArtifactClass::Legacy => rows.push((
                     "Artifact",
-                    "locally modified; run `ws rex setup` to overwrite".to_string(),
-                ));
-            } else if !artifact.current {
-                rows.push((
+                    "legacy installation; run `ws rex setup` to migrate".to_string(),
+                )),
+                ArtifactClass::Modified => rows.push((
+                    "Artifact",
+                    "locally modified; run `ws rex setup --force` to overwrite".to_string(),
+                )),
+                ArtifactClass::Unknown => rows.push((
+                    "Artifact",
+                    "unrecognized module file; run `ws rex setup --force` to replace".to_string(),
+                )),
+                ArtifactClass::Stale => rows.push((
                     "Artifact",
                     "stale template; run `ws rex setup` to update".to_string(),
-                ));
+                )),
+                ArtifactClass::Current => {}
             }
             fields(&rows)
         }
@@ -677,5 +783,116 @@ USAGE:
             "error: unknown command: lst\nhint: did you mean 'list'?"
         );
         assert_eq!(super::error(&e, None), "error: unknown command: lst");
+    }
+
+    fn demo_workspace() -> Workspace {
+        Workspace {
+            name: "demo-name".into(),
+            entry: "/entry/demo".into(),
+            path: "/tmp/demo".into(),
+            group: Some("work".into()),
+            kind: ws_core::types::Kind::Repo,
+            modified: Some(Timestamp(time::OffsetDateTime::UNIX_EPOCH)),
+            children: Some(vec![Child {
+                name: "kid".into(),
+                path: "/tmp/demo/kid".into(),
+                raw_path: "kid".into(),
+                owned: true,
+                kind: ws_core::types::Kind::Default,
+                missing: false,
+            }]),
+            manifest_error: Some("bad manifest".into()),
+        }
+    }
+
+    /// `ALL` order and spellings are the display contract this
+    /// module iterates; `Display` must agree with `as_str()`. The
+    /// spellings are pinned against the core `Workspace` serde
+    /// shape (core's own key-order test pins the same list).
+    #[test]
+    fn workspace_field_all_spellings_order_and_display_pinned() {
+        assert_eq!(
+            WorkspaceField::ALL,
+            [
+                WorkspaceField::Name,
+                WorkspaceField::Entry,
+                WorkspaceField::Path,
+                WorkspaceField::Group,
+                WorkspaceField::Kind,
+                WorkspaceField::Modified,
+                WorkspaceField::Children,
+                WorkspaceField::ManifestError,
+            ]
+        );
+        let spellings: Vec<&str> = WorkspaceField::ALL.iter().map(|f| f.as_str()).collect();
+        assert_eq!(
+            spellings,
+            [
+                "name",
+                "entry",
+                "path",
+                "group",
+                "kind",
+                "modified",
+                "children",
+                "manifest_error"
+            ]
+        );
+        for field in WorkspaceField::ALL {
+            assert_eq!(field.to_string(), field.as_str());
+        }
+    }
+
+    /// Every variant maps to its own value of the fixture workspace
+    /// (distinguishable per field, so a swapped match arm fails).
+    #[test]
+    fn workspace_field_values_cover_every_variant() {
+        let w = demo_workspace();
+        assert!(matches!(
+            workspace_field_value(&w, WorkspaceField::Name),
+            FieldValue::Text(ref s) if s == "demo-name"
+        ));
+        assert!(matches!(
+            workspace_field_value(&w, WorkspaceField::Entry),
+            FieldValue::Text(ref s) if s == "/entry/demo"
+        ));
+        assert!(matches!(
+            workspace_field_value(&w, WorkspaceField::Path),
+            FieldValue::Text(ref s) if s == "/tmp/demo"
+        ));
+        assert!(matches!(
+            workspace_field_value(&w, WorkspaceField::Group),
+            FieldValue::Text(ref s) if s == "work"
+        ));
+        assert!(matches!(
+            workspace_field_value(&w, WorkspaceField::Kind),
+            FieldValue::Text(ref s) if s == "repo"
+        ));
+        assert!(matches!(
+            workspace_field_value(&w, WorkspaceField::Modified),
+            FieldValue::DateTime(Some(dt)) if dt.0 == time::OffsetDateTime::UNIX_EPOCH
+        ));
+        assert!(matches!(
+            workspace_field_value(&w, WorkspaceField::Children),
+            FieldValue::Children(Some(ref list)) if list.len() == 1 && list[0].name == "kid"
+        ));
+        assert!(matches!(
+            workspace_field_value(&w, WorkspaceField::ManifestError),
+            FieldValue::Text(ref s) if s == "bad manifest"
+        ));
+        // Absent optionals render as Nothing, per variant.
+        let bare = Workspace {
+            group: None,
+            manifest_error: None,
+            ..demo_workspace()
+        };
+        assert!(matches!(
+            workspace_field_value(&bare, WorkspaceField::Group),
+            FieldValue::Nothing
+        ));
+        assert!(matches!(
+            workspace_field_value(&bare, WorkspaceField::ManifestError),
+            FieldValue::Nothing
+        ));
     }
 }

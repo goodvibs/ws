@@ -142,15 +142,17 @@ fn complete_args(
             .find(|f| f.long == name.as_str())
             .and_then(|f| f.completion),
     };
-    // The declared key is parsed into the closed CompletionKey
-    // vocabulary; unknown keys fail descriptor validation at
-    // generation time (see command_spec tests), never silently here.
-    // Kinds are completed by the shell wrappers via `ws complete kinds`.
-    match key.and_then(ws_commands::command_spec::CompletionKey::parse) {
-        Some(ws_commands::command_spec::CompletionKey::Groups) => {
+    // The declared key parses into the core `CompletionKind`
+    // vocabulary (the same parse codegen resolves through
+    // `completion_tag`); unknown keys fail descriptor validation
+    // at generation time (see command_spec tests), never silently
+    // here. Kinds are completed by the shell wrappers via
+    // `ws complete kinds`.
+    match key.and_then(|k| k.parse::<ws_core::types::CompletionKind>().ok()) {
+        Some(ws_core::types::CompletionKind::Groups) => {
             Some(suggestions(discovery::group_completions(ctx), span))
         }
-        Some(ws_commands::command_spec::CompletionKey::Targets) => {
+        Some(ws_core::types::CompletionKind::Targets) => {
             Some(suggestions(discovery::target_completions(ctx), span))
         }
         _ => None,
@@ -192,9 +194,10 @@ mod tests {
 
     #[test]
     fn workspace_value_has_all_keys_native_date_and_children() {
-        // Generic-serde rendering: field order follows
-        // WorkspaceField::ALL (struct declaration order), `modified`
-        // is a native date (not a string) via the Timestamp marker,
+        // Generic-serde rendering: field order is the `Workspace`
+        // struct declaration order (pinned here independently —
+        // the CLI field table moved to ws-cli), `modified` is a
+        // native date (not a string) via the Timestamp marker,
         // absent optionals are nothing, and children render as a
         // list of records.
         let dt = time::OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
@@ -222,10 +225,16 @@ mod tests {
             other => panic!("expected record, got {other:?}"),
         };
         let keys: Vec<&str> = rec.iter().map(|(k, _)| k.as_str()).collect();
-        let want: Vec<&str> = ws_core::types::WorkspaceField::ALL
-            .iter()
-            .map(|f| f.as_str())
-            .collect();
+        let want: Vec<&str> = vec![
+            "name",
+            "entry",
+            "path",
+            "group",
+            "kind",
+            "modified",
+            "children",
+            "manifest_error",
+        ];
         assert_eq!(keys, want);
         assert!(
             matches!(rec.get("modified"), Some(Value::Date { .. })),

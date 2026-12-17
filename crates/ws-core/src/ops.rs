@@ -8,10 +8,7 @@ use crate::error::{WsError, WsResult};
 use crate::git;
 use crate::manifest;
 use crate::paths;
-use crate::requests::{
-    ChildAddRequest, CreateRequest, DoctorRequest, InfoRequest, ListRequest, PathRequest,
-    StatusRequest,
-};
+use crate::requests::{ChildAddRequest, CreateRequest, ListRequest, TargetRequest};
 use crate::types::{Check, Child, CompletionKind, Kind, StatusRole, StatusRow, Workspace};
 use std::path::{Path, PathBuf};
 
@@ -50,12 +47,12 @@ pub fn list_workspaces(ctx: &Context, args: &ListRequest) -> WsResult<Vec<Worksp
     Ok(rows)
 }
 
-pub fn info(ctx: &Context, args: &InfoRequest) -> WsResult<Workspace> {
+pub fn info(ctx: &Context, args: &TargetRequest) -> WsResult<Workspace> {
     resolve_workspace(ctx, args.target.as_deref())
 }
 
 /// Canonical path for a target (defaults to the caller cwd).
-pub fn resolve_path(ctx: &Context, args: &PathRequest) -> WsResult<String> {
+pub fn resolve_path(ctx: &Context, args: &TargetRequest) -> WsResult<String> {
     let (_, sel) = resolve_target(ctx, args.target.as_deref(), false)?;
     Ok(sel
         .canonical_required()?
@@ -69,7 +66,7 @@ pub fn resolve_path(ctx: &Context, args: &PathRequest) -> WsResult<String> {
 /// canonicalizing the surviving prefix and re-appending any missing
 /// tail. A distinct operation from strict [`resolve_path`], selected
 /// explicitly by adapters — never a permissive flag on it.
-pub fn resolve_absent_workspace_identity(ctx: &Context, args: &PathRequest) -> WsResult<String> {
+pub fn resolve_absent_workspace_identity(ctx: &Context, args: &TargetRequest) -> WsResult<String> {
     let resolved = crate::discovery::resolve_absent_workspace_path(ctx, args.target.as_deref())?;
     Ok(resolved.to_string_lossy().into_owned())
 }
@@ -97,22 +94,67 @@ pub fn create_workspace(ctx: &Context, args: &CreateRequest) -> WsResult<Workspa
     } else {
         paths::absolutize_lexical(&paths::expand_tilde(clean, ctx.home()), &ctx.cwd)
     };
-    if paths::entry_exists(&target) {
+    // Acquire the writer lock BEFORE observing existence: the lock
+    // serializes cooperating writers, making check-then-create atomic
+    // against them. (Probing first and then create_dir_all afterwards
+    // let a competitor's directory be adopted — and recursively
+    // deleted again if Git init then failed.)
+    let _lock = crate::locking::writer_lock(ctx)?;
+    if paths::entry_exists(&target)? {
         return Err(WsError::already_exists(format!(
             "workspace path already exists: {}",
             target.display()
         )));
     }
-    let _lock = crate::locking::writer_lock(ctx)?;
-    std::fs::create_dir_all(&target)
-        .map_err(|e| WsError::io(format!("could not create {}: {e}", target.display())))?;
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| WsError::io(format!("could not create {}: {e}", parent.display())))?;
+    }
+    match std::fs::create_dir(&target) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(WsError::already_exists(format!(
+                "workspace path already exists: {}",
+                target.display()
+            )));
+        }
+        Err(e) => {
+            return Err(WsError::io(format!(
+                "could not create {}: {e}",
+                target.display()
+            )));
+        }
+    }
+    let reserved_id = paths::dir_identity(&target);
     if args.git {
         if let Err(e) = git::init_repo(ctx, &target) {
-            let _ = std::fs::remove_dir_all(&target);
+            cleanup_created_workspace_dir(&target, reserved_id);
             return Err(e);
         }
     }
     make_record(ctx, &cfg, &target, None, None, false)
+}
+
+/// Compensation for a failed Git init in a directory this call just
+/// created: remove it only while its identity still matches and it
+/// contains nothing beyond this run's own `.git` remnants. Anything
+/// else inside means ownership of the contents is uncertain — retain
+/// the directory and let the caller report the original init failure.
+fn cleanup_created_workspace_dir(target: &Path, reserved_id: Option<(u64, u64)>) {
+    if reserved_id.is_none() || paths::dir_identity(target) != reserved_id {
+        return;
+    }
+    if std::fs::remove_dir(target).is_ok() {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(target) else {
+        return;
+    };
+    let names: Vec<_> = entries.flatten().map(|e| e.file_name()).collect();
+    if names.len() == 1 && names[0] == ".git" {
+        let _ = std::fs::remove_dir_all(target.join(".git"));
+        let _ = std::fs::remove_dir(target);
+    }
 }
 
 /// Register `target` under `parent` (defaults to caller cwd) in `.ws.toml`.
@@ -171,7 +213,7 @@ fn status_row(ctx: &Context, rec: &Workspace, child: Option<&Child>) -> StatusRo
     }
 }
 
-pub fn workspace_status(ctx: &Context, args: &StatusRequest) -> WsResult<Vec<StatusRow>> {
+pub fn workspace_status(ctx: &Context, args: &TargetRequest) -> WsResult<Vec<StatusRow>> {
     let rec = crate::discovery::resolve_workspace(ctx, args.target.as_deref())?;
     let mut rows = vec![status_row(ctx, &rec, None)];
     if let Some(children) = &rec.children {
@@ -273,7 +315,7 @@ fn workspace_checks(roots: Vec<PathBuf>, has_git: bool, ctx: &Context) -> Vec<Ch
     checks
 }
 
-pub fn doctor(ctx: &Context, _args: &DoctorRequest) -> WsResult<Vec<Check>> {
+pub fn doctor(ctx: &Context) -> WsResult<Vec<Check>> {
     let insp = inspect_config(ctx);
     let valid = insp.errors.is_empty();
     let message = if !valid {

@@ -403,7 +403,7 @@ fn probe_is_side_effect_free_and_needs_no_home() {
         String::from_utf8_lossy(&out.stderr)
     );
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(v["protocol"], 2);
+    assert_eq!(v["protocol"], 3);
     assert_eq!(v["status"], "ok");
     let ops: Vec<&str> = v["operations"]
         .as_array()
@@ -413,6 +413,14 @@ fn probe_is_side_effect_free_and_needs_no_home() {
         .collect();
     assert!(ops.contains(&"probe"), "{ops:?}");
     assert!(ops.contains(&"reserve"), "{ops:?}");
+    let caps: Vec<&str> = v["capabilities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c.as_str().unwrap())
+        .collect();
+    assert!(caps.contains(&"revision_bound_prepare"), "{caps:?}");
+    assert!(caps.contains(&"generation_settlement"), "{caps:?}");
     assert!(!fx.registry().exists(), "probe must not create a registry");
 }
 
@@ -422,7 +430,7 @@ fn protocol_version_field_and_structured_errors() {
     // Additive version field on ordinary responses (old Lua reads
     // only the fields it knows).
     let rev = fx.call("revision", json!({"server": "s"})).unwrap();
-    assert_eq!(rev["protocol"], 2);
+    assert_eq!(rev["protocol"], 3);
     assert_eq!(rev["revision"], 0);
     // A newer declared protocol is refused with a structured category.
     let err = fx
@@ -445,25 +453,25 @@ fn protocol_version_field_and_structured_errors() {
 fn coordinator_prepare_settle_reconcile_flow() {
     let fx = Fx::new();
     let server = "srv1";
+    // Host-shaped prepare: revision read before the live list.
+    let prep_now = |path: &str, live: Value| {
+        let revision = fx.revision(server);
+        fx.call(
+            "prepare_open",
+            json!({"server": server, "path": path, "live": live, "revision": revision}),
+        )
+        .unwrap()
+    };
 
     // prepare_open authorizes a creation and persists its claim.
-    let prep = fx
-        .call(
-            "prepare_open",
-            json!({"server": server, "path": "/ws/a", "live": []}),
-        )
-        .unwrap();
-    assert_eq!(prep["protocol"], 2);
+    let prep = prep_now("/ws/a", json!([]));
+    assert_eq!(prep["protocol"], 3);
     assert_eq!(prep["status"], "create");
     let token = prep["token"].as_str().unwrap().to_string();
+    let generation = prep["generation"].as_i64().unwrap();
 
     // A second prepare waits on the fresh claim.
-    let prep2 = fx
-        .call(
-            "prepare_open",
-            json!({"server": server, "path": "/ws/a", "live": []}),
-        )
-        .unwrap();
+    let prep2 = prep_now("/ws/a", json!([]));
     assert_eq!(prep2["status"], "wait");
 
     // settle_create records the confirmed creation; replay is fine.
@@ -471,7 +479,7 @@ fn coordinator_prepare_settle_reconcile_flow() {
         let settled = fx
             .call(
                 "settle_create",
-                json!({"server": server, "path": "/ws/a", "session_id": "s1", "token": token}),
+                json!({"server": server, "path": "/ws/a", "session_id": "s1", "token": token, "generation": generation}),
             )
             .unwrap();
         assert_eq!(settled["status"], "ok");
@@ -479,33 +487,20 @@ fn coordinator_prepare_settle_reconcile_flow() {
     }
 
     // prepare_open now maps the live session.
-    let prep3 = fx
-        .call(
-            "prepare_open",
-            json!({
-                "server": server,
-                "path": "/ws/a",
-                "live": [{"session_id": "s1", "label": "a"}]
-            }),
-        )
-        .unwrap();
+    let prep3 = prep_now("/ws/a", json!([{"session_id": "s1", "label": "a"}]));
     assert_eq!(prep3["status"], "mapped");
     assert_eq!(prep3["session_id"], "s1");
     assert_eq!(prep3["label"], "a");
 
     // reconcile_claim with a conclusive rejection releases a claim
     // only while it is still current under that token.
-    let prep4 = fx
-        .call(
-            "prepare_open",
-            json!({"server": server, "path": "/ws/b", "live": []}),
-        )
-        .unwrap();
+    let prep4 = prep_now("/ws/b", json!([]));
     let token_b = prep4["token"].as_str().unwrap().to_string();
+    let generation_b = prep4["generation"].as_i64().unwrap();
     let rec = fx
         .call(
             "reconcile_claim",
-            json!({"server": server, "path": "/ws/b", "token": token_b, "verdict": "rejected"}),
+            json!({"server": server, "path": "/ws/b", "token": token_b, "generation": generation_b, "verdict": "rejected"}),
         )
         .unwrap();
     assert_eq!(rec["status"], "ok");
@@ -513,28 +508,33 @@ fn coordinator_prepare_settle_reconcile_flow() {
     let rec2 = fx
         .call(
             "reconcile_claim",
-            json!({"server": server, "path": "/ws/b", "token": token_b, "verdict": "rejected"}),
+            json!({"server": server, "path": "/ws/b", "token": token_b, "generation": generation_b, "verdict": "rejected"}),
         )
         .unwrap();
     assert_eq!(rec2["released"], false);
     // After release, a fresh prepare may authorize again.
-    let prep5 = fx
-        .call(
-            "prepare_open",
-            json!({"server": server, "path": "/ws/b", "live": []}),
-        )
-        .unwrap();
+    let prep5 = prep_now("/ws/b", json!([]));
     assert_eq!(prep5["status"], "create");
 
     // Unknown verdicts are invalid requests, structurally reported.
     let err = fx
         .call(
             "reconcile_claim",
-            json!({"server": server, "path": "/ws/b", "token": "t", "verdict": "timed_out"}),
+            json!({"server": server, "path": "/ws/b", "token": "t", "generation": generation_b, "verdict": "timed_out"}),
         )
         .unwrap_err();
     assert!(err.contains("\"category\":\"invalid_request\""), "{err}");
     assert!(err.contains("unknown claim verdict"), "{err}");
+
+    // Fail-closed negotiation: a protocol-2-shaped prepare_open
+    // (no revision binding) is refused before any authorization.
+    let err = fx
+        .call(
+            "prepare_open",
+            json!({"server": server, "path": "/ws/c", "live": []}),
+        )
+        .unwrap_err();
+    assert!(err.contains("\"category\":\"invalid_request\""), "{err}");
 }
 
 /// Cross-language harness: the installed-shape Lua adapter

@@ -30,9 +30,6 @@ pub struct CanonicalPath(PathBuf);
 macro_rules! path_newtype {
     ($ty:ty) => {
         impl $ty {
-            pub fn new(path: impl Into<PathBuf>) -> Self {
-                Self(path.into())
-            }
             pub fn as_path(&self) -> &Path {
                 &self.0
             }
@@ -68,6 +65,29 @@ macro_rules! path_newtype {
 
 path_newtype!(EntryPath);
 path_newtype!(CanonicalPath);
+
+impl EntryPath {
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self(path.into())
+    }
+}
+
+impl CanonicalPath {
+    /// Wrap a path the caller has already canonicalized. Outside
+    /// this crate, canonical values come only from [`canonicalized`].
+    pub(crate) fn new(path: impl Into<PathBuf>) -> Self {
+        Self(path.into())
+    }
+}
+
+/// Canonicalize `p` into the typed observation. The only public
+/// construction site for [`CanonicalPath`]: every canonical value
+/// must come from an actual canonicalization, never a spelling.
+pub fn canonicalized(p: &Path) -> WsResult<CanonicalPath> {
+    std::fs::canonicalize(p)
+        .map(CanonicalPath::new)
+        .map_err(|e| WsError::io(format!("cannot canonicalize {}: {e}", p.display())))
+}
 
 pub fn path_to_string(p: &Path) -> WsResult<String> {
     match p.to_str() {
@@ -299,8 +319,40 @@ pub fn is_symlink_entry(p: &Path) -> bool {
         .unwrap_or(false)
 }
 
-pub fn entry_exists(p: &Path) -> bool {
-    std::fs::symlink_metadata(p).is_ok()
+/// Whether an entry exists at `p`, distinguishing verified absence
+/// (`NotFound`) from inspection failures: an `Err` is never
+/// confirmation of absence (or presence) — callers must treat it as
+/// uncertainty, not as `false`.
+pub fn entry_exists(p: &Path) -> WsResult<bool> {
+    match std::fs::symlink_metadata(p) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(WsError::io(format!("cannot inspect {}: {e}", p.display()))),
+    }
+}
+
+/// Identity of a directory (device, inode), for ownership
+/// re-verification of directories this process just created.
+/// Unlike the worktree ledger's stricter `dir_id`, this does not
+/// require the path spelling to already be canonical.
+pub(crate) fn dir_identity(p: &Path) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let md = std::fs::metadata(p).ok()?;
+        if !md.is_dir() {
+            return None;
+        }
+        Some((md.dev(), md.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let md = std::fs::metadata(p).ok()?;
+        if !md.is_dir() {
+            return None;
+        }
+        Some((0, 0))
+    }
 }
 
 /// Refuse removal through a symlinked ancestor directory.
@@ -364,6 +416,34 @@ pub fn format_rfc3339(dt: time::OffsetDateTime) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn entry_exists_distinguishes_absence_from_present() {
+        let dir = std::env::temp_dir().join(format!("ws-paths-exists-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(entry_exists(&dir).unwrap());
+        assert!(!entry_exists(&dir.join("child")).unwrap());
+        std::fs::write(dir.join("child"), "x").unwrap();
+        assert!(entry_exists(&dir.join("child")).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn entry_exists_errors_when_uninspectable() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir =
+            std::env::temp_dir().join(format!("ws-paths-exists-denied-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let result = entry_exists(&dir.join("child"));
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let err = result.unwrap_err();
+        assert_eq!(err.code.as_str(), "io");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn lexical_normalization() {

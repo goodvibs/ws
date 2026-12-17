@@ -12,10 +12,15 @@ use ws_core::discovery::make_record;
 use ws_core::error::{WsError, WsResult};
 use ws_core::requests::{
     ChildAddRequest as ChildAddArgs, ChildRmRequest as ChildRmArgs, CreateRequest as CreateArgs,
-    DoctorRequest as DoctorArgs, InfoRequest as InfoArgs, ListRequest as ListArgs,
-    PathRequest as PathArgs, RmRequest as RmArgs, StatusRequest as StatusArgs,
-    WorktreeAddRequest as WorktreeAddArgs, WorktreeRmRequest as WorktreeRmArgs,
+    ListRequest as ListArgs, RmRequest as RmArgs, TargetRequest,
+    WorktreeAddRequest as WorktreeAddArgs, WorktreeDest, WorktreeRmRequest as WorktreeRmArgs,
 };
+
+/// The merged target request under the per-operation local names the
+/// fixtures below use (one domain shape, three operation views).
+type InfoArgs = TargetRequest;
+type PathArgs = TargetRequest;
+type StatusArgs = TargetRequest;
 use ws_core::types::{
     Check, Child, ChildRmOutcome, EffectKind, Kind, RemovalOutcome, StatusRole, StatusRow,
     Workspace,
@@ -49,8 +54,8 @@ fn workspace_status(ctx: &Context, args: &StatusArgs) -> WsResult<Vec<StatusRow>
     ws_core::ops::workspace_status(ctx, args)
 }
 
-fn doctor(ctx: &Context, args: &DoctorArgs) -> Vec<Check> {
-    ws_core::ops::doctor(ctx, args).unwrap()
+fn doctor(ctx: &Context) -> Vec<Check> {
+    ws_core::ops::doctor(ctx).unwrap()
 }
 
 fn remove_workspace(ctx: &Context, args: &RmArgs) -> WsResult<RemovalOutcome> {
@@ -207,7 +212,7 @@ fn config_symlink_valid_then_dangling_is_invalid() {
     )
     .unwrap_err();
     assert_eq!(e.code.as_str(), "invalid_config");
-    let checks = doctor(&ctx, &DoctorArgs {});
+    let checks = doctor(&ctx);
     assert!(checks.iter().any(|c| c.check == "config" && !c.ok));
 }
 
@@ -378,6 +383,107 @@ fn create_duplicate_and_bad_group_name_fail() {
     assert_eq!(e.code.as_str(), "not_found");
 }
 
+#[test]
+fn concurrent_creates_of_the_same_target_exactly_one_wins() {
+    let fx = Fixture::new();
+    let ctx_a = fx.ctx.clone();
+    let ctx_b = fx.ctx.clone();
+    let mk = || CreateArgs {
+        name_or_path: "race".into(),
+        group: Some("work".into()),
+        git: false,
+    };
+    let results: Vec<WsResult<Workspace>> = std::thread::scope(|s| {
+        let ha = s.spawn(move || create_workspace(&ctx_a, &mk()));
+        let hb = s.spawn(move || create_workspace(&ctx_b, &mk()));
+        vec![ha.join().unwrap(), hb.join().unwrap()]
+    });
+    assert_eq!(
+        results.iter().filter(|r| r.is_ok()).count(),
+        1,
+        "exactly one concurrent create may win: {results:?}"
+    );
+    let err = results.iter().find_map(|r| r.as_ref().err()).unwrap();
+    assert_eq!(err.code.as_str(), "already_exists");
+    assert!(fx.work.join("race").is_dir());
+}
+
+/// A Git runner that drops a foreign file into the fresh directory
+/// and then fails init, simulating a non-ws actor populating the
+/// directory between acquisition and compensation.
+struct InsertForeignThenFail {
+    target: PathBuf,
+}
+
+impl ws_core::git::GitRunner for InsertForeignThenFail {
+    fn run(
+        &self,
+        _dir: Option<&Path>,
+        _args: &[std::ffi::OsString],
+        _no_optional_locks: bool,
+    ) -> ws_core::git::GitOutput {
+        let _ = std::fs::write(self.target.join("foreign.txt"), "keep me");
+        ws_core::git::GitOutput::new(1, "", "init failed")
+    }
+}
+
+struct FailInit;
+
+impl ws_core::git::GitRunner for FailInit {
+    fn run(
+        &self,
+        _dir: Option<&Path>,
+        _args: &[std::ffi::OsString],
+        _no_optional_locks: bool,
+    ) -> ws_core::git::GitOutput {
+        ws_core::git::GitOutput::new(1, "", "init failed")
+    }
+}
+
+#[test]
+fn failed_git_init_keeps_foreign_contents_and_cleans_own_remnants() {
+    // Foreign file inserted during init: retained, never recursively deleted.
+    let fx = Fixture::new();
+    let target = fx.work.join("boom");
+    let ctx = fx
+        .ctx
+        .clone()
+        .with_git_runner(std::sync::Arc::new(InsertForeignThenFail {
+            target: target.clone(),
+        }));
+    let e = create_workspace(
+        &ctx,
+        &CreateArgs {
+            name_or_path: "boom".into(),
+            group: Some("work".into()),
+            git: true,
+        },
+    )
+    .unwrap_err();
+    assert_eq!(e.code.as_str(), "git_failed");
+    assert_eq!(
+        std::fs::read_to_string(target.join("foreign.txt")).unwrap(),
+        "keep me"
+    );
+
+    // No foreign contents: the directory this run created is cleaned up.
+    let fx = Fixture::new();
+    let ctx = fx
+        .ctx
+        .clone()
+        .with_git_runner(std::sync::Arc::new(FailInit));
+    assert!(create_workspace(
+        &ctx,
+        &CreateArgs {
+            name_or_path: "boom".into(),
+            group: Some("work".into()),
+            git: true,
+        },
+    )
+    .is_err());
+    assert!(!fx.work.join("boom").exists());
+}
+
 // ---------------------------------------------------------------------------
 // Manifests and children
 
@@ -528,8 +634,7 @@ fn worktree_add_parent_registers_owned_and_copies_includes() {
             branch: "feat/search".into(),
             repo: Some(repo.to_string_lossy().into_owned()),
             base: None,
-            dest: None,
-            parent: Some(parent.to_string_lossy().into_owned()),
+            dest: WorktreeDest::Parent(parent.to_string_lossy().into_owned()),
         },
     )
     .unwrap();
@@ -572,8 +677,7 @@ fn worktree_add_new_branch_starts_at_selected_checkout_head() {
             branch: "feat/from-main".into(),
             repo: Some(repo.to_string_lossy().into_owned()),
             base: None,
-            dest: Some(fx.root.join("wt-main").to_string_lossy().into_owned()),
-            parent: None,
+            dest: WorktreeDest::Path(fx.root.join("wt-main").to_string_lossy().into_owned()),
         },
     )
     .unwrap();
@@ -594,8 +698,7 @@ fn worktree_add_new_branch_starts_at_selected_checkout_head() {
             branch: "feat/from-release".into(),
             repo: Some(rel_wt.to_string_lossy().into_owned()),
             base: None,
-            dest: Some(fx.root.join("wt-rel").to_string_lossy().into_owned()),
-            parent: None,
+            dest: WorktreeDest::Path(fx.root.join("wt-rel").to_string_lossy().into_owned()),
         },
     )
     .unwrap();
@@ -618,8 +721,7 @@ fn make_task_with_owned_worktree(fx: &Fixture) -> (PathBuf, PathBuf, PathBuf) {
             branch: "feat/task".into(),
             repo: Some(repo.to_string_lossy().into_owned()),
             base: None,
-            dest: None,
-            parent: Some(parent.to_string_lossy().into_owned()),
+            dest: WorktreeDest::Parent(parent.to_string_lossy().into_owned()),
         },
     )
     .unwrap();
@@ -1081,7 +1183,7 @@ fn doctor_reports_invalid_config_but_runs() {
     let bad_cfg = fx.root.join("bad.toml");
     std::fs::write(&bad_cfg, "groups = 5\n").unwrap();
     let ctx = fx.ctx.clone().with_config_path(bad_cfg);
-    let checks = doctor(&ctx, &DoctorArgs {});
+    let checks = doctor(&ctx);
     assert!(checks.iter().any(|c| c.check == "config" && !c.ok));
     assert!(checks.iter().any(|c| c.check == "binary"));
 }
@@ -1119,8 +1221,7 @@ fn worktree_add_hook_failure_cleans_up_branch_and_directory() {
             branch: "feat/hook".into(),
             repo: Some(repo.to_string_lossy().into_owned()),
             base: None,
-            dest: Some(dest.to_string_lossy().into_owned()),
-            parent: None,
+            dest: WorktreeDest::Path(dest.to_string_lossy().into_owned()),
         },
     )
     .unwrap_err();
@@ -1133,6 +1234,107 @@ fn worktree_add_hook_failure_cleans_up_branch_and_directory() {
             .count(),
         0
     );
+}
+
+#[test]
+fn worktree_add_attempted_dirty_checkout_is_retained_with_diagnostic() {
+    let fx = Fixture::new();
+    let repo = fx.make_repo("api");
+    // The hook dirties a tracked file and then fails: the checkout
+    // landed (attempted authority reconciles it as ours), but
+    // removal without force is refused — retention, with details.
+    let hook = repo.join(".git").join("hooks").join("post-checkout");
+    std::fs::write(&hook, "#!/bin/sh\nprintf 'dirty\\n' >> file.txt\nexit 1\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let dest = fx.root.join("api--feat-dirty");
+    let e = worktree_add(
+        &fx.ctx,
+        &WorktreeAddArgs {
+            branch: "feat/dirty".into(),
+            repo: Some(repo.to_string_lossy().into_owned()),
+            base: None,
+            dest: WorktreeDest::Path(dest.to_string_lossy().into_owned()),
+        },
+    )
+    .unwrap_err();
+    assert_eq!(e.code.as_str(), "git_failed", "{}", e.message);
+    match &e.details {
+        ws_core::error::Details::RetainedResources(d) => {
+            assert_eq!(d.paths, vec![dest.to_string_lossy().into_owned()]);
+            assert_eq!(d.branch.as_deref(), Some("feat/dirty"));
+            assert!(
+                d.action.contains("git worktree remove --force"),
+                "{}",
+                d.action
+            );
+        }
+        other => panic!("expected retained-resources details, got {other:?}"),
+    }
+    assert!(dest.exists(), "dirtied checkout retained");
+    assert!(fx
+        .git(&repo, &["branch", "--list", "feat/dirty"])
+        .contains("feat/dirty"));
+    assert_eq!(
+        fx.git(&repo, &["worktree", "list", "--porcelain"])
+            .matches("api--feat-dirty")
+            .count(),
+        1,
+        "registration retained"
+    );
+}
+
+#[test]
+fn worktree_add_confirmed_dirty_checkout_is_retained_with_diagnostic() {
+    let fx = Fixture::new();
+    let repo = fx.make_repo("api");
+    let parent = fx.work.join("task");
+    std::fs::create_dir_all(&parent).unwrap();
+    // Hook dirties a tracked file but succeeds: the checkout is
+    // confirmed dirty. Registration publication then fails on the
+    // broken manifest lock, and Confirmed compensation must retain
+    // (no force) rather than broaden cleanup.
+    let hook = repo.join(".git").join("hooks").join("post-checkout");
+    std::fs::write(&hook, "#!/bin/sh\nprintf 'dirty\\n' >> file.txt\nexit 0\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let locks = fx.ctx.state_dir().join("locks");
+    let _ = std::fs::remove_dir_all(&locks);
+    std::fs::create_dir_all(fx.ctx.state_dir()).unwrap();
+    std::fs::write(&locks, "not a directory").unwrap();
+    let wt = parent.join("api");
+    let e = worktree_add(
+        &fx.ctx,
+        &WorktreeAddArgs {
+            branch: "feat/task".into(),
+            repo: Some(repo.to_string_lossy().into_owned()),
+            base: None,
+            dest: WorktreeDest::Parent(parent.to_string_lossy().into_owned()),
+        },
+    )
+    .unwrap_err();
+    assert!(
+        e.message.contains("cleanup incomplete"),
+        "primary preserved, cleanup amended: {}",
+        e.message
+    );
+    match &e.details {
+        ws_core::error::Details::RetainedResources(d) => {
+            assert_eq!(d.paths, vec![wt.to_string_lossy().into_owned()]);
+            assert_eq!(d.branch.as_deref(), Some("feat/task"));
+        }
+        other => panic!("expected retained-resources details, got {other:?}"),
+    }
+    assert!(wt.exists(), "dirtied confirmed checkout retained");
+    assert!(fx
+        .git(&repo, &["branch", "--list", "feat/task"])
+        .contains("feat/task"));
 }
 
 #[test]
@@ -1152,8 +1354,7 @@ fn unsafe_include_symlink_is_skipped() {
             branch: "feat/inc".into(),
             repo: Some(repo.to_string_lossy().into_owned()),
             base: None,
-            dest: Some(fx.root.join("wt-inc").to_string_lossy().into_owned()),
-            parent: None,
+            dest: WorktreeDest::Path(fx.root.join("wt-inc").to_string_lossy().into_owned()),
         },
     )
     .unwrap();
@@ -1271,6 +1472,217 @@ fn child_delete_partial_when_detach_fails_then_retry_detaches() {
         _ => panic!("expected done"),
     }
     assert!(!fx.manifest_text(&parent).contains("api"));
+}
+
+fn add_pin(fx: &Fixture, pin: &Path) {
+    let cfg_dir = fx.home.join(".config").join("ws");
+    std::fs::write(
+        cfg_dir.join("config.toml"),
+        format!(
+            "pins = [\"{}\"]\n[groups]\nwork = \"{}\"\n",
+            pin.display(),
+            fx.work.display()
+        ),
+    )
+    .unwrap();
+}
+
+#[test]
+fn removal_refuses_pin_reaching_inside_footprint_through_alias() {
+    let fx = Fixture::new();
+    let proj = fx.work.join("proj");
+    let inner = proj.join("inner");
+    std::fs::create_dir_all(&inner).unwrap();
+    std::fs::write(inner.join("keep.txt"), "keep\n").unwrap();
+    // The pin reaches the nested workspace only through an external
+    // alias; the canonical target is strictly inside the footprint.
+    let alias = fx.root.join("alias-into");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&inner, &alias).unwrap();
+    add_pin(&fx, &alias);
+    let e = remove_workspace(
+        &fx.ctx,
+        &RmArgs {
+            target: Some("work/proj".into()),
+            recursive: false,
+            force: true,
+            dry_run: false,
+        },
+    )
+    .unwrap_err();
+    assert_eq!(e.code.as_str(), "protected", "{}", e.message);
+    assert!(
+        e.message.contains(alias.to_string_lossy().as_ref()),
+        "{}",
+        e.message
+    );
+    assert!(inner.join("keep.txt").exists(), "nothing was deleted");
+    assert!(proj.exists());
+}
+
+#[test]
+fn removal_allows_pinned_alias_inside_pointing_outside() {
+    let fx = Fixture::new();
+    let proj = fx.work.join("proj");
+    std::fs::create_dir_all(&proj).unwrap();
+    let outside = fx.root.join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("keep.txt"), "keep\n").unwrap();
+    let alias = proj.join("alias-out");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside, &alias).unwrap();
+    add_pin(&fx, &alias);
+    // The pinned alias entry sits inside the footprint, but its
+    // canonical target is outside: consuming the alias consumes
+    // nothing protected.
+    remove_workspace(
+        &fx.ctx,
+        &RmArgs {
+            target: Some("work/proj".into()),
+            recursive: false,
+            force: false,
+            dry_run: false,
+        },
+    )
+    .unwrap();
+    assert!(!proj.exists(), "footprint removed (alias link with it)");
+    assert!(outside.join("keep.txt").exists(), "alias target untouched");
+}
+
+#[cfg(unix)]
+#[test]
+fn removal_refuses_when_a_pin_cannot_be_inspected() {
+    use std::os::unix::fs::PermissionsExt;
+    let fx = Fixture::new();
+    let proj = fx.work.join("proj");
+    std::fs::create_dir_all(&proj).unwrap();
+    let locked = fx.root.join("locked");
+    let pin_target = locked.join("pin");
+    std::fs::create_dir_all(&pin_target).unwrap();
+    add_pin(&fx, &pin_target);
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let result = remove_workspace(
+        &fx.ctx,
+        &RmArgs {
+            target: Some("work/proj".into()),
+            recursive: false,
+            force: false,
+            dry_run: false,
+        },
+    );
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let e = result.unwrap_err();
+    assert_eq!(e.code.as_str(), "io", "{}", e.message);
+    assert!(e.message.contains("pinned"), "{}", e.message);
+    assert!(proj.exists(), "nothing was deleted");
+}
+
+#[test]
+fn removal_still_consumes_unregistered_nested_clone() {
+    let fx = Fixture::new();
+    let proj = fx.work.join("proj");
+    let clone = proj.join("clone");
+    std::fs::create_dir_all(&clone).unwrap();
+    std::fs::write(clone.join("file.txt"), "x\n").unwrap();
+    // Never pinned, never a direct group entry: not a known entry,
+    // so ordinary footprint consumption applies.
+    remove_workspace(
+        &fx.ctx,
+        &RmArgs {
+            target: Some("work/proj".into()),
+            recursive: false,
+            force: false,
+            dry_run: false,
+        },
+    )
+    .unwrap();
+    assert!(!proj.exists());
+}
+
+#[test]
+fn pinned_owned_descendant_is_authorized_but_git_checks_still_apply() {
+    let fx = Fixture::new();
+    let (_repo, parent, wt) = make_task_with_owned_worktree(&fx);
+    add_pin(&fx, &wt);
+    // Clean: the pinned owned descendant is an authorized node, so
+    // recursive removal proceeds.
+    remove_workspace(
+        &fx.ctx,
+        &RmArgs {
+            target: Some("work/task".into()),
+            recursive: true,
+            force: false,
+            dry_run: false,
+        },
+    )
+    .unwrap();
+    assert!(!parent.exists() && !wt.exists());
+}
+
+#[test]
+fn pinned_owned_descendant_dirty_worktree_still_needs_force() {
+    let fx = Fixture::new();
+    let (_repo, parent, wt) = make_task_with_owned_worktree(&fx);
+    add_pin(&fx, &wt);
+    // Dirty a tracked file: protection authorizes the node, but the
+    // ordinary Git cleanliness gate must still refuse.
+    let tracked = wt.join("file.txt");
+    let original = std::fs::read_to_string(&tracked).unwrap();
+    std::fs::write(&tracked, format!("{original}dirty\n")).unwrap();
+    let e = remove_workspace(
+        &fx.ctx,
+        &RmArgs {
+            target: Some("work/task".into()),
+            recursive: true,
+            force: false,
+            dry_run: false,
+        },
+    )
+    .unwrap_err();
+    assert_eq!(e.code.as_str(), "git_refused", "{}", e.message);
+    assert!(wt.exists() && parent.exists());
+}
+
+#[test]
+fn child_delete_refuses_pinned_nested_workspace_in_child_footprint() {
+    let fx = Fixture::new();
+    let proj = fx.work.join("proj");
+    let inner = proj.join("inner");
+    std::fs::create_dir_all(&inner).unwrap();
+    std::fs::write(inner.join("keep.txt"), "keep\n").unwrap();
+    child_add(
+        &fx.ctx,
+        &ChildAddArgs {
+            target: inner.to_string_lossy().into_owned(),
+            parent: Some(proj.to_string_lossy().into_owned()),
+            owned: true,
+        },
+    )
+    .unwrap();
+    let deep = inner.join("deep");
+    std::fs::create_dir_all(&deep).unwrap();
+    let alias = fx.root.join("alias-deep");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&deep, &alias).unwrap();
+    add_pin(&fx, &alias);
+    let e = child_remove(
+        &fx.ctx,
+        &ChildRmArgs {
+            target: "inner".into(),
+            parent: Some(proj.to_string_lossy().into_owned()),
+            delete: true,
+            force: true,
+            dry_run: false,
+        },
+    )
+    .unwrap_err();
+    assert_eq!(e.code.as_str(), "protected", "{}", e.message);
+    assert!(
+        e.message.contains(alias.to_string_lossy().as_ref()),
+        "{}",
+        e.message
+    );
+    assert!(inner.join("keep.txt").exists(), "nothing was deleted");
 }
 
 #[test]

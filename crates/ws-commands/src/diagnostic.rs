@@ -51,6 +51,7 @@ pub fn details_value(err: &WsError) -> Value {
         Details::HasChildren(d) => serde_json::to_value(d).unwrap_or(Value::Null),
         Details::Candidates(c) => json!({ "candidates": c }),
         Details::Partial(d) => serde_json::to_value(&**d).unwrap_or(Value::Null),
+        Details::RetainedResources(d) => serde_json::to_value(d).unwrap_or(Value::Null),
     }
 }
 
@@ -114,6 +115,22 @@ mod tests {
         assert_eq!(detail_keys(&details), ["children", "path"]);
         assert_eq!(details["path"], "/w/x");
         assert_eq!(details["children"], 3);
+    }
+
+    #[test]
+    fn retained_resources_wire_shape_pinned() {
+        use ws_core::error::{Details, RetainedResourcesDetails};
+        let mut err = WsError::io("cleanup incomplete");
+        err.details = Details::RetainedResources(Box::new(RetainedResourcesDetails {
+            paths: vec!["/w/proj--feat".to_string()],
+            branch: Some("feat/x".to_string()),
+            action: "inspect and remove manually".to_string(),
+        }));
+        let diag = Diagnostic::from_error(&err).to_value();
+        assert_eq!(diag["code"], "io");
+        assert_eq!(diag["details"]["paths"], json!(["/w/proj--feat"]));
+        assert_eq!(diag["details"]["branch"], "feat/x");
+        assert_eq!(diag["details"]["action"], "inspect and remove manually");
     }
 
     #[test]

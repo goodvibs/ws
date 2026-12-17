@@ -43,6 +43,7 @@ impl Fixture {
             .env("WS_CONFIG", self.root.join("config.toml"))
             .env("PATH", std::env::var("PATH").unwrap_or_default())
             .env_remove("XDG_CONFIG_HOME")
+            .env_remove("XDG_STATE_HOME")
             .output()
             .unwrap()
     }
@@ -98,6 +99,88 @@ fn cli_json_flow_and_path_contract() {
     assert!(out.status.success());
     assert_eq!(stdout_json(&out)["removed"], true);
     assert!(!fx.work.join("proj").exists());
+}
+
+#[test]
+fn cli_child_delete_partial_json_when_detach_is_refused() {
+    let fx = Fixture::new();
+    let out = fx.run(&["create", "proj", "--group", "work", "--json"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let proj = fx.work.join("proj");
+    let inner = proj.join("inner");
+    std::fs::create_dir_all(&inner).unwrap();
+    std::fs::write(
+        proj.join(".ws.toml"),
+        "[[children]]\npath = \"inner\"\nowned = true\n",
+    )
+    .unwrap();
+    // Break manifest locking deterministically: locks path is a file.
+    // State dir is ~/.local/state/ws (XDG_STATE_HOME removed in run()).
+    let locks = fx
+        .home
+        .join(".local")
+        .join("state")
+        .join("ws")
+        .join("locks");
+    std::fs::create_dir_all(locks.parent().unwrap()).unwrap();
+    std::fs::write(&locks, "not a directory").unwrap();
+
+    let out = fx.run(&[
+        "child",
+        "rm",
+        "inner",
+        "--parent",
+        "work/proj",
+        "--delete",
+        "--json",
+    ]);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.stdout.is_empty());
+    let diag: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(diag["code"], "partial", "{diag}");
+    // The physical delete completed; the refused detach is pending
+    // (not uncertain): nothing was attempted at the publish step.
+    assert_eq!(
+        diag["details"]["completed"][0]["kind"], "remove_dir",
+        "{diag}"
+    );
+    assert_eq!(
+        diag["details"]["pending"][0]["kind"], "detach_child",
+        "{diag}"
+    );
+    assert!(diag["details"]["uncertain"].is_null(), "{diag}");
+    assert!(!inner.exists(), "physical delete already happened");
+    assert!(
+        proj.join(".ws.toml").exists(),
+        "registration remains for retry"
+    );
+
+    // Retry after fixing the lock detaches only.
+    std::fs::remove_file(&locks).unwrap();
+    let out = fx.run(&[
+        "child",
+        "rm",
+        "inner",
+        "--parent",
+        "work/proj",
+        "--delete",
+        "--json",
+    ]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!proj.join(".ws.toml").exists());
 }
 
 #[test]
@@ -260,6 +343,213 @@ fn rex_template_binding_points_match_the_substitutions() {
         main_src.contains("fn lua_string_literal"),
         "bindings must be quoted Lua literals, not long-string substitution"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn rex_install_binary_lifecycle_and_overwrite_protection() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fx = Fixture::new();
+    let data_home = fx.root.join("data-home");
+    let config_home = fx.root.join("config-home");
+    let stub_log = fx.root.join("probe.log");
+    // Stub helper: logs every probe invocation and answers with a
+    // protocol-3 coordinator-capable probe response.
+    let stub = fx.root.join("ws-rex-helper-stub");
+    std::fs::write(
+        &stub,
+        format!(
+            "#!/bin/sh\necho probe >> {}\ncat >/dev/null\n\
+             printf '{{\"protocol\":3,\"capabilities\":\
+             [\"revision_bound_prepare\",\"generation_settlement\"]}}\\n'\n",
+            stub_log.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // A second executable the binding edit can point at: if status
+    // wrongly probed the edited binding, this script's probe would
+    // land in the same log.
+    let other_stub = fx.root.join("other-helper");
+    std::fs::write(
+        &other_stub,
+        format!(
+            "#!/bin/sh\necho probe >> {}\ncat >/dev/null\n",
+            stub_log.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&other_stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let module = data_home.join("ws").join("rex").join("ws.lua");
+    let run_rex = |args: &[&str]| -> Output {
+        Command::new(env!("CARGO_BIN_EXE_ws"))
+            .args(args)
+            .current_dir(&fx.case)
+            .env("HOME", &fx.home)
+            .env("WS_CONFIG", fx.root.join("config.toml"))
+            .env("PATH", std::env::var("PATH").unwrap_or_default())
+            .env("XDG_DATA_HOME", &data_home)
+            .env("XDG_CONFIG_HOME", &config_home)
+            .env("WS_REX_HELPER", &stub)
+            .env_remove("XDG_STATE_HOME")
+            .output()
+            .unwrap()
+    };
+    let stderr = |out: &Output| String::from_utf8_lossy(&out.stderr).into_owned();
+
+    // Fresh setup installs a current artifact; status probes the
+    // bound helper (log line) and reports protocol + coordinator.
+    let out = run_rex(&["rex", "setup"]);
+    assert!(out.status.success(), "fresh setup: {}", stderr(&out));
+    assert!(module.exists(), "module rendered at {}", module.display());
+    let out = run_rex(&["rex", "status", "--json"]);
+    assert!(out.status.success(), "fresh status: {}", stderr(&out));
+    let status = stdout_json(&out);
+    assert_eq!(status["artifact"]["classification"], "current");
+    assert_eq!(status["artifact"]["current"], true);
+    assert_eq!(status["helper_protocol"], 3);
+    assert_eq!(status["helper_coordinator"], true);
+    assert!(stub_log.exists(), "status must probe an intact artifact");
+
+    // Binding-only edit: detected as modified, the edited binding
+    // is never executed, and setup refuses without --force.
+    let edited = std::fs::read_to_string(&module).unwrap().replace(
+        &stub.to_string_lossy().into_owned(),
+        &other_stub.to_string_lossy(),
+    );
+    std::fs::write(&module, &edited).unwrap();
+    let _ = std::fs::remove_file(&stub_log);
+    let out = run_rex(&["rex", "status", "--json"]);
+    assert!(out.status.success(), "edited status: {}", stderr(&out));
+    let status = stdout_json(&out);
+    assert_eq!(status["artifact"]["classification"], "modified");
+    assert_eq!(status["artifact"]["intact"], false);
+    assert!(status["helper_protocol"].is_null(), "{status}");
+    assert!(status["helper_coordinator"].is_null(), "{status}");
+    assert!(!stub_log.exists(), "modified artifact must not be probed");
+    let out = run_rex(&["rex", "setup"]);
+    assert!(!out.status.success(), "setup must refuse a modified module");
+    assert!(
+        stderr(&out).contains("locally modified"),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(std::fs::read_to_string(&module).unwrap(), edited);
+    let out = run_rex(&["rex", "setup", "--force"]);
+    assert!(out.status.success(), "forced setup: {}", stderr(&out));
+
+    // Downgrading the header to format=1/protocol=2 yields an
+    // intact v1 artifact (the v2 digest covers the same bytes the
+    // v1 rules cover): migratable without force. Editing its
+    // body makes it modified v1: refused without force.
+    let v1 = std::fs::read_to_string(&module)
+        .unwrap()
+        .replace("format=2 protocol=3", "format=1 protocol=2");
+    std::fs::write(&module, &v1).unwrap();
+    let out = run_rex(&["rex", "status", "--json"]);
+    assert!(out.status.success(), "v1 status: {}", stderr(&out));
+    let status = stdout_json(&out);
+    assert_eq!(status["artifact"]["classification"], "legacy");
+    assert_eq!(status["artifact"]["format"], 1);
+    assert_eq!(status["artifact"]["intact"], true);
+    let out = run_rex(&["rex", "setup"]);
+    assert!(out.status.success(), "v1 migration: {}", stderr(&out));
+    let v1_edited = std::fs::read_to_string(&module)
+        .unwrap()
+        .replace("format=2 protocol=3", "format=1 protocol=2")
+        .replace("local M = {}", "local M = { -- edited\n}");
+    std::fs::write(&module, &v1_edited).unwrap();
+    let out = run_rex(&["rex", "setup"]);
+    assert!(!out.status.success(), "modified v1 must be refused");
+    assert_eq!(std::fs::read_to_string(&module).unwrap(), v1_edited);
+    let out = run_rex(&["rex", "setup", "--force"]);
+    assert!(out.status.success(), "forced v1 replace: {}", stderr(&out));
+
+    // The raw canonical template (the old installer's copy) and a
+    // pre-metadata module with executable bindings both migrate
+    // without force.
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let template = std::fs::read_to_string(root.join("integrations/rex/ws.lua")).unwrap();
+    std::fs::write(&module, &template).unwrap();
+    let out = run_rex(&["rex", "setup"]);
+    assert!(
+        out.status.success(),
+        "raw template migration: {}",
+        stderr(&out)
+    );
+    std::fs::write(
+        &module,
+        format!(
+            "local PACKAGED_WS_BIN = [[{}]]\nlocal PACKAGED_STORE_BIN = [[{}]]\nreturn {{}}\n",
+            other_stub.display(),
+            other_stub.display()
+        ),
+    )
+    .unwrap();
+    let out = run_rex(&["rex", "setup"]);
+    assert!(out.status.success(), "legacy migration: {}", stderr(&out));
+    let out = run_rex(&["rex", "status", "--json"]);
+    assert!(
+        out.status.success(),
+        "post-migration status: {}",
+        stderr(&out)
+    );
+    assert_eq!(stdout_json(&out)["artifact"]["classification"], "current");
+
+    // Concurrent double setup converges on one clean result: at
+    // least one wins, the loser (if any) reports the change, and
+    // no staging debris remains.
+    std::fs::remove_file(&module).unwrap();
+    let link = config_home.join("rex").join("ws_rex.lua");
+    let _ = std::fs::remove_file(&link);
+    let spawn_setup = || {
+        Command::new(env!("CARGO_BIN_EXE_ws"))
+            .args(["rex", "setup"])
+            .current_dir(&fx.case)
+            .env("HOME", &fx.home)
+            .env("WS_CONFIG", fx.root.join("config.toml"))
+            .env("PATH", std::env::var("PATH").unwrap_or_default())
+            .env("XDG_DATA_HOME", &data_home)
+            .env("XDG_CONFIG_HOME", &config_home)
+            .env("WS_REX_HELPER", &stub)
+            .env_remove("XDG_STATE_HOME")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let first = spawn_setup();
+    let second = spawn_setup();
+    let out1 = first.wait_with_output().unwrap();
+    let out2 = second.wait_with_output().unwrap();
+    assert!(
+        out1.status.success() || out2.status.success(),
+        "concurrent setups both failed: {} / {}",
+        stderr(&out1),
+        stderr(&out2)
+    );
+    for out in [&out1, &out2] {
+        if !out.status.success() {
+            let msg = stderr(out);
+            assert!(
+                msg.contains("changed during setup") || msg.contains("refusing to overwrite"),
+                "loser must explain itself: status={:?} stderr={msg} stdout={}",
+                out.status,
+                String::from_utf8_lossy(&out.stdout)
+            );
+        }
+    }
+    let out = run_rex(&["rex", "status", "--json"]);
+    assert!(out.status.success(), "post-race status: {}", stderr(&out));
+    assert_eq!(stdout_json(&out)["artifact"]["classification"], "current");
+    let debris: Vec<_> = std::fs::read_dir(module.parent().unwrap())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().contains(".tmp"))
+        .collect();
+    assert!(debris.is_empty(), "staging debris left behind: {debris:?}");
 }
 
 #[test]

@@ -119,6 +119,21 @@ pub enum Details {
     Candidates(Vec<Candidate>),
     /// Removal stopped part-way; see [`PartialDetails`].
     Partial(Box<PartialDetails>),
+    /// A failed operation's cleanup deliberately retained resources
+    /// it could not prove ownership of; see
+    /// [`RetainedResourcesDetails`].
+    RetainedResources(Box<RetainedResourcesDetails>),
+}
+
+/// Cleanup-incomplete evidence: the paths/branch compensation kept,
+/// and the inspection/recovery action that resolves them. Wire
+/// shape: `{"paths": [...], "branch"?..., "action": ...}`.
+#[derive(Debug, Clone, Serialize)]
+pub struct RetainedResourcesDetails {
+    pub paths: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    pub action: String,
 }
 
 /// `invalid_config` evidence: the offending file and every validation

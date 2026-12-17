@@ -8,13 +8,13 @@
 
 use crate::context::Context;
 use crate::discovery::{make_record, resolve_target, select_target};
-use crate::error::{Candidate, WsError, WsResult};
+use crate::error::{Candidate, Details, ErrorCode, RetainedResourcesDetails, WsError, WsResult};
 use crate::git;
 use crate::includes;
 use crate::manifest;
 use crate::paths;
-use crate::requests::WorktreeAddRequest;
-use crate::types::Workspace;
+use crate::requests::{WorktreeAddRequest, WorktreeDest};
+use crate::types::{Kind, Workspace};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
@@ -68,11 +68,35 @@ struct CreatedBranch {
     oid: String,
 }
 
-/// Evidence recorded immediately after `git worktree add` succeeds
-/// and the reserved target directory's identity re-verifies: the
-/// worktree at `target` is this run's checkout.
+/// Evidence recorded for the checkout attempt: the reserved target
+/// identity at acquisition, plus (once confirmed) the registration
+/// fingerprint a confirmed checkout must still match at
+/// compensation time.
 struct CheckoutEvidence {
     target_id: Option<(u64, u64)>,
+    /// Confirmed fingerprint: the registration HEAD at confirmation.
+    head: Option<String>,
+    /// Confirmed fingerprint: the registration branch ref.
+    branch_ref: Option<String>,
+}
+
+/// How far the Git checkout got during this run. Compensation
+/// authority differs per state (see
+/// [`AcquisitionLedger::compensate`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum CheckoutState {
+    /// `git worktree add` was never attempted: never remove a Git
+    /// registration — clean only provably owned reservations/refs.
+    #[default]
+    None,
+    /// `git worktree add` was attempted and returned failure: the
+    /// checkout may or may not have landed. Reconcile against
+    /// pre-attempt absence, expected branch OID, reserved identity,
+    /// and a fresh inspection before removing anything.
+    Attempted,
+    /// `git worktree add` succeeded and its fingerprint was
+    /// captured: remove only if fresh evidence still matches it.
+    Confirmed,
 }
 
 /// Everything one `worktree add` attempt acquired, recorded at the
@@ -86,6 +110,11 @@ struct CheckoutEvidence {
 struct AcquisitionLedger {
     reserved: Vec<Reserved>,
     branch_created: Option<CreatedBranch>,
+    /// The OID the branch pointed at when this run acquired it
+    /// (created at this OID, or the existing branch's tip): the
+    /// expected-registration authority for reconciliation.
+    expected_branch_oid: Option<String>,
+    checkout_state: CheckoutState,
     checkout: Option<CheckoutEvidence>,
     /// Set just before the registration publication is attempted:
     /// from here on, compensation must first reconcile whether the
@@ -119,13 +148,44 @@ impl AcquisitionLedger {
     }
 
     fn record_branch_created(&mut self, oid: String) {
+        self.expected_branch_oid = Some(oid.clone());
         self.branch_created = Some(CreatedBranch { oid });
     }
 
+    /// Record the OID an existing (reused) branch pointed at when
+    /// this run acquired it — the same authority a created branch
+    /// carries. Captured immediately before the checkout attempt.
+    fn expect_branch_oid(&mut self, oid: String) {
+        self.expected_branch_oid = Some(oid);
+    }
+
+    /// Mark the checkout attempt begun, BEFORE the Git call.
+    /// Verifies the destination is still unregistered (the
+    /// pre-flight check may have raced), captures the reserved
+    /// target identity, and arms Attempted authority.
+    fn begin_checkout(&mut self, ctx: &Context, main: &Path, target: &Path) -> WsResult<()> {
+        if git::worktree_list(ctx, main)?
+            .iter()
+            .any(|w| w.path == target)
+        {
+            return Err(WsError::already_exists(format!(
+                "worktree already registered: {}",
+                target.display()
+            )));
+        }
+        self.checkout_state = CheckoutState::Attempted;
+        self.checkout = Some(CheckoutEvidence {
+            target_id: dir_id(target),
+            head: None,
+            branch_ref: None,
+        });
+        Ok(())
+    }
+
     /// Verify the checkout target is still the directory this run
-    /// reserved, then record checkout evidence. Identity drift is a
-    /// stale error and records nothing.
-    fn record_checkout(&mut self, target: &Path) -> WsResult<()> {
+    /// reserved, capture its registration fingerprint, and confirm.
+    /// Identity drift is a stale error and records nothing.
+    fn record_checkout(&mut self, ctx: &Context, main: &Path, target: &Path) -> WsResult<()> {
         let target_id = dir_id(target);
         if self
             .reserved
@@ -138,7 +198,19 @@ impl AcquisitionLedger {
                 target.display()
             )));
         }
-        self.checkout = Some(CheckoutEvidence { target_id });
+        let registered = git::worktree_list(ctx, main)?;
+        let Some(reg) = registered.iter().find(|w| w.path == target) else {
+            return Err(WsError::stale(format!(
+                "checkout vanished after creation: {}",
+                target.display()
+            )));
+        };
+        self.checkout_state = CheckoutState::Confirmed;
+        self.checkout = Some(CheckoutEvidence {
+            target_id,
+            head: reg.head.clone(),
+            branch_ref: reg.branch_ref.clone(),
+        });
         Ok(())
     }
 
@@ -146,34 +218,213 @@ impl AcquisitionLedger {
         self.registration_attempted = true;
     }
 
-    /// Whether Git currently registers a worktree at `target` that
-    /// is provably this run's (reserved directory identity matches
-    /// and the registration is for our branch). Registration entries
-    /// this run did not create — or whose directory identity drifted
-    /// — are never touched: that is a hard stop, not a cleanup step.
-    fn owned_registration(
+    /// Retention error for the worktree+branch pair: cleanup
+    /// stopped with both kept, and the typed details name them
+    /// plus the recovery action.
+    fn retained(&self, target: &Path, branch: &str, reason: &str) -> WsError {
+        WsError::with_details(
+            ErrorCode::Io,
+            format!(
+                "cleanup incomplete; kept ({}) and branch ({branch}): {reason}",
+                target.display()
+            ),
+            Details::RetainedResources(Box::new(RetainedResourcesDetails {
+                paths: vec![target.to_string_lossy().into_owned()],
+                branch: Some(branch.to_string()),
+                action: format!(
+                    "inspect the retained worktree and branch, then remove them manually if they are yours: git worktree remove --force {} && git branch -D {}",
+                    target.display(),
+                    branch
+                ),
+            })),
+        )
+    }
+
+    /// Retention error for a lone path (reserved-directory cleanup).
+    fn retained_path(&self, path: &Path, reason: &str) -> WsError {
+        WsError::with_details(
+            ErrorCode::Io,
+            format!("cleanup incomplete; kept ({}): {reason}", path.display()),
+            Details::RetainedResources(Box::new(RetainedResourcesDetails {
+                paths: vec![path.to_string_lossy().into_owned()],
+                branch: None,
+                action: format!(
+                    "inspect the retained directory and remove it manually if it is yours: {}",
+                    path.display()
+                ),
+            })),
+        )
+    }
+
+    /// Retention error for the branch alone.
+    fn retained_branch(&self, branch: &str, kept_path: Option<&Path>, reason: &str) -> WsError {
+        WsError::with_details(
+            ErrorCode::Io,
+            format!("cleanup incomplete; kept branch ({branch}): {reason}"),
+            Details::RetainedResources(Box::new(RetainedResourcesDetails {
+                paths: kept_path
+                    .map(|p| vec![p.to_string_lossy().into_owned()])
+                    .unwrap_or_default(),
+                branch: Some(branch.to_string()),
+                action: format!(
+                    "inspect the retained branch, then delete it manually if it is yours: git branch -D {branch}"
+                ),
+            })),
+        )
+    }
+
+    /// Reserved-directory identity must still describe `target`.
+    fn reserved_identity_intact(&self, target: &Path) -> bool {
+        let own_id = self
+            .reserved
+            .iter()
+            .find(|r| r.path == target)
+            .and_then(|r| r.id);
+        matches!((own_id, dir_id(target)), (Some(a), Some(b)) if a == b)
+    }
+
+    /// The branch ref must still be a plain ref at the expected OID
+    /// (a symbolic-ref substitution counts as drift). `Ok(())` only
+    /// on an exact match.
+    fn branch_ref_at_expected(
+        &self,
+        ctx: &Context,
+        main: &Path,
+        branch: &str,
+        expected_oid: &str,
+    ) -> Result<(), String> {
+        let reference = format!("refs/heads/{branch}");
+        if git::symbolic_ref_exists(ctx, main, &reference) {
+            return Err("branch ref became a symbolic ref".to_string());
+        }
+        match git::rev_parse_commit(ctx, main, &reference) {
+            Ok(oid) if oid == expected_oid => Ok(()),
+            Ok(_) => Err("branch ref moved since acquisition".to_string()),
+            Err(e) => Err(format!("cannot read branch ref: {}", e.message)),
+        }
+    }
+
+    /// Fresh inspection must confirm `target` as a linked worktree
+    /// of `main`'s repository (common/admin/backlink sound, not
+    /// locked/prunable — all inside `inspect_checkout`).
+    fn fresh_inspection_confirms(
+        &self,
+        ctx: &Context,
+        main: &Path,
+        target: &Path,
+        failure: &str,
+    ) -> Result<(), String> {
+        let expected_common = git::git_path(ctx, main, "--git-common-dir")
+            .map_err(|e| format!("cannot resolve git common dir: {}", e.message))?;
+        match git::inspect_checkout(ctx, target, Kind::Worktree) {
+            Ok(Some(insp)) if insp.common == expected_common => Ok(()),
+            Ok(_) => Err(failure.to_string()),
+            Err(e) => Err(format!("inspection refused: {}", e.message)),
+        }
+    }
+
+    /// Attempted-authority reconciliation: the checkout may have
+    /// landed despite the Git failure (e.g. a post-checkout hook).
+    /// Remove the registration only when every proof is complete:
+    /// expected branch OID (refname + OID, non-symbolic), reserved
+    /// identity, pre-attempt absence (rechecked live: a registration
+    /// bearing our branch and the expected head at our reserved
+    /// directory), and fresh inspection. No force: a checkout this
+    /// run dirtied is retained with a diagnostic. Proven absence is
+    /// success — the attempt never landed.
+    fn reconcile_attempted(
         &self,
         ctx: &Context,
         main: &Path,
         target: &Path,
         branch: &str,
-    ) -> WsResult<Option<git::WorktreeRegistration>> {
-        let registered = git::worktree_list(ctx, main)?;
-        let Some(reg) = registered.iter().find(|w| w.path == target) else {
-            return Ok(None);
+    ) -> WsResult<()> {
+        let retain = |reason: String| self.retained(target, branch, &reason);
+        let Some(expected_oid) = &self.expected_branch_oid else {
+            return Err(retain("no expected branch OID recorded".to_string()));
         };
-        let own = self.reserved.iter().find(|r| r.path == target);
-        let branch_ref = format!("refs/heads/{branch}");
-        let own_matches = own
-            .map(|o| o.id.is_some() && o.id == dir_id(target))
-            .unwrap_or(false);
-        if !own_matches || reg.branch_ref.as_deref() != Some(branch_ref.as_str()) {
-            return Err(WsError::io(format!(
-                "worktree identity changed; kept {} and branch ({branch})",
-                target.display()
-            )));
+        if !self.reserved_identity_intact(target) {
+            return Err(retain(
+                "reserved directory identity missing or changed".to_string(),
+            ));
         }
-        Ok(Some(reg.clone()))
+        self.branch_ref_at_expected(ctx, main, branch, expected_oid)
+            .map_err(retain)?;
+        let reference = format!("refs/heads/{branch}");
+        let registered = git::worktree_list(ctx, main)
+            .map_err(|e| retain(format!("cannot list worktrees: {}", e.message)))?;
+        let Some(reg) = registered.iter().find(|w| w.path == target) else {
+            return Ok(());
+        };
+        if reg.branch_ref.as_deref() != Some(reference.as_str())
+            || reg.head.as_ref() != Some(expected_oid)
+        {
+            return Err(retain(
+                "registration does not match the expected branch/OID".to_string(),
+            ));
+        }
+        self.fresh_inspection_confirms(
+            ctx,
+            main,
+            target,
+            "inspection does not confirm this checkout",
+        )
+        .map_err(retain)?;
+        git::remove_created_worktree(ctx, main, target, false)
+            .map_err(|e| retain(format!("git worktree remove refused: {e}")))?;
+        Ok(())
+    }
+
+    /// Confirmed-authority reconciliation: remove the checkout only
+    /// if fresh evidence still matches the fingerprint captured at
+    /// confirmation (registration head + branch ref, expected OID,
+    /// reserved identity, fresh inspection). No force.
+    fn reconcile_confirmed(
+        &self,
+        ctx: &Context,
+        main: &Path,
+        target: &Path,
+        branch: &str,
+    ) -> WsResult<()> {
+        let retain = |reason: String| self.retained(target, branch, &reason);
+        let Some(evidence) = &self.checkout else {
+            return Err(retain("checkout evidence missing".to_string()));
+        };
+        let Some(expected_oid) = &self.expected_branch_oid else {
+            return Err(retain("no expected branch OID recorded".to_string()));
+        };
+        if !self.reserved_identity_intact(target)
+            || !matches!(
+                (evidence.target_id, dir_id(target)),
+                (Some(a), Some(b)) if a == b
+            )
+        {
+            return Err(retain(
+                "reserved directory identity missing or changed".to_string(),
+            ));
+        }
+        self.branch_ref_at_expected(ctx, main, branch, expected_oid)
+            .map_err(retain)?;
+        let registered = git::worktree_list(ctx, main)
+            .map_err(|e| retain(format!("cannot list worktrees: {}", e.message)))?;
+        let Some(reg) = registered.iter().find(|w| w.path == target) else {
+            return Err(retain("confirmed registration vanished".to_string()));
+        };
+        if reg.head != evidence.head || reg.branch_ref != evidence.branch_ref {
+            return Err(retain(
+                "registration fingerprint changed since confirmation".to_string(),
+            ));
+        }
+        self.fresh_inspection_confirms(
+            ctx,
+            main,
+            target,
+            "inspection does not confirm this checkout",
+        )
+        .map_err(retain)?;
+        git::remove_created_worktree(ctx, main, target, false)
+            .map_err(|e| retain(format!("git worktree remove refused: {e}")))?;
+        Ok(())
     }
 
     /// Centralized compensation, dependency-safe order:
@@ -182,16 +433,22 @@ impl AcquisitionLedger {
     ///    pre-attempt snapshot, the publication may have landed (or
     ///    a third party changed it); either way the worktree may now
     ///    be referenced, so keep everything and report.
-    /// 2. Remove this run's registered worktree (identity-proven).
-    /// 3. Delete the branch this run created (unless in use), then
-    ///    restore-if-unchanged the tracking keys this run changed.
+    /// 2. Remove this run's worktree per checkout authority:
+    ///    `None` never touches a registration; `Attempted` removes
+    ///    only on complete reconciliation proof; `Confirmed` only
+    ///    on a still-matching fingerprint. Never with force.
+    /// 3. Delete the branch this run created (revalidated: plain
+    ///    refname at the created OID, not symbolic, not in use),
+    ///    then restore-if-unchanged the tracking keys this run
+    ///    changed.
     /// 4. Remove reserved directories deepest-first, empty only,
     ///    identity-checked.
     ///
     /// The first failure stops compensation and is reported to the
     /// caller, whose primary error it amends — cleanup never
     /// silently swallows a failure, and never removes a resource the
-    /// ledger cannot prove this run owns.
+    /// ledger cannot prove this run owns. Retentions carry a typed
+    /// retained-resources diagnostic.
     fn compensate(
         self,
         ctx: &Context,
@@ -207,57 +464,50 @@ impl AcquisitionLedger {
                 if current.fingerprint(ctx.home(), target)
                     != reg.prior.fingerprint(ctx.home(), target)
                 {
-                    return Err(WsError::io(format!(
-                        "parent registration changed; kept registered worktree ({}) and branch ({branch})",
-                        target.display()
-                    )));
+                    return Err(self.retained(target, branch, "parent registration changed"));
                 }
             }
         }
-        // Checkout evidence must still describe the target directory:
-        // a replaced directory is kept, never removed by this run.
-        if let Some(evidence) = &self.checkout {
-            if evidence.target_id != dir_id(target) {
-                return Err(WsError::io(format!(
-                    "worktree identity changed; kept {} and branch ({branch})",
-                    target.display()
-                )));
-            }
-        }
-        if self
-            .owned_registration(ctx, main, target, branch)?
-            .is_some()
-        {
-            git::remove_created_worktree(ctx, main, target, true).map_err(WsError::git_failed)?;
+        match self.checkout_state {
+            CheckoutState::None => {}
+            CheckoutState::Attempted => self.reconcile_attempted(ctx, main, target, branch)?,
+            CheckoutState::Confirmed => self.reconcile_confirmed(ctx, main, target, branch)?,
         }
         if let Some(created) = &self.branch_created {
-            let oid = &created.oid;
             let reference = format!("refs/heads/{branch}");
-            let in_use = git::worktree_list(ctx, main)?
-                .iter()
-                .any(|w| w.branch_ref.as_deref() == Some(reference.as_str()));
-            if in_use {
-                return Err(WsError::io(format!("branch ({branch}) is in use; kept it")));
+            if let Err(reason) = self.branch_ref_at_expected(ctx, main, branch, &created.oid) {
+                return Err(self.retained_branch(branch, None, &reason));
             }
-            git::delete_ref(ctx, main, &reference, oid)?;
+            let mut in_use_path: Option<PathBuf> = None;
+            for w in git::worktree_list(ctx, main)? {
+                if w.branch_ref.as_deref() == Some(reference.as_str()) {
+                    in_use_path = Some(w.path.clone());
+                    break;
+                }
+            }
+            if let Some(p) = &in_use_path {
+                return Err(self.retained_branch(branch, Some(p), "branch is in use"));
+            }
+            git::delete_ref(ctx, main, &reference, &created.oid)
+                .map_err(|e| self.retained_branch(branch, None, &e.message))?;
             // Restore tracking keys this run changed (only if still as we left them).
             if let Some(tracking) = tracking {
                 tracking.restore_if_unchanged(ctx, main)?;
             }
         }
         for d in self.reserved.iter().rev() {
-            if !paths::entry_exists(&d.path) {
+            // An inspection error stops compensation: the directory
+            // may exist, and guessing either way risks removing (or
+            // abandoning) state this run cannot prove it owns.
+            if !paths::entry_exists(&d.path)? {
                 continue;
             }
             if d.id != dir_id(&d.path) {
-                return Err(WsError::io(format!(
-                    "directory identity changed; kept ({})",
-                    d.path.display()
-                )));
+                return Err(self.retained_path(&d.path, "directory identity changed"));
             }
             // Empty directories only: never recursively clean up unknown files.
             std::fs::remove_dir(&d.path)
-                .map_err(|e| WsError::io(format!("could not remove {}: {e}", d.path.display())))?;
+                .map_err(|e| self.retained_path(&d.path, &format!("could not remove: {e}")))?;
         }
         Ok(())
     }
@@ -266,7 +516,7 @@ impl AcquisitionLedger {
 /// Missing directories on the way to `dest` (lexical), resolved against the
 /// canonical existing ancestor, mirroring the legacy reservation scheme.
 fn missing_directories(dest_lexical: &Path) -> WsResult<Vec<PathBuf>> {
-    if paths::entry_exists(dest_lexical) {
+    if paths::entry_exists(dest_lexical)? {
         return Err(WsError::already_exists(format!(
             "target path already exists: {}",
             dest_lexical.display()
@@ -274,7 +524,7 @@ fn missing_directories(dest_lexical: &Path) -> WsResult<Vec<PathBuf>> {
     }
     let mut suffix: Vec<OsString> = Vec::new();
     let mut cursor = dest_lexical.to_path_buf();
-    while !paths::entry_exists(&cursor) {
+    while !paths::entry_exists(&cursor)? {
         match cursor.file_name() {
             Some(n) => suffix.push(n.to_os_string()),
             None => break,
@@ -384,14 +634,18 @@ fn candidate_path(
     cwd: &Path,
     sibling_root: &Path,
 ) -> WsResult<PathBuf> {
-    if let Some(d) = &args.dest {
-        return Ok(paths::absolutize_lexical(
-            &paths::expand_tilde(d, home),
-            cwd,
-        ));
-    }
-    if let Some(parent) = parent_canonical {
-        return Ok(parent.join(main_name));
+    match &args.dest {
+        WorktreeDest::Path(d) => {
+            return Ok(paths::absolutize_lexical(
+                &paths::expand_tilde(d, home),
+                cwd,
+            ));
+        }
+        WorktreeDest::Parent(_) => {
+            let parent = parent_canonical.expect("parent destination resolves a parent");
+            return Ok(parent.join(main_name));
+        }
+        WorktreeDest::Default => {}
     }
     let slug = slugify(&args.branch);
     if slug.is_empty() {
@@ -450,12 +704,12 @@ pub fn worktree_add(ctx: &Context, args: &WorktreeAddRequest) -> WsResult<Worksp
     };
 
     let main_name = paths::base_name(&main)?;
-    let parent_canonical: Option<paths::CanonicalPath> = match &args.parent {
-        Some(p) => {
+    let parent_canonical: Option<paths::CanonicalPath> = match &args.dest {
+        WorktreeDest::Parent(p) => {
             let sel = select_target(ctx, &cfg, Some(p), false)?;
             Some(sel.canonical_required()?)
         }
-        None => None,
+        _ => None,
     };
     let candidate_lexical = candidate_path(
         args,
@@ -516,7 +770,7 @@ pub fn worktree_add(ctx: &Context, args: &WorktreeAddRequest) -> WsResult<Worksp
     let mut tracking = if local {
         None
     } else {
-        Some(git::TrackingSnapshot::capture(ctx, &main, &branch))
+        Some(git::TrackingSnapshot::capture(ctx, &main, &branch)?)
     };
     let writer = crate::locking::acquire_writer(ctx)?;
     // Every resource this attempt acquires is recorded in the ledger
@@ -534,11 +788,17 @@ pub fn worktree_add(ctx: &Context, args: &WorktreeAddRequest) -> WsResult<Worksp
             git::create_branch(ctx, &main, &branch, &oid)?;
             ledger.record_branch_created(oid);
             if let Some(tracking) = tracking.as_mut() {
-                tracking.record_after(ctx, &main);
+                tracking.record_after(ctx, &main)?;
             }
+        } else {
+            // Reused branch: capture its tip as the expected OID
+            // authority before the checkout attempt.
+            let oid = git::rev_parse_commit(ctx, &main, &local_ref)?;
+            ledger.expect_branch_oid(oid);
         }
+        ledger.begin_checkout(ctx, &main, &target)?;
         git::add_worktree(ctx, &main, &target, &branch)?;
-        ledger.record_checkout(&target)?;
+        ledger.record_checkout(ctx, &main, &target)?;
         includes::copy_includes(&main, &target, &cfg.include_file)?;
         let rec = make_record(ctx, &cfg, &target, None, None, false)?;
         if let (Some(parent), Some(prior_snap)) = (&parent_canonical, &prior) {
@@ -582,16 +842,25 @@ pub fn worktree_add(ctx: &Context, args: &WorktreeAddRequest) -> WsResult<Worksp
             );
             match cleanup_result {
                 Ok(()) => Err(err),
-                Err(cleanup_err) => Err(WsError::with_details(
-                    err.code,
-                    format!(
-                        "{}; cleanup incomplete for ({}), branch ({branch}): {}",
-                        err.message,
-                        target.display(),
-                        cleanup_err.message
-                    ),
-                    err.details.clone(),
-                )),
+                Err(cleanup_err) => {
+                    // The retained-resources payload, when cleanup
+                    // produced one, rides along; the primary code
+                    // and message are preserved either way.
+                    let details = match &cleanup_err.details {
+                        Details::RetainedResources(_) => cleanup_err.details.clone(),
+                        _ => err.details.clone(),
+                    };
+                    Err(WsError::with_details(
+                        err.code,
+                        format!(
+                            "{}; cleanup incomplete for ({}), branch ({branch}): {}",
+                            err.message,
+                            target.display(),
+                            cleanup_err.message
+                        ),
+                        details,
+                    ))
+                }
             }
         }
     }
@@ -614,8 +883,14 @@ mod tests {
             branch: branch.to_string(),
             repo: None,
             base: base.map(str::to_string),
-            dest: dest.map(str::to_string),
-            parent: parent.map(str::to_string),
+            dest: match (dest, parent) {
+                (Some(d), None) => WorktreeDest::Path(d.to_string()),
+                (None, Some(p)) => WorktreeDest::Parent(p.to_string()),
+                (None, None) => WorktreeDest::Default,
+                (Some(_), Some(_)) => {
+                    panic!("test helper: dest and parent are mutually exclusive")
+                }
+            },
         }
     }
 
@@ -744,14 +1019,12 @@ mod tests {
         assert_eq!(ledger.reserved.len(), 2);
         assert_eq!(ledger.reserved[0].id, dir_id(&outer));
         assert_eq!(ledger.reserved[1].id, dir_id(&inner));
-        // Checkout evidence binds to the reserved target identity.
-        ledger.record_checkout(&inner).unwrap();
-        assert_eq!(
-            ledger.checkout.as_ref().unwrap().target_id,
-            ledger.reserved[1].id
-        );
+        assert_eq!(ledger.checkout_state, CheckoutState::None);
+        // A created branch also records the expected-OID authority;
+        // a reused branch records it via expect_branch_oid.
         ledger.record_branch_created("abc123".to_string());
         assert!(ledger.branch_created.is_some());
+        assert_eq!(ledger.expected_branch_oid.as_deref(), Some("abc123"));
         assert!(!ledger.registration_attempted);
         ledger.begin_registration();
         assert!(ledger.registration_attempted);

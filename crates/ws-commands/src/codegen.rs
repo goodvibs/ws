@@ -56,7 +56,15 @@ fn shape_type(shape: SigShape) -> &'static str {
 
 fn completion_suffix(completion: Option<&'static str>) -> String {
     match completion {
-        Some(kind) => format!("@complete-{kind}"),
+        // Resolve the bridge tag through the one shared
+        // projection; an undeclared vocabulary value fails
+        // generation (and therefore `ws-gen check`) loudly.
+        Some(key) => {
+            let kind: ws_core::types::CompletionKind = key.parse().unwrap_or_else(|_| {
+                panic!("undeclared completion key '{key}' in argument metadata")
+            });
+            format!("@complete-{}", crate::command_spec::completion_tag(kind))
+        }
         None => String::new(),
     }
 }
@@ -168,7 +176,11 @@ pub fn rex_lua_region() -> String {
 mod tests {
     use super::*;
 
-    fn extract(ws_path: &str, begin: &str, end: &str) -> String {
+    /// Splice `region` between the markers exactly as `ws-gen
+    /// write` does; the checked-in file must already equal the
+    /// spliced output byte-for-byte (no trimming), so this test,
+    /// `ws-gen check`, and `ws-gen write` all agree.
+    fn assert_region_fresh(ws_path: &str, begin: &str, end: &str, region: &str) {
         let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
         let text = std::fs::read_to_string(format!("{root}/{ws_path}"))
             .unwrap_or_else(|e| panic!("read {ws_path}: {e}"));
@@ -180,22 +192,31 @@ mod tests {
             .find(end)
             .unwrap_or_else(|| panic!("end marker in {ws_path}"))
             + a;
-        text[a..b].trim_end_matches('\n').to_string()
+        let mut spliced = String::with_capacity(text.len() + region.len());
+        spliced.push_str(&text[..a]);
+        spliced.push_str(region);
+        spliced.push('\n');
+        spliced.push_str(&text[b..]);
+        assert_eq!(spliced, text, "{ws_path} generated region is stale");
     }
 
     #[test]
     fn generated_mod_nu_region_matches() {
-        let file = extract("nu/ws/mod.nu", "# GENERATED-BEGIN", "# GENERATED-END");
-        assert_eq!(file, mod_nu_region());
+        assert_region_fresh(
+            "nu/ws/mod.nu",
+            "# GENERATED-BEGIN",
+            "# GENERATED-END",
+            &mod_nu_region(),
+        );
     }
 
     #[test]
     fn generated_rex_lua_region_matches() {
-        let file = extract(
+        assert_region_fresh(
             "integrations/rex/ws.lua",
             "-- GENERATED-BEGIN",
             "-- GENERATED-END",
+            &rex_lua_region(),
         );
-        assert_eq!(file, rex_lua_region());
     }
 }

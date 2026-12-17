@@ -13,6 +13,30 @@
 use nu_bridge_derive::NuArgs;
 use ws_core::types::{CompletionKind, Kind};
 
+/// Transport wrapper for the core [`Kind`] filter: core owns the
+/// strict spelling via `FromStr`; the bridge's `FromText` impl
+/// lives here (orphan rule: local type, foreign trait) and
+/// delegates. Handlers unwrap to the domain type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KindArg(pub Kind);
+
+impl nu_bridge::FromText for KindArg {
+    fn from_text(s: &str) -> Result<Self, String> {
+        s.parse::<Kind>().map(KindArg)
+    }
+}
+
+/// Transport wrapper for the core [`CompletionKind`] selector,
+/// delegating to its strict `FromStr` (see [`KindArg`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompletionKindArg(pub CompletionKind);
+
+impl nu_bridge::FromText for CompletionKindArg {
+    fn from_text(s: &str) -> Result<Self, String> {
+        s.parse::<CompletionKind>().map(CompletionKindArg)
+    }
+}
+
 #[derive(NuArgs, Debug, Clone, PartialEq)]
 #[nu_command(name = "list", description = "List discovered workspaces")]
 pub struct ListArgs {
@@ -29,7 +53,7 @@ pub struct ListArgs {
         help = "Filter by kind (default, repo, worktree)",
         completion = "kinds"
     )]
-    pub kind: Option<Kind>,
+    pub kind: Option<KindArg>,
 }
 
 #[derive(NuArgs, Debug, Clone, PartialEq)]
@@ -232,10 +256,10 @@ pub struct StatusArgs {
 )]
 pub struct DoctorArgs {}
 
-/// The `kind` field's type, `CompletionKind`, is a core domain
-/// selector (defined in `ws_core::types`, parsed strictly via its
-/// `FromText` impl in `ws_core::parse`): an unknown selector is an
-/// error on both front-door parsers, never a silent fall-through.
+/// The `kind` field's type is the transport wrapper
+/// [`CompletionKindArg`] over the core domain selector: an
+/// unknown selector is an error on both front-door parsers,
+/// never a silent fall-through.
 
 #[derive(NuArgs, Debug, Clone, PartialEq)]
 #[nu_command(
@@ -245,7 +269,7 @@ pub struct DoctorArgs {}
 )]
 pub struct CompleteArgs {
     #[arg(positional, help = "Completion kind: targets, groups, or kinds")]
-    pub kind: CompletionKind,
+    pub kind: CompletionKindArg,
 }
 
 /// Arguments of `ws rex setup|status|unlink`. The subcommand token is
@@ -282,9 +306,9 @@ impl RexArgs {
 
 /// Generate every per-command projection from the one inventory
 /// (`command_inventory!`): the `SPEC` row, the bridge `HandleArgs`
-/// impl, the CLI `dispatch` entry point, and the structural
-/// `DESCRIPTOR` binding them together — plus the `DESCRIPTORS` and
-/// `DISPATCH` tables themselves. Handlers are the adapter functions
+/// impl, the descriptor-carried CLI `dispatch` entry point, and the
+/// structural `DESCRIPTOR` binding them together — plus the
+/// `DESCRIPTORS` table itself. Handlers are the adapter functions
 /// in `crate::handlers`, converting transport args to core requests.
 macro_rules! ws_commands {
     ($($ty:path => $handler:path, $ret:expr),+ $(,)?) => {
@@ -324,45 +348,19 @@ macro_rules! ws_commands {
         )*
 
         /// Structural descriptors for every registered command, in
-        /// inventory (display) order.
+        /// inventory (display) order. CLI dispatch reads the handler
+        /// from the descriptor's tree leaf — there is no separate
+        /// name-keyed dispatch table to join against.
         pub const DESCRIPTORS: &[crate::command_spec::CommandDescriptor] =
             &[$(<$ty>::DESCRIPTOR),*];
-
-        /// Generated dispatch for every registered command. The Nu-only
-        /// `complete` row is present by name but filtered out by `cli` at lookup.
-        pub const DISPATCH: &[CommandDispatch] = &[$(CommandDispatch {
-            name: <$ty>::SPEC.cli_name,
-            run: <$ty>::dispatch,
-        }),*];
     };
 }
 crate::command_inventory!(ws_commands);
 
-/// One row of the generated CLI dispatch table.
-pub struct CommandDispatch {
-    pub name: &'static str,
-    pub run: fn(
-        &ws_core::context::Context,
-        &crate::parse::Parsed,
-    ) -> ws_core::error::WsResult<crate::Outcome>,
-}
-
-/// Run one CLI command by name against already-tokenized arguments.
-pub fn dispatch(
-    name: &str,
-    ctx: &ws_core::context::Context,
-    parsed: &crate::parse::Parsed,
-) -> Option<ws_core::error::WsResult<crate::Outcome>> {
-    DISPATCH
-        .iter()
-        .find(|d| d.name == name && crate::command_spec::find(name).is_some_and(|c| c.cli))
-        .map(|d| (d.run)(ctx, parsed))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::command_spec::{COMMANDS, SIGMETAS};
+    use crate::command_spec::{COMMANDS, COMMAND_TREE};
     use crate::parse::{parse_args, ParseExt, Parsed};
     use nu_bridge::{CallValue, CallValues, NuArgs};
     use std::collections::HashSet;
@@ -506,8 +504,8 @@ mod tests {
             assert_eq!(expected.as_str(), spelling);
             let a = CompleteArgs::from_parsed(&cli("complete", &[spelling])).unwrap();
             let b = CompleteArgs::from_values(&values(&[spelling], &[])).unwrap();
-            assert_eq!(a.kind, expected);
-            assert_eq!(b.kind, expected);
+            assert_eq!(a.kind.0, expected);
+            assert_eq!(b.kind.0, expected);
         }
         assert_eq!(CompletionKind::parse("bogus"), None);
         let e = CompleteArgs::from_parsed(&cli("complete", &["bogus"])).unwrap_err();
@@ -553,41 +551,43 @@ mod tests {
         );
     }
 
-    /// Inventory, CLI dispatch, and Nushell metadata cover the same set
-    /// of commands (the table-level check behind the compile-enforced
-    /// per-type generation).
+    /// Inventory, descriptor-carried dispatch, tree leaves, and
+    /// Nushell metadata cover the same set of commands (the
+    /// table-level check behind the compile-enforced per-type
+    /// generation).
     #[test]
     fn registry_surfaces_agree() {
+        // Every CLI spec (except the custom-dispatched `rex` row)
+        // has exactly one tree leaf, and that leaf carries the
+        // handler structurally — no name-keyed join.
         let cli_names: HashSet<&str> = COMMANDS
             .iter()
             .filter(|c| c.cli && c.slug != "rex")
             .map(|c| c.cli_name)
             .collect();
-        let dispatched: HashSet<&str> = DISPATCH
+        let handled: HashSet<String> = COMMAND_TREE
             .iter()
-            .map(|d| d.name)
-            .filter(|n| crate::command_spec::find(n).is_some_and(|c| c.cli && c.slug != "rex"))
+            .filter(|n| !n.hidden && n.handler.is_some())
+            .map(|n| n.display_name())
             .collect();
-        assert_eq!(cli_names, dispatched);
+        assert_eq!(
+            cli_names,
+            handled.iter().map(|s| s.as_str()).collect::<HashSet<_>>()
+        );
 
+        // Every registered command except rex (CLI-only lifecycle)
+        // has signature metadata, reached through its descriptor.
         let command_slugs: HashSet<&str> = COMMANDS
             .iter()
             .filter(|c| c.slug != "rex")
             .map(|c| c.slug)
             .collect();
-        // SIGMETAS carry canonical slugs; every registered command
-        // except rex (CLI-only lifecycle) has signature metadata.
-        let metas: HashSet<&str> = SIGMETAS.iter().map(|m| m.name).collect();
+        let metas: HashSet<&str> = DESCRIPTORS.iter().map(|d| d.spec.slug).collect();
         assert_eq!(command_slugs, metas);
-
-        // Codegen joins SIGMETA → COMMANDS by cli_name (shell_owned);
-        // every non-empty cli_name must resolve (empty = CLI-less).
-        for m in SIGMETAS.iter().filter(|m| !m.cli_name.is_empty()) {
-            assert!(
-                COMMANDS.iter().any(|c| c.cli_name == m.cli_name),
-                "{} has no COMMANDS row by cli_name",
-                m.cli_name
-            );
+        for desc in DESCRIPTORS {
+            let meta = desc.sigmeta.expect("registered sigmeta");
+            assert_eq!(meta.name, desc.spec.slug, "{}", desc.spec.slug);
+            assert_eq!(meta.cli_name, desc.spec.cli_name, "{}", desc.spec.slug);
         }
     }
     /// Negative corpus for the Nushell surface: the shared validation

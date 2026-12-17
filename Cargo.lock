@@ -2751,6 +2751,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "time",
  "ws-commands",
  "ws-core",
 ]
@@ -2773,7 +2774,6 @@ version = "0.2.0"
 dependencies = [
  "globset",
  "libc",
- "nu-bridge",
  "serde",
  "serde_json",
  "tempfile",

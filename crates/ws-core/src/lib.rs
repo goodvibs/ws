@@ -13,7 +13,6 @@ pub mod includes;
 pub mod locking;
 pub mod manifest;
 pub mod ops;
-pub mod parse;
 pub mod paths;
 pub mod removal;
 pub mod requests;

@@ -28,16 +28,22 @@ pub fn manifest_path(parent: &Path) -> PathBuf {
     parent.join(MANIFEST_NAME)
 }
 
-fn entry_type(p: &Path) -> Option<paths::EntryType> {
-    let ft = std::fs::symlink_metadata(p).ok()?.file_type();
-    Some(paths::EntryType::from(ft))
+/// Classify the manifest entry. Verified absence (`NotFound`) is
+/// `Ok(None)`; any other metadata failure is an error — an
+/// uninspectable manifest must never masquerade as an absent one.
+fn entry_type(p: &Path) -> WsResult<Option<paths::EntryType>> {
+    match std::fs::symlink_metadata(p) {
+        Ok(md) => Ok(Some(paths::EntryType::from(md.file_type()))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(WsError::io(format!("cannot inspect {}: {e}", p.display()))),
+    }
 }
 
 /// Read the exact manifest bytes: `Ok(None)` when absent. Private:
 /// callers read manifests only through [`Snapshot::take`].
 fn read_content(parent: &Path) -> WsResult<Option<String>> {
     let path = manifest_path(parent);
-    match entry_type(&path) {
+    match entry_type(&path)? {
         None => Ok(None),
         Some(paths::EntryType::File) => {
             let bytes = std::fs::read(&path).map_err(|e| {
@@ -224,7 +230,7 @@ pub fn assert_owned(
     for (idx, comp) in comps.iter().skip(1).enumerate() {
         match comp {
             std::path::Component::ParentDir => {
-                if entry_type(&prefix) != Some(paths::EntryType::Dir) {
+                if entry_type(&prefix)? != Some(paths::EntryType::Dir) {
                     return Err(WsError::ownership(format!(
                         "unsafe traversal in owned child path: {}",
                         spelling.display()
@@ -248,7 +254,7 @@ pub fn assert_owned(
                 {
                     continue;
                 }
-                if let Some(t) = entry_type(&prefix) {
+                if let Some(t) = entry_type(&prefix)? {
                     if t != paths::EntryType::Dir {
                         return Err(WsError::ownership(format!(
                             "unsafe intermediate ({t}) in owned child path: {}",
@@ -261,7 +267,7 @@ pub fn assert_owned(
         }
     }
 
-    let absent = entry_type(&selected).is_none();
+    let absent = entry_type(&selected)?.is_none();
     let physical = if absent {
         match selected.strip_prefix(parent_entry) {
             Ok(rel) => parent_canonical.join(rel),
@@ -409,6 +415,9 @@ pub struct Registration {
 }
 
 /// Registrations in `entries` resolving to `target` under `parent`.
+/// Comparison is lexical first, then canonical: a snapshot taken
+/// under the canonical parent must still match entry-spelled targets
+/// (and registrations stored as alias-absolute paths).
 fn registrations_matching(
     parent: &Path,
     home: &Path,
@@ -418,7 +427,19 @@ fn registrations_matching(
     entries
         .iter()
         .enumerate()
-        .filter(|(_, e)| child_entry_path(parent, home, &e.raw_path) == target)
+        .filter(|(_, e)| {
+            let joined = child_entry_path(parent, home, &e.raw_path);
+            if joined == target {
+                return true;
+            }
+            match (
+                std::fs::canonicalize(&joined),
+                std::fs::canonicalize(target),
+            ) {
+                (Ok(a), Ok(b)) => a == b,
+                _ => false,
+            }
+        })
         .map(|(i, e)| Registration {
             index: i,
             raw_path: e.raw_path.clone(),
@@ -441,7 +462,7 @@ fn registrations_matching(
 /// instead — never a synthetic empty snapshot.
 #[derive(Debug, Clone)]
 pub struct Snapshot {
-    parent: PathBuf,
+    parent: paths::CanonicalPath,
     content: Option<String>,
     entries: Vec<RawEntry>,
 }
@@ -480,7 +501,7 @@ impl ManifestObservation {
     pub fn parent(&self) -> &Path {
         match self {
             Self::NotApplicable { parent } => parent,
-            Self::Inspected(s) => s.parent(),
+            Self::Inspected(s) => s.parent().as_path(),
         }
     }
 
@@ -533,15 +554,20 @@ impl ManifestObservation {
 impl Snapshot {
     /// Read + parse the manifest at `parent` as one step. This is the
     /// only parsed-read entry point; a parse failure surfaces as
-    /// `invalid_manifest` here, once.
+    /// `invalid_manifest` here, once. The snapshot binds the
+    /// canonicalized parent: every later read/write derives its path
+    /// from the snapshot, never from a separately-passed spelling.
+    /// An uninspectable parent (including one that cannot be
+    /// canonicalized) is an error, never a synthetic empty snapshot.
     pub fn take(parent: &Path) -> WsResult<Self> {
-        let content = read_content(parent)?;
+        let parent = paths::canonicalized(parent)?;
+        let content = read_content(parent.as_path())?;
         let entries = match &content {
-            Some(text) => parse_manifest(text, &manifest_path(parent))?,
+            Some(text) => parse_manifest(text, &manifest_path(parent.as_path()))?,
             None => Vec::new(),
         };
         Ok(Self {
-            parent: parent.to_path_buf(),
+            parent,
             content,
             entries,
         })
@@ -558,7 +584,7 @@ impl Snapshot {
         let mut out = Vec::new();
         for e in &self.entries {
             out.push(child_record(
-                &self.parent,
+                self.parent.as_path(),
                 ctx.home(),
                 &e.raw_path,
                 e.owned,
@@ -576,7 +602,9 @@ impl Snapshot {
             .unwrap_or(false)
     }
 
-    pub fn parent(&self) -> &Path {
+    /// The canonical parent this snapshot was taken under. Mutation
+    /// entry points derive every path from here.
+    pub fn parent(&self) -> &paths::CanonicalPath {
         &self.parent
     }
 
@@ -591,12 +619,12 @@ impl Snapshot {
     /// Whether the manifest on disk is still exactly these bytes. A
     /// read failure counts as changed — never silently current.
     pub fn is_current(&self) -> bool {
-        matches!(read_content(&self.parent), Ok(ref c) if c == &self.content)
+        matches!(read_content(self.parent.as_path()), Ok(ref c) if c == &self.content)
     }
 
     /// All registrations resolving to `target`.
     pub fn matching(&self, home: &Path, target: &Path) -> Vec<Registration> {
-        registrations_matching(&self.parent, home, &self.entries, target)
+        registrations_matching(self.parent.as_path(), home, &self.entries, target)
     }
 
     /// The one registration resolving to `target`, if any; more than
@@ -647,91 +675,164 @@ fn doc_remove_entry(doc: &mut DocumentMut, idx: usize) {
 
 static TEMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Apply `mutate` to the manifest under lock, verifying the snapshot first,
-/// then publishing via same-directory temp file + atomic rename. An empty
-/// resulting document removes the file instead.
-pub fn update_manifest(
+/// Which side of the publish boundary a manifest mutation failed
+/// on. `Refused` failures happened before any publish attempt
+/// (lock, stale check, validation, temp-file prepare): nothing was
+/// attempted, so the operation is simply not done. `Uncertain`
+/// failures happened at or after the publish attempt (rename /
+/// unlink): the mutation may have landed and must be reported as
+/// such, never as a clean refusal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MutationStage {
+    Refused,
+    Uncertain,
+}
+
+/// A staged mutation failure: the stage plus the error to report.
+#[derive(Debug)]
+pub struct StagedFailure {
+    pub stage: MutationStage,
+    pub error: WsError,
+}
+
+impl StagedFailure {
+    fn refused(error: impl Into<WsError>) -> Self {
+        StagedFailure {
+            stage: MutationStage::Refused,
+            error: error.into(),
+        }
+    }
+    fn uncertain(error: impl Into<WsError>) -> Self {
+        StagedFailure {
+            stage: MutationStage::Uncertain,
+            error: error.into(),
+        }
+    }
+}
+
+/// Apply `mutate` to the manifest under lock, verifying the snapshot
+/// first, then publishing via same-directory temp file + atomic
+/// rename. An empty resulting document removes the file instead.
+/// `precheck` runs under the manifest lock after the currency check
+/// and before the edit is prepared; its failure refuses the update.
+/// Failures are stage-classified (see [`MutationStage`]).
+pub fn update_manifest_staged(
     ctx: &Context,
     guard: &crate::locking::WriterGuard,
-    parent_canonical: &Path,
     expected: &Snapshot,
+    precheck: impl FnOnce() -> WsResult<()>,
     mutate: impl FnOnce(&mut DocumentMut) -> WsResult<()>,
-) -> WsResult<()> {
+) -> Result<(), StagedFailure> {
+    // The manifest path derives from the snapshot's canonical
+    // parent: there is no separately-passed spelling to mismatch.
+    let parent_canonical = expected.parent();
     // Writer authority is required to obtain manifest authority: the
     // manifest lock taken here nests inside the writer lock the guard
     // proves held. The returned guard is bound to this exact manifest
     // path, and every path below is read back from it.
-    let locks = crate::locking::manifest_locks(ctx, guard, &[&manifest_path(parent_canonical)])?;
+    let locks =
+        crate::locking::manifest_locks(ctx, guard, &[&manifest_path(parent_canonical.as_path())])
+            .map_err(StagedFailure::refused)?;
     let _lock = &locks[0];
     let path = locks[0].manifest_path().to_path_buf();
-    let current = read_content(parent_canonical)?;
-    if current != *expected.content() {
-        return Err(WsError::stale(format!(
+    let stale = |path: &Path| {
+        StagedFailure::refused(WsError::stale(format!(
             "manifest changed during update: {}; retry",
             path.display()
-        )));
+        )))
+    };
+    let current = read_content(parent_canonical.as_path()).map_err(StagedFailure::refused)?;
+    if current != *expected.content() {
+        return Err(stale(&path));
     }
     let mut doc: DocumentMut = match &current {
         Some(text) => text.parse().map_err(|e| {
-            WsError::invalid_manifest(format!("invalid manifest ({}): {e}", path.display()))
+            StagedFailure::refused(WsError::invalid_manifest(format!(
+                "invalid manifest ({}): {e}",
+                path.display()
+            )))
         })?,
         None => DocumentMut::new(),
     };
-    mutate(&mut doc)?;
+    precheck().map_err(StagedFailure::refused)?;
+    mutate(&mut doc).map_err(StagedFailure::refused)?;
     let rendered = doc.to_string();
     if rendered.trim().is_empty() {
         if current.is_some() {
             // Re-check right before unlinking.
-            if read_content(parent_canonical)? != current {
-                return Err(WsError::stale(format!(
-                    "manifest changed during update: {}; retry",
-                    path.display()
-                )));
+            if read_content(parent_canonical.as_path()).map_err(StagedFailure::refused)? != current
+            {
+                return Err(stale(&path));
             }
-            std::fs::remove_file(&path)?;
+            // The unlink is the publish attempt for an empty document.
+            std::fs::remove_file(&path).map_err(|e| {
+                StagedFailure::uncertain(WsError::io(format!(
+                    "could not remove {}: {e}",
+                    path.display()
+                )))
+            })?;
         }
         return Ok(());
     }
     let n = TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = parent_canonical.join(format!(".ws.toml.tmp{}.{}", std::process::id(), n));
-    let write_result = (|| -> WsResult<()> {
+    let tmp = parent_canonical
+        .as_path()
+        .join(format!(".ws.toml.tmp{}.{}", std::process::id(), n));
+    let prepare = (|| -> Result<(), StagedFailure> {
         let mut f = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(&tmp)?;
-        f.write_all(rendered.as_bytes())?;
+            .open(&tmp)
+            .map_err(StagedFailure::refused)?;
+        f.write_all(rendered.as_bytes())
+            .map_err(StagedFailure::refused)?;
         drop(f);
         if current.is_some() {
             if let Ok(md) = std::fs::metadata(&path) {
                 let _ = std::fs::set_permissions(&tmp, md.permissions());
             }
         }
-        if read_content(parent_canonical)? != current {
-            return Err(WsError::stale(format!(
-                "manifest changed during update: {}; retry",
-                path.display()
-            )));
+        if read_content(parent_canonical.as_path()).map_err(StagedFailure::refused)? != current {
+            return Err(stale(&path));
         }
-        std::fs::rename(&tmp, &path)?;
         Ok(())
     })();
-    if write_result.is_err() {
+    if let Err(failure) = prepare {
         let _ = std::fs::remove_file(&tmp);
+        return Err(failure);
     }
-    write_result
+    // The rename is the publish attempt: its failure is uncertain.
+    if let Err(e) = std::fs::rename(&tmp, &path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(StagedFailure::uncertain(WsError::io(format!(
+            "could not publish {}: {e}",
+            path.display()
+        ))));
+    }
+    Ok(())
+}
+
+/// Apply `mutate` to the manifest under lock (see
+/// [`update_manifest_staged`]), discarding the stage classification.
+pub fn update_manifest(
+    ctx: &Context,
+    guard: &crate::locking::WriterGuard,
+    expected: &Snapshot,
+    mutate: impl FnOnce(&mut DocumentMut) -> WsResult<()>,
+) -> WsResult<()> {
+    update_manifest_staged(ctx, guard, expected, || Ok(()), mutate).map_err(|failure| failure.error)
 }
 
 fn apply_registration(
     ctx: &Context,
     guard: &crate::locking::WriterGuard,
-    parent_canonical: &Path,
     expected: &Snapshot,
     match_idx: Option<usize>,
     raw_string: &str,
     owned: bool,
 ) -> WsResult<()> {
     let raw = raw_string.to_string();
-    update_manifest(ctx, guard, parent_canonical, expected, |doc| {
+    update_manifest(ctx, guard, expected, |doc| {
         match match_idx {
             Some(idx) => doc_set_owned(doc, idx, owned),
             None => doc_add_entry(doc, &raw, owned),
@@ -755,7 +856,7 @@ pub fn register_child(
     child_name: &str,
     owned: bool,
 ) -> WsResult<Child> {
-    let snapshot = Snapshot::take(parent_entry.as_path())?;
+    let snapshot = Snapshot::take(parent_canonical.as_path())?;
     if owned {
         let synthetic = Child {
             name: child_name.to_string(),
@@ -793,15 +894,7 @@ pub fn register_child(
     if owned {
         assert_owned(ctx.home(), parent_entry, parent_canonical, &result.child)?;
     }
-    apply_registration(
-        ctx,
-        guard,
-        parent_canonical.as_path(),
-        &snapshot,
-        match_idx,
-        &raw_string,
-        owned,
-    )?;
+    apply_registration(ctx, guard, &snapshot, match_idx, &raw_string, owned)?;
     Ok(result.child)
 }
 
@@ -820,12 +913,12 @@ pub fn register_owned_child(
     let match_idx = prior.map(|r| r.index);
     let raw_string = match match_idx {
         Some(idx) => snapshot.entries()[idx].raw_path.clone(),
-        None => match target_canonical.strip_prefix(parent_canonical) {
+        None => match target_canonical.strip_prefix(parent_canonical.as_path()) {
             Ok(rel) => paths::path_to_string(rel)?,
             Err(_) => paths::path_to_string(target_canonical)?,
         },
     };
-    let result = child_record(parent_canonical, ctx.home(), &raw_string, true)?;
+    let result = child_record(parent_canonical.as_path(), ctx.home(), &raw_string, true)?;
     // The snapshot's parent is the canonical parent worktree-add
     // selected, so it honestly serves as both typed roles here.
     assert_owned(
@@ -834,27 +927,22 @@ pub fn register_owned_child(
         &paths::CanonicalPath::new(parent_canonical.to_path_buf()),
         &result.child,
     )?;
-    apply_registration(
-        ctx,
-        guard,
-        parent_canonical,
-        snapshot,
-        match_idx,
-        &raw_string,
-        true,
-    )?;
+    apply_registration(ctx, guard, snapshot, match_idx, &raw_string, true)?;
     Ok(result.child)
 }
 
 /// Remove the single registration with stored path `raw_path` from
 /// the snapshot's manifest, snapshot-checked against `snapshot`.
-pub fn detach_registration(
+/// `precheck` runs under the manifest lock before the edit (see
+/// [`update_manifest_staged`]); its failure refuses the detach.
+pub fn detach_registration_staged(
     ctx: &Context,
     guard: &crate::locking::WriterGuard,
     snapshot: &Snapshot,
     raw_path: &str,
-) -> WsResult<()> {
-    update_manifest(ctx, guard, snapshot.parent(), snapshot, |doc| {
+    precheck: impl FnOnce() -> WsResult<()>,
+) -> Result<(), StagedFailure> {
+    update_manifest_staged(ctx, guard, snapshot, precheck, |doc| {
         // A manifest that no longer parses is a parse error, never a
         // stale snapshot: propagate it instead of reporting no match.
         let indices = doc_entry_indices(doc, raw_path)?;
@@ -866,6 +954,18 @@ pub fn detach_registration(
         doc_remove_entry(doc, indices[0]);
         Ok(())
     })
+}
+
+/// Remove the single registration with stored path `raw_path` from
+/// the snapshot's manifest, snapshot-checked against `snapshot`.
+pub fn detach_registration(
+    ctx: &Context,
+    guard: &crate::locking::WriterGuard,
+    snapshot: &Snapshot,
+    raw_path: &str,
+) -> WsResult<()> {
+    detach_registration_staged(ctx, guard, snapshot, raw_path, || Ok(()))
+        .map_err(|failure| failure.error)
 }
 
 /// Whether a manifest holds nothing but owned `path`/`owned` registrations —
@@ -1053,7 +1153,7 @@ mod tests {
         let ctx = test_ctx(&parent);
         let guard = crate::locking::acquire_writer(&ctx).unwrap();
         let snap = Snapshot {
-            parent: parent.clone(),
+            parent: paths::canonicalized(&parent).unwrap(),
             content: Some(body.to_string()),
             entries: Vec::new(),
         };
@@ -1123,6 +1223,23 @@ mod tests {
         let snap = Snapshot::take(&parent).unwrap();
         assert!(snap.entries().is_empty());
         assert!(snap.is_current());
+        let _ = std::fs::remove_dir_all(&parent);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn take_errors_when_the_parent_cannot_be_inspected() {
+        use std::os::unix::fs::PermissionsExt;
+        let parent = temp_root("unreadable");
+        std::fs::write(parent.join(".ws.toml"), "[[children]]\npath = \"kid\"\n").unwrap();
+        // Remove read+execute: metadata on the manifest fails with
+        // EACCES — an inspection error, never verified absence.
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let result = Snapshot::take(&parent);
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let err = result.unwrap_err();
+        assert_eq!(err.code.as_str(), "io", "{}", err.message);
+        assert!(err.message.contains(".ws.toml"), "{}", err.message);
         let _ = std::fs::remove_dir_all(&parent);
     }
 

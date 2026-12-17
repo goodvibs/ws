@@ -149,10 +149,10 @@ impl ArgSource for Parsed {
     }
 }
 
-// Strict `FromText` impls for core-owned types (`Kind`,
-// `CompletionKind`) live in `ws_core::parse` (orphan rule: the
-// defining crate owns them). They are in effect here because
-// `ws-core` is linked and the impls are coherence-visible.
+// Strict parsing of core-owned types (`Kind`, `CompletionKind`)
+// lives in core as `FromStr`; the transport-owned `FromText`
+// wrappers that delegate to it live in `crate::args` (orphan
+// rule: local type, foreign trait).
 
 /// The CLI entry point into a generated parser, with bridge errors
 /// converted to domain errors at this transport boundary

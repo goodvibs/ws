@@ -22,13 +22,6 @@ fn root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
-fn extract(text: &str, begin: &str, end: &str) -> String {
-    let a = text.find(begin).expect("begin marker");
-    let a = text[a..].find('\n').expect("begin marker line") + a + 1;
-    let b = text[a..].find(end).expect("end marker") + a;
-    text[a..b].trim_end_matches('\n').to_string()
-}
-
 fn spliced(text: &str, begin: &str, end: &str, region: &str) -> String {
     let a = text.find(begin).expect("begin marker");
     let a = text[a..].find('\n').expect("begin marker line") + a + 1;
@@ -64,7 +57,10 @@ fn check() -> i32 {
         let file = root().join(path);
         let text = std::fs::read_to_string(&file)
             .unwrap_or_else(|e| panic!("read {}: {e}", file.display()));
-        if extract(&text, begin, end) != region {
+        // Byte-exact: the fully spliced output must equal the
+        // checked-in file, so check and write always agree (no
+        // extracted-region trimming can hide a stale newline).
+        if spliced(&text, begin, end, &region) != text {
             eprintln!("stale generated region in {path} (run: cargo run -p ws-gen -- write)");
             stale += 1;
         }

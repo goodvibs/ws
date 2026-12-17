@@ -205,6 +205,11 @@ local state = {
   reserve_queue = {},
   prepare_queue = {},
   create_queue = {},
+  actions = {},
+  pick_queue = {},
+  pick_history = {},
+  helper4_probe_failures = 0,
+  helper_payloads = {},
 }
 
 local function reset()
@@ -218,6 +223,10 @@ local function reset()
   state.reserve_queue = {}
   state.prepare_queue = {}
   state.create_queue = {}
+  state.pick_queue = {}
+  state.pick_history = {}
+  state.helper4_probe_failures = 0
+  state.helper_payloads = {}
 end
 
 local function ok_json(t)
@@ -228,24 +237,44 @@ local rex = {}
 
 function rex.exec(cmd, opts)
   local bin = cmd[1]
-  if bin == "/fake/helper" or bin == "/fake/helper2" then
+  if bin == "/fake/helper" or bin == "/fake/helper2" or bin == "/fake/helper3"
+    or bin == "/fake/helper4" then
     -- Helper protocol: argv {helper, op}, stdin JSON carries server + args.
-    -- "/fake/helper2" additionally speaks the coordinator protocol:
-    -- probe advertises it, and prepare_open pops scripted outcomes.
-    -- (The adapter caches the probe result per binary, so the legacy
-    -- tests above keep exercising the fallback flow on "/fake/helper".)
+    -- "/fake/helper2" speaks the coordinated protocol (v3 + capability
+    -- markers); prepare_open pops scripted outcomes. "/fake/helper3"
+    -- answers probe at protocol 2 with coordinator operations listed
+    -- (old dialect: the adapter must fall back to the legacy flow).
+    -- "/fake/helper4" fails its first probes, then speaks v3.
+    -- (The adapter caches definitive probe results per binary, so the
+    -- legacy tests above keep exercising the fallback on "/fake/helper".)
     local op = cmd[2]
     table.insert(state.helper_ops, op)
+    local ok_payload, payload = pcall(json_decode, (opts and opts.stdin) or "{}")
+    if ok_payload and type(payload) == "table" then
+      table.insert(state.helper_payloads, { op = op, payload = payload })
+    end
     if bin == "/fake/helper2" and op == "probe" then
+      return ok_json({ protocol = 3, status = "ok",
+        capabilities = { "revision_bound_prepare", "generation_settlement" },
+        operations = { "probe", "prepare_open", "settle_create", "reconcile_claim" } })
+    elseif bin == "/fake/helper3" and op == "probe" then
       return ok_json({ protocol = 2, status = "ok",
         operations = { "probe", "prepare_open", "settle_create", "reconcile_claim" } })
-    elseif bin == "/fake/helper2" and op == "prepare_open" then
+    elseif bin == "/fake/helper4" and op == "probe" then
+      if state.helper4_probe_failures > 0 then
+        state.helper4_probe_failures = state.helper4_probe_failures - 1
+        return { ok = false, code = 1, stdout = "", stderr = "flaky probe" }
+      end
+      return ok_json({ protocol = 3, status = "ok",
+        capabilities = { "revision_bound_prepare", "generation_settlement" },
+        operations = { "probe", "prepare_open", "settle_create", "reconcile_claim" } })
+    elseif (bin == "/fake/helper2" or bin == "/fake/helper4") and op == "prepare_open" then
       local r = table.remove(state.prepare_queue, 1)
       assert(r, "no scripted prepare_open result")
       return ok_json(r)
-    elseif bin == "/fake/helper2" and op == "settle_create" then
+    elseif (bin == "/fake/helper2" or bin == "/fake/helper4") and op == "settle_create" then
       return ok_json({ status = "ok" })
-    elseif bin == "/fake/helper2" and op == "reconcile_claim" then
+    elseif (bin == "/fake/helper2" or bin == "/fake/helper4") and op == "reconcile_claim" then
       return ok_json({ status = "ok", released = true, verdict = "rejected" })
     elseif op == "revision" then
       return ok_json({ revision = 1 })
@@ -305,12 +334,19 @@ function rex.call(method, args)
 end
 
 rex.json = { decode = json_decode, encode = json_encode }
-rex.action = function(_spec) end
+rex.action = function(spec) state.actions[spec.name] = spec end
 rex.bind = function(_key, _name) end
 rex.sleep = function(_seconds) end
 rex.layout = { block = function(t) return t end }
 rex.ui = {
-  pick = function() return nil, "cancelled" end,
+  -- Scriptable picker: pops state.pick_queue (ids to return);
+  -- empty queue means the user cancelled, as before.
+  pick = function(req)
+    table.insert(state.pick_history, req.items or {})
+    local r = table.remove(state.pick_queue, 1)
+    if r == nil then return nil, "cancelled" end
+    return r
+  end,
   input = function() return nil end,
 }
 rex.client = { queue = function(f) return f end }
@@ -322,6 +358,8 @@ local M = dofile(here .. "/../ws.lua")
 
 local OPTS = { ws_bin = "/fake/ws", store_bin = "/fake/helper" }
 local OPTS2 = { ws_bin = "/fake/ws", store_bin = "/fake/helper2" }
+local OPTS3 = { ws_bin = "/fake/ws", store_bin = "/fake/helper3" }
+local OPTS4 = { ws_bin = "/fake/ws", store_bin = "/fake/helper4" }
 local failures = 0
 
 local function check(cond, label)
@@ -352,6 +390,15 @@ local function ops_seen(op)
     end
   end
   return false
+end
+
+local function payload_for(op)
+  for i = #state.helper_payloads, 1, -1 do
+    if state.helper_payloads[i].op == op then
+      return state.helper_payloads[i].payload
+    end
+  end
+  return nil
 end
 
 local function rpc_count(method)
@@ -573,13 +620,15 @@ check(rpc_count("session.create") == 0, "selecting an existing session creates n
 
 reset()
 state.ws_queue = { { stdout = "/ws1\n" } }
-state.prepare_queue = { { status = "create", token = "tok-c1" } }
+state.prepare_queue = { { status = "create", token = "tok-c1", generation = 7 } }
 state.create_queue = { { result = { session_id = "s-coord" } } }
 opened_ok, opened = pcall(M.open, nil, "/ws1", {}, OPTS2)
 check(opened_ok and opened.session_id == "s-coord", "coordinator open creates under the prepared claim")
 check(ops_seen("probe"), "coordinator availability probed without side effects")
 check(ops_seen("prepare_open"), "coordinator prepares the open")
+check(payload_for("prepare_open").revision ~= nil, "prepare_open carries the observed revision")
 check(ops_seen("settle_create"), "coordinator settles the confirmed creation")
+check(payload_for("settle_create").generation == 7, "settle_create carries the prepare generation")
 check(not ops_seen("reserve") and not ops_seen("record"),
   "coordinator open never drives reserve/record directly")
 check(create_keys()[1] == "tok-c1", "create carries the coordinator claim token as idempotency key")
@@ -610,11 +659,12 @@ check(rpc_count("session.create") == 0, "coordinator uncertain claim issues no c
 
 reset()
 state.ws_queue = { { stdout = "/ws1\n" } }
-state.prepare_queue = { { status = "create", token = "tok-c2" } }
+state.prepare_queue = { { status = "create", token = "tok-c2", generation = 7 } }
 state.create_queue = { { err = { code = "conflict" } } }
 local coord_reject_ok = pcall(M.open, nil, "/ws1", {}, OPTS2)
 check(not coord_reject_ok, "coordinator rejection fails the open")
 check(ops_seen("reconcile_claim"), "conclusive rejection reconciles via the coordinator")
+check(payload_for("reconcile_claim").generation == 7, "reconcile_claim carries the prepare generation")
 check(not ops_seen("release"), "coordinator rejection never releases directly")
 check(rpc_count("session.create") == 1, "conclusive rejection is never replayed")
 
@@ -630,6 +680,77 @@ opened_ok, opened = pcall(M.open, nil, "/ws1", {}, OPTS2)
 check(opened_ok and opened.status == "ambiguous", "coordinator candidates surface as ambiguous unattended")
 check(opened.candidates[1].session_id == "s1", "coordinator candidates are sorted by session id")
 check(rpc_count("session.create") == 0, "ambiguous candidates create nothing")
+
+-- 21. removal picker: entry-spelling identity + unlink labelling ---------
+
+reset()
+M.setup(OPTS)
+state.ws_queue = {
+  { stdout = '[{"name":"alias","entry":"/g/alias","path":"/real/dir","kind":"default","group":"g"}]' },
+  { stdout = '{"name":"alias","entry":"/g/alias","path":"/real/dir","kind":"default","children":[]}' },
+  { stdout = '{"target":"/g/alias","actions":[{"kind":"unlink_alias","path":"/g/alias"}],"consumes_contents":false}' },
+}
+state.pick_queue = { "/g/alias", "cancel" }
+local remove_action = state.actions.workspace_session_remove
+check(remove_action ~= nil, "remove action registered by setup")
+local remove_ok, remove_err = pcall(remove_action.run)
+check(remove_ok, "removal picker flow runs: " .. tostring(remove_err))
+local first_items = state.pick_history[1]
+check(first_items ~= nil and first_items[1] ~= nil and first_items[1].id == "/g/alias",
+  "removal picker id is the entry spelling, never the canonical path")
+local confirm_items = state.pick_history[2] or {}
+local saw_unlink = false
+for _, it in ipairs(confirm_items) do
+  if it.title == "Unlink alias" then saw_unlink = true end
+end
+check(saw_unlink, "confirmation labels unlink_alias as Unlink alias")
+local info_target = nil
+for _, cmd in ipairs(state.ws_calls) do
+  for i, a in ipairs(cmd) do
+    if a == "info" then info_target = cmd[i + 1] end
+  end
+end
+check(info_target == "/g/alias", "info + preview + execution receive the entry spelling")
+
+-- 22. protocol-2 helper (old coordinator dialect) falls back to legacy ---
+
+reset()
+state.ws_queue = { { stdout = "/ws1\n" } }
+state.reserve_queue = { { status = "create", token = "tok-l3" } }
+state.create_queue = { { result = { session_id = "s-legacy3" } } }
+opened_ok, opened = pcall(M.open, nil, "/ws1", {}, OPTS3)
+check(opened_ok and opened.session_id == "s-legacy3", "protocol-2 helper opens via the legacy flow")
+check(not ops_seen("prepare_open"), "protocol-2 helper never receives prepare_open")
+check(ops_seen("reserve") and ops_seen("record"), "protocol-2 helper drives reserve/record")
+
+-- 23. flaky probe is not cached: first open legacy, second coordinated --
+
+reset()
+state.helper4_probe_failures = 1
+state.ws_queue = { { stdout = "/ws1\n" } }
+state.reserve_queue = { { status = "create", token = "tok-f1" } }
+state.create_queue = { { result = { session_id = "s-flaky-1" } } }
+opened_ok, opened = pcall(M.open, nil, "/ws1", {}, OPTS4)
+check(opened_ok and opened.session_id == "s-flaky-1", "failed probe falls back to legacy for this open")
+check(ops_seen("reserve") and not ops_seen("prepare_open"), "failed probe does not prepare")
+
+reset()
+state.ws_queue = { { stdout = "/ws1\n" } }
+state.prepare_queue = { { status = "create", token = "tok-f2", generation = 7 } }
+state.create_queue = { { result = { session_id = "s-flaky-2" } } }
+opened_ok, opened = pcall(M.open, nil, "/ws1", {}, OPTS4)
+check(opened_ok and opened.session_id == "s-flaky-2", "re-probe succeeds and coordinates the next open")
+check(ops_seen("prepare_open") and ops_seen("settle_create"), "re-probed helper prepares and settles")
+
+-- 24. coordinator retry re-reads the revision and re-lists ---------------
+
+reset()
+state.ws_queue = { { stdout = "/ws1\n" } }
+state.prepare_queue = { { status = "retry" }, { status = "create", token = "tok-r", generation = 7 } }
+state.create_queue = { { result = { session_id = "s-relist" } } }
+opened_ok, opened = pcall(M.open, nil, "/ws1", {}, OPTS2)
+check(opened_ok and opened.session_id == "s-relist", "coordinator retry loops to a fresh prepare")
+check(rpc_count("session.list") == 2, "retry re-lists sessions against the fresh revision")
 
 if failures > 0 then
   print(failures .. " check(s) failed")

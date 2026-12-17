@@ -10,11 +10,12 @@
 local M = {}
 
 -- Bound by `ws rex setup` (or the installer), independent of GUI PATH.
--- Setup embeds this exact template, replaces the two `nil`
--- placeholders below with quoted absolute-path literals, and
--- prepends an artifact metadata header (template/body SHA-256)
+-- Setup embeds this exact template, removes the two `nil`
+-- placeholder lines below, and prepends the artifact preamble:
+-- banner, metadata (template/body SHA-256 covering the binding
+-- assignments too), and the quoted absolute-path binding literals
 -- that `ws rex status` verifies byte-for-byte. Keep the placeholder
--- lines verbatim: the installer substitutes by line prefix.
+-- lines verbatim: the installer removes them by line prefix.
 local PACKAGED_WS_BIN = nil
 local PACKAGED_STORE_BIN = nil
 
@@ -380,29 +381,36 @@ end
 
 -- Coordinator capability probe --------------------------------------------------
 -- The helper's `probe` operation is side-effect-free (no registry
--- open, no HOME needed) and reports the protocol version plus the
--- operation list. A helper answering probe at protocol >= 2 exposes
--- the coarse coordinator operations (prepare_open / settle_create /
--- reconcile_claim): the Rust coordinator then owns snapshot,
--- mapping lookup, and claim decisions, and this adapter only drives
--- the Rex host (list/create/select), the picker, and the layout
--- callback. Anything else — an older helper, a missing binary —
--- falls back to the legacy per-operation flow in M.open, so
--- mixed-version installs keep working during the rollout. The
--- result is cached per store binary for this process: the binary
--- path is fixed per install and Rex `do` scripts are short-lived.
+-- open, no HOME needed) and reports the protocol version, the
+-- operation list, and capability markers. The coordinated flow
+-- (revision-bound prepare_open, generation-bound settlement) needs
+-- protocol 3 AND both capability markers: a protocol-2 helper
+-- still speaks the old coordinator dialect and must use the legacy
+-- per-operation flow, so mixed-version installs keep working
+-- during the rollout. Transport failures and malformed responses
+-- are NOT cached (the next open re-probes); only a definitive
+-- parseable answer is cached per store binary for this process.
 local coordinator_cache = {}
+
+local function has_capability(result, name)
+  if type(result.capabilities) ~= "table" then return false end
+  for _, cap in ipairs(result.capabilities) do
+    if cap == name then return true end
+  end
+  return false
+end
 
 local function coordinator_available(opts)
   local bin = store_bin(opts)
   local cached = coordinator_cache[bin]
   if cached ~= nil then return cached end
-  local available = false
   local ok, result = pcall(function() return exec_json({ bin, "probe" }, "{}", opts) end)
-  if ok and type(result) == "table" and type(result.protocol) == "number"
-    and result.protocol >= 2 then
-    available = true
+  if not (ok and type(result) == "table" and type(result.protocol) == "number") then
+    return false
   end
+  local available = result.protocol >= 3
+    and has_capability(result, "revision_bound_prepare")
+    and has_capability(result, "generation_settlement")
   coordinator_cache[bin] = available
   return available
 end
@@ -592,8 +600,14 @@ end
 -- sequencing around the create call (payload build, ack-loss
 -- replay, confirmation checks) is identical in both modes.
 local function finish_create(ctx, opts, server, plan, new, agent, coordinated)
+  -- Generation-bound settlement applies only to creations the
+  -- coordinator authorized itself (plan carries the generation it
+  -- issued). Legacy claims and the token-only --new flow settle
+  -- with the plain record/release operations.
+  local via_coordinator = coordinated and plan.generation ~= nil
   local reservation = { path = plan.path }
   if not new then reservation.token = plan.token end
+  if plan.generation ~= nil then reservation.generation = plan.generation end
   local built, payload = pcall(build_create_payload, plan, agent, new, opts)
   local called, created, err
   local started = os.time()
@@ -605,9 +619,9 @@ local function finish_create(ctx, opts, server, plan, new, agent, coordinated)
       -- Rex) reconciles the claim: the coordinator releases it iff
       -- this token is still the current claim for the path.
       local released, r
-      if coordinated then
+      if via_coordinator then
         released, r = pcall(store, opts, server, "reconcile_claim",
-          { path = plan.path, token = plan.token, verdict = "rejected" })
+          { path = plan.path, token = plan.token, generation = plan.generation, verdict = "rejected" })
       else
         released, r = pcall(store, opts, server, "release", reservation)
       end
@@ -647,7 +661,7 @@ local function finish_create(ctx, opts, server, plan, new, agent, coordinated)
 
   reservation.session_id = created.session_id
   local recorded, reason
-  if coordinated then
+  if via_coordinator then
     recorded, reason = pcall(store, opts, server, "settle_create", reservation)
   else
     recorded, reason = pcall(store, opts, server, "record", reservation)
@@ -694,19 +708,23 @@ function M.open(ctx, target, open_opts, opts)
   local new = open_opts.new == true
   if new and sid then error("new and session_id cannot be used together", 0) end
   local server = server_scope()
-  -- When the helper exposes the coordinator, prepare_open owns the
-  -- snapshot/mapping/claim decisions and this adapter only drives
-  -- the host. Explicit session_id and --new keep the legacy flow
-  -- below: exact-ID matching and token-only creation are host-local
-  -- policy. (finish_create still uses the coordinator's
-  -- settle/reconcile transitions in those branches when available.)
+  -- When the helper exposes the coordinated protocol, prepare_open
+  -- owns the snapshot/mapping/claim decisions and this adapter only
+  -- drives the host. Explicit session_id and --new keep the legacy
+  -- flow below: exact-ID matching and token-only creation are
+  -- host-local policy.
   local coordinated = coordinator_available(opts)
   for attempt = 1, 24 do
     if coordinated and not new and not sid then
+      -- Read the revision BEFORE listing sessions: the coordinator
+      -- only accepts the live list bound to this revision, so a
+      -- stale listing answers "retry" instead of deciding on data
+      -- older than the registry state it was compared against.
+      local observed = store(opts, server, "revision", { lineage = server.lineage }).revision
       local live = rpc("session.list").sessions
       if live == nil then live = {} end
       local prep = store(opts, server, "prepare_open",
-        { lineage = server.lineage, path = path, live = live })
+        { lineage = server.lineage, path = path, live = live, revision = observed })
       if prep.status == "mapped" then
         select_session(ctx, prep.session_id)
         return { session_id = prep.session_id, path = path, existing = true }
@@ -715,7 +733,8 @@ function M.open(ctx, target, open_opts, opts)
       elseif prep.status == "create" then
         -- The claim is already persisted registry-side; only now
         -- may the host create, under that token.
-        return finish_create(ctx, opts, server, { token = prep.token, path = path }, false, agent, true)
+        return finish_create(ctx, opts, server,
+          { token = prep.token, path = path, generation = prep.generation }, false, agent, true)
       elseif prep.status == "uncertain" then
         -- Uncertain outcomes (timeouts, malformed responses, aged
         -- claims) are never reconciled here: surface recovery.
@@ -723,8 +742,8 @@ function M.open(ctx, target, open_opts, opts)
       elseif prep.status == "wait" then
         if attempt < 24 then pause(0.25, opts) end
       elseif prep.status == "retry" then
-        -- Revision churn outlasted the coordinator's internal
-        -- retries; re-prepare immediately.
+        -- The observed revision moved under the live listing;
+        -- re-observe and re-list immediately.
       else
         error("Unexpected prepare_open result: " .. tostring(prep.status), 0)
       end
@@ -1234,7 +1253,12 @@ function M.setup(opts)
       for _, entry in ipairs(entries) do
         if entry.kind == "worktree" or entry.kind == "default" then
           table.insert(items, {
-            id = entry.path,
+            -- Selection identity is the entry spelling, never the canonical
+            -- target: choosing an alias must reach the removal planner as
+            -- that alias so it classifies as unlink_alias, not a physical
+            -- delete of the real directory. entry.path (canonical) is for
+            -- session association/display only.
+            id = entry.entry or entry.path,
             title = entry.name,
             subtitle = tilde_path(entry.path),
             icon = icon_for_kind(entry.kind),
@@ -1271,7 +1295,8 @@ function M.setup(opts)
       }
       for i, a in ipairs(preview.actions or {}) do
         local verb = a.kind == "detach_child" and "Detach child"
-          or a.kind == "remove_worktree" and "Remove worktree" or "Remove directory"
+          or a.kind == "remove_worktree" and "Remove worktree"
+          or a.kind == "unlink_alias" and "Unlink alias" or "Remove directory"
         table.insert(confirm_items, { id = "action:" .. i, title = verb, subtitle = a.path })
       end
       if preview.consumes_contents then

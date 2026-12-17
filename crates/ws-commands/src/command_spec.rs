@@ -68,35 +68,16 @@ pub const fn ws_spec(spec: &nu_bridge::CmdSpec) -> CommandSpec {
     }
 }
 
-/// Typed completion source keys. The derive declares completion
-/// sources as strings on individual arguments (bridge-opaque);
-/// application code parses them through this closed vocabulary, and
-/// descriptor validation fails regeneration if a declaration ever
-/// names a key outside it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CompletionKey {
-    Groups,
-    Targets,
-    Kinds,
-}
-
-impl CompletionKey {
-    pub fn parse(s: &str) -> Option<Self> {
-        match s {
-            "groups" => Some(CompletionKey::Groups),
-            "targets" => Some(CompletionKey::Targets),
-            "kinds" => Some(CompletionKey::Kinds),
-            _ => None,
-        }
-    }
-
-    pub const fn as_str(&self) -> &'static str {
-        match self {
-            CompletionKey::Groups => "groups",
-            CompletionKey::Targets => "targets",
-            CompletionKey::Kinds => "kinds",
-        }
-    }
+/// The one projection from the domain completion selector to the
+/// bridge string tag carried on `SigMeta` arguments. The derive
+/// declares completion sources as strings (bridge-opaque);
+/// application code parses them into the core [`CompletionKind`]
+/// vocabulary and projects back through this single mapping —
+/// codegen tags and the Nu completion hook both resolve through
+/// it, and descriptor validation fails regeneration on any
+/// declared key the core parse rejects.
+pub const fn completion_tag(kind: ws_core::types::CompletionKind) -> &'static str {
+    kind.as_str()
 }
 
 /// One structural command descriptor: the single row binding a
@@ -176,16 +157,6 @@ macro_rules! collect_specs {
 /// though its subcommand lifecycle is dispatched by the CLI binary).
 pub const COMMANDS: &[CommandSpec] = command_inventory!(collect_specs);
 
-macro_rules! collect_meta {
-    ($($ty:path => $handler:path, $ret:expr),+ $(,)?) => {
-        &[$(<$ty>::SIGMETA),*]
-    };
-}
-
-/// Nushell signature metadata for every registered command, generated
-/// alongside `COMMANDS` from the same structs.
-pub const SIGMETAS: &[nu_bridge::SigMeta] = command_inventory!(collect_meta);
-
 /// Look up a command by CLI name.
 /// One leaf of the command tree: hierarchy is data (the path), assembled
 /// once here from each args struct's derived `PATH`. Groups (`child`,
@@ -194,6 +165,15 @@ pub const SIGMETAS: &[nu_bridge::SigMeta] = command_inventory!(collect_meta);
 pub struct CommandNode {
     pub path: &'static [&'static str],
     pub spec: &'static CommandSpec,
+    /// The leaf's descriptor handler, carried structurally so the
+    /// CLI invokes it directly (`None` for custom leaves like
+    /// `rex *`, whose dispatch lives in the CLI binary).
+    pub handler: Option<
+        fn(
+            &ws_core::context::Context,
+            &crate::parse::Parsed,
+        ) -> ws_core::error::WsResult<crate::Outcome>,
+    >,
     /// Flag longs this leaf accepts; `None` = the spec's full flag set.
     /// Only `rex` leaves need it (per-action flag sets over `RexArgs`).
     pub flags: Option<&'static [&'static str]>,
@@ -202,12 +182,13 @@ pub struct CommandNode {
     pub hidden: bool,
 }
 
-const fn tree_leaf(path: &'static [&'static str], spec: &'static CommandSpec) -> CommandNode {
+const fn tree_leaf(desc: &'static CommandDescriptor) -> CommandNode {
     CommandNode {
-        path,
-        spec,
+        path: desc.path,
+        spec: desc.spec,
+        handler: desc.handler,
         flags: None,
-        hidden: !spec.cli,
+        hidden: !desc.spec.cli,
     }
 }
 
@@ -219,6 +200,7 @@ const fn tree_leaf_flags(
     CommandNode {
         path,
         spec,
+        handler: None,
         flags: Some(flags),
         hidden: !spec.cli,
     }
@@ -254,7 +236,7 @@ impl CommandNode {
 macro_rules! collect_tree {
     ($($ty:path => $handler:path, $ret:expr),+ $(,)?) => {
         &[$(
-            tree_leaf(<$ty>::DESCRIPTOR.path, <$ty>::DESCRIPTOR.spec)
+            tree_leaf(&<$ty>::DESCRIPTOR)
         ),*,
         tree_leaf_flags(
             &["rex", "setup"],
@@ -366,10 +348,6 @@ pub fn help_topic_for(argv: &[String]) -> Option<Vec<String>> {
         return argv.first().cloned().map(|first| vec![first]);
     }
     Some(res.path.iter().map(|s| s.to_string()).collect())
-}
-
-pub fn find(name: &str) -> Option<&'static CommandSpec> {
-    COMMANDS.iter().find(|c| c.cli_name == name)
 }
 
 fn edit_distance(a: &str, b: &str) -> usize {
@@ -484,11 +462,12 @@ mod tests {
             assert_eq!(meta.name, slug, "{slug}");
             assert_eq!(meta.cli_name, desc.spec.cli_name, "{slug}");
             assert_eq!(meta.description, desc.spec.description, "{slug}");
-            // Every declared completion key is in the typed vocabulary.
+            // Every declared completion key is in the core
+            // `CompletionKind` vocabulary (the one typed parse).
             for p in meta.positionals {
                 if let Some(k) = p.completion {
                     assert!(
-                        CompletionKey::parse(k).is_some(),
+                        ws_core::types::CompletionKind::parse(k).is_some(),
                         "{slug}: bad completion key {k}"
                     );
                 }
@@ -496,7 +475,7 @@ mod tests {
             for f in meta.flags {
                 if let Some(k) = f.completion {
                     assert!(
-                        CompletionKey::parse(k).is_some(),
+                        ws_core::types::CompletionKind::parse(k).is_some(),
                         "{slug}: bad completion key {k}"
                     );
                 }
@@ -527,7 +506,19 @@ mod tests {
                 c.slug
             );
             if c.cli {
-                assert!(find(c.cli_name).is_some());
+                assert!(
+                    !c.cli_name.is_empty(),
+                    "{} must name its CLI invocation",
+                    c.slug
+                );
+                assert!(
+                    COMMANDS[..i]
+                        .iter()
+                        .filter(|o| o.cli)
+                        .all(|o| o.cli_name != c.cli_name),
+                    "duplicate cli_name {}",
+                    c.cli_name
+                );
             }
         }
     }

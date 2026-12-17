@@ -9,25 +9,28 @@
 //! or uncertain, and how a conclusive rejection reconciles a claim —
 //! is made here, in one place, over the versioned registry.
 //!
-//! Transition discipline:
+//! Transition discipline (protocol 3):
 //!
 //! * `prepare_open` persists intent (a claim token) *before* the
 //!   host is authorized to create anything. A `create` outcome is
 //!   the only authorization, and it binds exactly one
 //!   `session.create` attempt (plus its ack-loss replay under the
-//!   same idempotency key) to that token.
-//! * Bounded internal retries absorb revision churn (competing
-//!   claims/mappings advancing the revision between snapshot and
-//!   reserve) so the host does not drive the registry one operation
-//!   at a time. Exhaustion reports `Retry`; the host re-prepares.
+//!   same idempotency key) to that token and to the scope
+//!   generation it was issued in.
+//! * Live observations are revision-bound: the host reads the
+//!   registry revision *before* listing sessions and presents both.
+//!   Any revision movement since the observation yields `Retry` —
+//!   the host re-lists. The coordinator never re-applies a stale
+//!   list at a fresh revision (that could tombstone a peer's
+//!   just-settled mapping), and performs no internal retry loop:
+//!   the host's outer loop owns re-observation timing.
 //! * Freshness/uncertainty classification happens inside `reserve`
 //!   (claim ages into `uncertain`); the coordinator never deletes an
 //!   uncertain claim on its own. Only a conclusive host verdict
 //!   reconciles one, via `reconcile_claim`.
 //! * `settle_create` is the commit point for a confirmed creation:
-//!   idempotent under replay, token-guarded, and generation-checked
-//!   by the registry's revision discipline (see `registry` module
-//!   docs).
+//!   generation-fenced, token-guarded, and a true no-op under
+//!   identical replay (see `registry` module docs).
 //!
 //! The host keeps purely local sequencing — attempt timing, the
 //! ack-loss replay decision, picker interaction — because those
@@ -39,107 +42,171 @@ use crate::protocol::{
     ClaimVerdict, Mapping, PrepareOpenResponse, PrepareStatus, ReconcileClaimResponse,
     SettleCreateResponse, StoreStatus,
 };
-use crate::registry::{Registry, ReserveOutcome, SnapshotOutcome};
+use crate::registry::{absolute, Registry, ReserveOutcome, SnapshotOutcome};
 use crate::{decode, RexResult};
 
-/// Bounded internal attempts for `prepare_open`'s snapshot+reserve
-/// loop. Each attempt re-reads the current revision; revision churn
-/// from unrelated servers' activity is expected to settle well
-/// within this bound. The host's outer loop (wait-pause across
-/// calls) covers longer contention.
-const PREPARE_ATTEMPTS: usize = 16;
+/// The typed decision `prepare_open` returns before wire shaping.
+/// Variants carry exactly their payloads, so an invalid field
+/// combination (`create` without token, `mapped` without ID) is
+/// unrepresentable.
+enum PrepareDecision {
+    Mapped {
+        session_id: String,
+        label: String,
+        revision: i64,
+    },
+    Candidates {
+        candidates: Vec<Mapping>,
+        revision: i64,
+    },
+    Create {
+        token: String,
+        revision: i64,
+        generation: i64,
+    },
+    Wait {
+        revision: i64,
+    },
+    Uncertain {
+        token: String,
+        revision: i64,
+    },
+    Retry,
+}
+
+impl PrepareDecision {
+    fn into_response(self) -> PrepareOpenResponse {
+        let mut response = PrepareOpenResponse::new(match self {
+            PrepareDecision::Mapped { .. } => PrepareStatus::Mapped,
+            PrepareDecision::Candidates { .. } => PrepareStatus::Candidates,
+            PrepareDecision::Create { .. } => PrepareStatus::Create,
+            PrepareDecision::Wait { .. } => PrepareStatus::Wait,
+            PrepareDecision::Uncertain { .. } => PrepareStatus::Uncertain,
+            PrepareDecision::Retry => PrepareStatus::Retry,
+        });
+        match self {
+            PrepareDecision::Mapped {
+                session_id,
+                label,
+                revision,
+            } => {
+                response.revision = Some(revision);
+                response.session_id = Some(session_id);
+                response.label = Some(label);
+            }
+            PrepareDecision::Candidates {
+                candidates,
+                revision,
+            } => {
+                response.revision = Some(revision);
+                response.candidates = Some(candidates);
+            }
+            PrepareDecision::Create {
+                token,
+                revision,
+                generation,
+            } => {
+                response.revision = Some(revision);
+                response.generation = Some(generation);
+                response.token = Some(token);
+            }
+            PrepareDecision::Wait { revision } => {
+                response.revision = Some(revision);
+            }
+            PrepareDecision::Uncertain { token, revision } => {
+                response.revision = Some(revision);
+                response.token = Some(token);
+            }
+            PrepareDecision::Retry => {}
+        }
+        response
+    }
+}
 
 /// Decide the next step for opening `path` on `server`.
 ///
-/// The host supplies the live sessions it observed and, when the
-/// server scope has instance lineage, that lineage (the registry
-/// keys state per server+lineage pair; see `server_scope` in the
-/// Lua adapter). Outcomes:
+/// The host supplies the live sessions it observed and the registry
+/// revision read *before* observing them, plus lineage when the
+/// server scope has it. If the revision has moved, the observation
+/// is stale: `Retry` (the host re-lists). Outcomes:
 ///
 /// * `Mapped` — exactly one live mapping for `path`; the host may
 ///   select it.
 /// * `Candidates` — several mappings; the host's picker/exact-ID
 ///   logic owns the choice (a UI decision, not a registry one).
-/// * `Create` — a fresh claim token was persisted; the host may
-///   attempt exactly one creation under it.
+/// * `Create` — a fresh claim token was persisted under the current
+///   scope generation; the host may attempt exactly one creation.
 /// * `Wait` — another open holds a fresh claim; the host pauses and
 ///   re-prepares.
 /// * `Uncertain` — a claim aged past the freshness window without
 ///   a confirmed outcome; the host surfaces recovery (never a
 ///   silent retry with a new token).
-/// * `Retry` — revision churn exhausted the internal bound; the
-///   host re-prepares immediately.
+/// * `Retry` — the observed revision moved (or snapshot/reserve
+///   lost a revision race); the host re-reads and re-lists.
 pub fn prepare_open(
     registry: &Registry,
     server: &str,
     lineage: Option<&str>,
     path: &str,
+    observed_revision: i64,
     live: &Value,
 ) -> RexResult<PrepareOpenResponse> {
-    for _ in 0..PREPARE_ATTEMPTS {
-        let revision = registry.revision(server, lineage)?;
-        let (revision, mappings) = match registry.snapshot(server, revision, live)? {
-            SnapshotOutcome::Ok { revision, mappings } => (revision, mappings),
-            SnapshotOutcome::Retry => continue,
-        };
-        let mut matches = mappings
-            .into_iter()
-            .filter(|m| m.path == path)
-            .collect::<Vec<Mapping>>();
-        match matches.len() {
-            1 => {
-                let only = matches.remove(0);
-                let mut response = PrepareOpenResponse::new(PrepareStatus::Mapped);
-                response.revision = Some(revision);
-                response.session_id = Some(only.session_id);
-                response.label = Some(only.label);
-                return Ok(response);
-            }
-            0 => match registry.reserve(server, path, revision)? {
-                ReserveOutcome::Create { token } => {
-                    let mut response = PrepareOpenResponse::new(PrepareStatus::Create);
-                    response.revision = Some(revision);
-                    response.token = Some(token);
-                    return Ok(response);
-                }
-                ReserveOutcome::Wait => {
-                    let mut response = PrepareOpenResponse::new(PrepareStatus::Wait);
-                    response.revision = Some(revision);
-                    return Ok(response);
-                }
-                ReserveOutcome::Uncertain { token } => {
-                    let mut response = PrepareOpenResponse::new(PrepareStatus::Uncertain);
-                    response.revision = Some(revision);
-                    response.token = Some(token);
-                    return Ok(response);
-                }
-                ReserveOutcome::Retry => continue,
-            },
-            _ => {
-                matches.sort_by(|a, b| a.session_id.cmp(&b.session_id));
-                let mut response = PrepareOpenResponse::new(PrepareStatus::Candidates);
-                response.revision = Some(revision);
-                response.candidates = Some(matches);
-                return Ok(response);
+    // Validate before any write below (snapshot may prune).
+    absolute(path)?;
+    let (generation, current_revision) = registry.scope_info(server, lineage)?;
+    if current_revision != observed_revision {
+        return Ok(PrepareDecision::Retry.into_response());
+    }
+    let (revision, mappings) = match registry.snapshot(server, observed_revision, live)? {
+        SnapshotOutcome::Ok { revision, mappings } => (revision, mappings),
+        SnapshotOutcome::Retry => return Ok(PrepareDecision::Retry.into_response()),
+    };
+    let mut matches: Vec<Mapping> = mappings.into_iter().filter(|m| m.path == path).collect();
+    let decision = match matches.len() {
+        1 => {
+            let only = matches.remove(0);
+            PrepareDecision::Mapped {
+                session_id: only.session_id,
+                label: only.label,
+                revision,
             }
         }
-    }
-    Ok(PrepareOpenResponse::new(PrepareStatus::Retry))
+        0 => match registry.reserve(server, path, revision)? {
+            ReserveOutcome::Create { token } => PrepareDecision::Create {
+                token,
+                revision,
+                generation,
+            },
+            ReserveOutcome::Wait => PrepareDecision::Wait { revision },
+            ReserveOutcome::Uncertain { token } => PrepareDecision::Uncertain { token, revision },
+            ReserveOutcome::Retry => PrepareDecision::Retry,
+        },
+        _ => {
+            matches.sort_by(|a, b| a.session_id.cmp(&b.session_id));
+            PrepareDecision::Candidates {
+                candidates: matches,
+                revision,
+            }
+        }
+    };
+    Ok(decision.into_response())
 }
 
 /// Settle a host-confirmed creation: persist the mapping under the
-/// reservation token that authorized the creation. Idempotent —
-/// replaying with the same token and session is a no-op success.
-/// A token-less settle (the `--new` flow, where no reservation was
-/// made) records directly.
+/// reservation token and scope generation that authorized the
+/// creation. Idempotent — replaying with the same token and
+/// session is a no-op success; a superseded generation conflicts.
+/// (Token-less creation flows such as `--new` do not settle here;
+/// they record directly through the registry.)
 pub fn settle_create(
     registry: &Registry,
+    generation: i64,
     server: &str,
     path: &str,
     session_id: &str,
-    token: Option<&str>,
+    token: &str,
 ) -> RexResult<SettleCreateResponse> {
-    registry.record(server, path, session_id, token)?;
+    registry.record_authorized(generation, server, path, session_id, token)?;
     Ok(SettleCreateResponse {
         protocol: crate::protocol::PROTOCOL_VERSION,
         status: StoreStatus::Ok,
@@ -158,13 +225,16 @@ pub fn settle_create(
 /// or superseded is left untouched and reported as not released.
 pub fn reconcile_claim(
     registry: &Registry,
+    generation: i64,
     server: &str,
     path: &str,
     token: &str,
     verdict: ClaimVerdict,
 ) -> RexResult<ReconcileClaimResponse> {
     let released = match verdict {
-        ClaimVerdict::Rejected => registry.release(server, path, token)?,
+        ClaimVerdict::Rejected => {
+            registry.release_in_generation(generation, server, path, token)?
+        }
     };
     Ok(ReconcileClaimResponse {
         protocol: crate::protocol::PROTOCOL_VERSION,
@@ -190,6 +260,7 @@ pub fn handle_coordinator_op(
                 &request.server,
                 request.lineage.as_deref(),
                 &request.path,
+                request.revision,
                 &request.live,
             )?;
             Ok(serde_json::to_value(response)?)
@@ -198,10 +269,11 @@ pub fn handle_coordinator_op(
             let request: SettleCreateRequest = decode(req)?;
             let response = settle_create(
                 registry,
+                request.generation,
                 &request.server,
                 &request.path,
                 &request.session_id,
-                request.token.as_deref(),
+                &request.token,
             )?;
             Ok(serde_json::to_value(response)?)
         }
@@ -210,6 +282,7 @@ pub fn handle_coordinator_op(
             let verdict = ClaimVerdict::parse(&request.verdict)?;
             let response = reconcile_claim(
                 registry,
+                request.generation,
                 &request.server,
                 &request.path,
                 &request.token,
@@ -261,28 +334,42 @@ mod tests {
             .collect::<Vec<_>>())
     }
 
+    /// Host-shaped prepare: read the revision first (as Lua now
+    /// does), then present it with the live observation.
+    fn prep(
+        registry: &Registry,
+        server: &str,
+        lineage: Option<&str>,
+        path: &str,
+        live: &Value,
+    ) -> PrepareOpenResponse {
+        let revision = registry.revision(server, lineage).unwrap();
+        prepare_open(registry, server, lineage, path, revision, live).unwrap()
+    }
+
     #[test]
     fn prepare_open_creates_then_waits_then_maps() {
         let (registry, path) = temp_registry();
         let empty = live(&[]);
 
         // First prepare authorizes a creation under a persisted claim.
-        let first = prepare_open(&registry, "srv", None, "/ws/a", &empty).unwrap();
+        let first = prep(&registry, "srv", None, "/ws/a", &empty);
         assert_eq!(first.status, PrepareStatus::Create);
         let token = first.token.clone().expect("create carries a token");
+        let generation = first.generation.expect("create carries generation");
 
         // A second prepare while the claim is fresh waits (no second
         // authorization for the same logical creation).
-        let second = prepare_open(&registry, "srv", None, "/ws/a", &empty).unwrap();
+        let second = prep(&registry, "srv", None, "/ws/a", &empty);
         assert_eq!(second.status, PrepareStatus::Wait);
         assert!(second.token.is_none());
 
         // Settling the confirmed creation persists the mapping.
-        settle_create(&registry, "srv", "/ws/a", "s1", Some(&token)).unwrap();
+        settle_create(&registry, generation, "srv", "/ws/a", "s1", &token).unwrap();
 
         // The host now lists the live session; prepare maps it.
         let listed = live(&[("s1", "a")]);
-        let third = prepare_open(&registry, "srv", None, "/ws/a", &listed).unwrap();
+        let third = prep(&registry, "srv", None, "/ws/a", &listed);
         assert_eq!(third.status, PrepareStatus::Mapped);
         assert_eq!(third.session_id.as_deref(), Some("s1"));
         assert_eq!(third.label.as_deref(), Some("a"));
@@ -291,16 +378,95 @@ mod tests {
     }
 
     #[test]
+    fn stale_observed_revision_retries_without_tombstoning() {
+        let (registry, path) = temp_registry();
+        // B creates and settles s1.
+        let first = prep(&registry, "srv", None, "/ws/a", &live(&[]));
+        let token = first.token.clone().unwrap();
+        let generation = first.generation.unwrap();
+        settle_create(&registry, generation, "srv", "/ws/a", "s1", &token).unwrap();
+
+        // A observes revision R and a live list containing only s1.
+        let observed = registry.revision("srv", None).unwrap();
+        // Meanwhile B records a second session s2 (revision moves).
+        registry.record("srv", "/ws/a", "s2", None).unwrap();
+
+        // A's prepare with the stale revision must retry WITHOUT
+        // applying its snapshot (which would tombstone s2).
+        let stale = prepare_open(
+            &registry,
+            "srv",
+            None,
+            "/ws/a",
+            observed,
+            &live(&[("s1", "a")]),
+        )
+        .unwrap();
+        assert_eq!(stale.status, PrepareStatus::Retry);
+
+        // A fresh observation sees both mappings: nothing was pruned.
+        let fresh = prep(
+            &registry,
+            "srv",
+            None,
+            "/ws/a",
+            &live(&[("s1", "a"), ("s2", "b")]),
+        );
+        assert_eq!(fresh.status, PrepareStatus::Candidates);
+        let candidates = fresh.candidates.expect("candidates listed");
+        assert!(candidates.iter().any(|c| c.session_id == "s1"));
+        assert!(candidates.iter().any(|c| c.session_id == "s2"));
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn superseded_generation_cannot_settle_or_reconcile() {
+        let (registry, path) = temp_registry();
+        let lineage = Some("lin-1");
+        let first = prep(&registry, "srv-a", lineage, "/ws/a", &live(&[]));
+        let generation = first.generation.expect("create carries generation");
+        let token = first.token.expect("create carries token");
+
+        // The server restarts: new instance id, same lineage. The
+        // scoped generation for srv-a is now superseded.
+        let _ = registry.scope_info("srv-b", lineage).unwrap();
+
+        // A's own token presented with A's correct generation: fenced.
+        let err = settle_create(&registry, generation, "srv-a", "/ws/a", "s1", &token).unwrap_err();
+        assert_eq!(err.category.as_str(), "conflict", "{err}");
+        assert!(err.message.contains("stale generation"), "{}", err.message);
+        let rec = reconcile_claim(
+            &registry,
+            generation,
+            "srv-a",
+            "/ws/a",
+            &token,
+            ClaimVerdict::Rejected,
+        )
+        .unwrap();
+        assert!(!rec.released);
+
+        // The fresh generation proceeds normally.
+        let fresh = prep(&registry, "srv-b", lineage, "/ws/a", &live(&[]));
+        assert_eq!(fresh.status, PrepareStatus::Create);
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
     fn prepare_open_reports_candidates_for_multiple_mappings() {
         let (registry, path) = temp_registry();
-        let first = prepare_open(&registry, "srv", None, "/ws/a", &live(&[])).unwrap();
-        settle_create(&registry, "srv", "/ws/a", "s1", first.token.as_deref()).unwrap();
+        let first = prep(&registry, "srv", None, "/ws/a", &live(&[]));
+        let generation = first.generation.unwrap();
+        let token = first.token.clone().expect("create carries a token");
+        settle_create(&registry, generation, "srv", "/ws/a", "s1", &token).unwrap();
         // A direct (token-less) record for a second session on the
         // same path.
-        settle_create(&registry, "srv", "/ws/a", "s2", None).unwrap();
+        registry.record("srv", "/ws/a", "s2", None).unwrap();
 
         let listed = live(&[("s1", "one"), ("s2", "two")]);
-        let prepared = prepare_open(&registry, "srv", None, "/ws/a", &listed).unwrap();
+        let prepared = prep(&registry, "srv", None, "/ws/a", &listed);
         assert_eq!(prepared.status, PrepareStatus::Candidates);
         let candidates = prepared.candidates.expect("candidates listed");
         assert_eq!(candidates.len(), 2);
@@ -322,28 +488,44 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let registry = Registry::open_with_clock(&path, Arc::new(clock)).unwrap();
 
-        let first = prepare_open(&registry, "srv", None, "/ws/a", &live(&[])).unwrap();
-        let token = first.token.expect("create carries a token");
+        let first = prep(&registry, "srv", None, "/ws/a", &live(&[]));
+        let generation = first.generation.expect("create carries generation");
+        let token = first.token.expect("create carries token");
 
         // Age the claim past the freshness window: the creation's
         // outcome is now unknown, and prepare must not authorize a
         // second creation or silently mint a new token.
         now.store(1_000_000 + 20, Ordering::Relaxed);
-        let aged = prepare_open(&registry, "srv", None, "/ws/a", &live(&[])).unwrap();
+        let aged = prep(&registry, "srv", None, "/ws/a", &live(&[]));
         assert_eq!(aged.status, PrepareStatus::Uncertain);
         assert_eq!(aged.token.as_deref(), Some(token.as_str()));
 
         // A conclusive rejection of that creation releases the
         // claim; the next prepare may authorize a fresh creation.
-        let reconciled =
-            reconcile_claim(&registry, "srv", "/ws/a", &token, ClaimVerdict::Rejected).unwrap();
+        let reconciled = reconcile_claim(
+            &registry,
+            generation,
+            "srv",
+            "/ws/a",
+            &token,
+            ClaimVerdict::Rejected,
+        )
+        .unwrap();
         assert!(reconciled.released);
-        let fresh = prepare_open(&registry, "srv", None, "/ws/a", &live(&[])).unwrap();
+        let fresh = prep(&registry, "srv", None, "/ws/a", &live(&[]));
         assert_eq!(fresh.status, PrepareStatus::Create);
+        let fresh_generation = fresh.generation.expect("fresh create carries generation");
 
         // Reconciling with a stale token releases nothing.
-        let stale =
-            reconcile_claim(&registry, "srv", "/ws/a", &token, ClaimVerdict::Rejected).unwrap();
+        let stale = reconcile_claim(
+            &registry,
+            fresh_generation,
+            "srv",
+            "/ws/a",
+            &token,
+            ClaimVerdict::Rejected,
+        )
+        .unwrap();
         assert!(!stale.released);
 
         let _ = std::fs::remove_file(path);
@@ -352,11 +534,15 @@ mod tests {
     #[test]
     fn settle_create_is_idempotent_under_replay() {
         let (registry, path) = temp_registry();
-        let first = prepare_open(&registry, "srv", None, "/ws/a", &live(&[])).unwrap();
-        let token = first.token.as_deref();
-        settle_create(&registry, "srv", "/ws/a", "s1", token).unwrap();
-        // Ack-loss replay: the same settle again is a success.
-        settle_create(&registry, "srv", "/ws/a", "s1", token).unwrap();
+        let first = prep(&registry, "srv", None, "/ws/a", &live(&[]));
+        let generation = first.generation.expect("create carries generation");
+        let token = first.token.expect("create carries token");
+        settle_create(&registry, generation, "srv", "/ws/a", "s1", &token).unwrap();
+        let after_first = registry.revision("srv", None).unwrap();
+        // Ack-loss replay: identical settle again is a no-op success
+        // that writes nothing (revision does not advance).
+        settle_create(&registry, generation, "srv", "/ws/a", "s1", &token).unwrap();
+        assert_eq!(registry.revision("srv", None).unwrap(), after_first);
         let _ = std::fs::remove_file(path);
     }
 

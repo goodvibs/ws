@@ -51,6 +51,17 @@ impl Kind {
     }
 }
 
+impl std::str::FromStr for Kind {
+    type Err = String;
+
+    /// Strict parse for user-supplied spellings (transport-owned
+    /// wrappers delegate here): only the listable kinds accept.
+    fn from_str(s: &str) -> Result<Self, String> {
+        Kind::parse_strict(s)
+            .ok_or_else(|| format!("invalid kind '{s}' (expected: default, repo, worktree)"))
+    }
+}
+
 impl std::fmt::Display for Kind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.as_str())
@@ -99,100 +110,6 @@ pub struct Workspace {
     /// (`manifest_error` then carries the diagnostic).
     pub children: Option<Vec<Child>>,
     pub manifest_error: Option<String>,
-}
-
-/// One displayable value of a [`Workspace`], erased for table-driven
-/// rendering: the CLI record loop iterates [`WorkspaceField::ALL`]
-/// instead of hand-maintaining the field list. (Nushell renders
-/// workspaces through generic serde instead — see `Timestamp` — and
-/// `Child`/`StatusRow`/`Check` need no table either.)
-pub enum FieldValue {
-    Text(String),
-    DateTime(Option<Timestamp>),
-    Children(Option<Vec<Child>>),
-    Nothing,
-}
-
-/// One displayable field of a [`Workspace`]: the closed identity set
-/// both front doors render from. The enum is the identity; [`as_str`]
-/// is the single spelling source for record keys and display labels
-/// (like [`Kind`], the string form is a serialization edge only).
-/// There is deliberately no parallel getter registry: [`Workspace::field_value`]
-/// matches exhaustively on the variant, so a field's identity and its
-/// value accessor cannot drift apart.
-///
-/// [`as_str`]: WorkspaceField::as_str
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WorkspaceField {
-    Name,
-    Entry,
-    Path,
-    Group,
-    Kind,
-    Modified,
-    Children,
-    ManifestError,
-}
-
-impl WorkspaceField {
-    /// Every field, in display/serialization order — the canonical
-    /// iteration list both front doors render from. A new variant
-    /// does not force inclusion here; the pinning test in this module
-    /// guards the order against the `Workspace` serde shape.
-    pub const ALL: [WorkspaceField; 8] = [
-        WorkspaceField::Name,
-        WorkspaceField::Entry,
-        WorkspaceField::Path,
-        WorkspaceField::Group,
-        WorkspaceField::Kind,
-        WorkspaceField::Modified,
-        WorkspaceField::Children,
-        WorkspaceField::ManifestError,
-    ];
-
-    /// The stable wire/display spelling.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            WorkspaceField::Name => "name",
-            WorkspaceField::Entry => "entry",
-            WorkspaceField::Path => "path",
-            WorkspaceField::Group => "group",
-            WorkspaceField::Kind => "kind",
-            WorkspaceField::Modified => "modified",
-            WorkspaceField::Children => "children",
-            WorkspaceField::ManifestError => "manifest_error",
-        }
-    }
-}
-
-impl std::fmt::Display for WorkspaceField {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl Workspace {
-    /// Display value of one field. Exhaustive by construction: every
-    /// [`WorkspaceField`] variant maps to its value here, with `None`
-    /// optionals (`group`, `manifest_error`) rendering as `Nothing`.
-    pub fn field_value(&self, field: WorkspaceField) -> FieldValue {
-        match field {
-            WorkspaceField::Name => FieldValue::Text(self.name.clone()),
-            WorkspaceField::Entry => FieldValue::Text(self.entry.clone()),
-            WorkspaceField::Path => FieldValue::Text(self.path.clone()),
-            WorkspaceField::Group => self
-                .group
-                .clone()
-                .map_or(FieldValue::Nothing, FieldValue::Text),
-            WorkspaceField::Kind => FieldValue::Text(self.kind.as_str().to_string()),
-            WorkspaceField::Modified => FieldValue::DateTime(self.modified),
-            WorkspaceField::Children => FieldValue::Children(self.children.clone()),
-            WorkspaceField::ManifestError => self
-                .manifest_error
-                .clone()
-                .map_or(FieldValue::Nothing, FieldValue::Text),
-        }
-    }
 }
 
 /// A child registration from a parent workspace's `.ws.toml`, resolved.
@@ -294,11 +211,24 @@ impl EffectKind {
         }
     }
 
-    /// Whether this effect consumed the entry's directory contents.
+    /// Whether executing this effect removes the entry itself (as
+    /// opposed to only detaching a registration). Removal summaries
+    /// classify children by this: an unlinked alias child was
+    /// removed, even though its target was never touched.
     /// Exhaustive on purpose: a new variant must be classified here
-    /// deliberately, because preview `consumes_contents`, partial-failure
-    /// `uncertain`, and removal summaries all depend on it.
-    pub fn is_physical(&self) -> bool {
+    /// deliberately.
+    pub fn removes_entry(&self) -> bool {
+        match self {
+            EffectKind::RemoveDir | EffectKind::RemoveWorktree | EffectKind::UnlinkAlias => true,
+            EffectKind::DetachChild => false,
+        }
+    }
+
+    /// Whether executing this effect consumes the entry's directory
+    /// contents. Preview `consumes_contents` (and Rex eligibility,
+    /// which reads it) depend on this; unlinking an alias never
+    /// consumes its target's contents.
+    pub fn consumes_contents(&self) -> bool {
         match self {
             EffectKind::RemoveDir | EffectKind::RemoveWorktree => true,
             EffectKind::UnlinkAlias | EffectKind::DetachChild => false,
@@ -339,9 +269,6 @@ impl Effect {
             path: entry,
             raw_path: Some(raw_path),
         }
-    }
-    pub fn is_physical(&self) -> bool {
-        self.kind.is_physical()
     }
 }
 
@@ -399,7 +326,7 @@ pub enum CompletionKind {
 }
 
 impl CompletionKind {
-    pub fn as_str(&self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             CompletionKind::Targets => "targets",
             CompletionKind::Groups => "groups",
@@ -420,6 +347,19 @@ impl CompletionKind {
 impl std::fmt::Display for CompletionKind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for CompletionKind {
+    type Err = String;
+
+    /// Strict parse for user-supplied spellings (transport-owned
+    /// wrappers delegate here): only the three documented
+    /// selectors accept, never a silent fall-through.
+    fn from_str(s: &str) -> Result<Self, String> {
+        CompletionKind::parse(s).ok_or_else(|| {
+            format!("invalid completion kind '{s}' (expected: targets, groups, kinds)")
+        })
     }
 }
 
@@ -448,27 +388,62 @@ mod tests {
         assert!(!Kind::Default.is_checkout());
     }
 
-    /// The enum is the wire contract: spellings (JSON/Nu serialization
-    /// and `Display`) and the physical classification are pinned exactly.
+    /// `FromStr` is the strict user-spelling parse transport
+    /// wrappers delegate to: only the listable kinds accept, and
+    /// the rejection message names the expected spellings.
     #[test]
-    fn effect_kind_wire_spellings_and_physical_classification() {
+    fn kind_from_str_is_strict() {
+        for (kind, spelling) in [
+            (Kind::Default, "default"),
+            (Kind::Repo, "repo"),
+            (Kind::Worktree, "worktree"),
+        ] {
+            assert_eq!(spelling.parse::<Kind>().unwrap(), kind);
+        }
+        for rejected in ["missing", "symlink", "bogus", ""] {
+            assert_eq!(
+                rejected.parse::<Kind>().unwrap_err(),
+                format!("invalid kind '{rejected}' (expected: default, repo, worktree)")
+            );
+        }
+        for (kind, spelling) in [
+            (CompletionKind::Targets, "targets"),
+            (CompletionKind::Groups, "groups"),
+            (CompletionKind::Kinds, "kinds"),
+        ] {
+            assert_eq!(spelling.parse::<CompletionKind>().unwrap(), kind);
+            assert_eq!(kind.as_str(), spelling);
+        }
+        assert_eq!(
+            "bogus".parse::<CompletionKind>().unwrap_err(),
+            "invalid completion kind 'bogus' (expected: targets, groups, kinds)"
+        );
+    }
+
+    /// The enum is the wire contract: spellings (JSON/Nu serialization
+    /// and `Display`) and both classifications are pinned exactly.
+    #[test]
+    fn effect_kind_wire_spellings_and_classifications() {
         let expected = [
-            (EffectKind::RemoveDir, "remove_dir", true),
-            (EffectKind::RemoveWorktree, "remove_worktree", true),
-            (EffectKind::UnlinkAlias, "unlink_alias", false),
-            (EffectKind::DetachChild, "detach_child", false),
+            // (kind, spelling, removes_entry, consumes_contents)
+            (EffectKind::RemoveDir, "remove_dir", true, true),
+            (EffectKind::RemoveWorktree, "remove_worktree", true, true),
+            (EffectKind::UnlinkAlias, "unlink_alias", true, false),
+            (EffectKind::DetachChild, "detach_child", false, false),
         ];
         assert_eq!(EffectKind::ALL.len(), expected.len());
-        for (kind, spelling, physical) in expected {
+        for (kind, spelling, removes_entry, consumes) in expected {
             assert_eq!(kind.as_str(), spelling);
             assert_eq!(kind.to_string(), spelling);
-            assert_eq!(kind.is_physical(), physical);
+            assert_eq!(kind.removes_entry(), removes_entry);
+            assert_eq!(kind.consumes_contents(), consumes);
             assert_eq!(
                 serde_json::to_string(&kind).unwrap(),
                 format!("\"{spelling}\"")
             );
             let effect = Effect::new(kind, "/p".to_string());
-            assert_eq!(effect.is_physical(), physical);
+            assert_eq!(effect.kind.removes_entry(), removes_entry);
+            assert_eq!(effect.kind.consumes_contents(), consumes);
             let rendered = serde_json::to_value(&effect).unwrap();
             assert_eq!(rendered["kind"], spelling);
         }
@@ -522,100 +497,12 @@ mod tests {
         }
     }
 
-    /// `ALL` order and spellings are the display/serialization contract
-    /// both front doors iterate; `Display` must agree with `as_str()`.
-    #[test]
-    fn workspace_field_all_spellings_order_and_display_pinned() {
-        assert_eq!(
-            WorkspaceField::ALL,
-            [
-                WorkspaceField::Name,
-                WorkspaceField::Entry,
-                WorkspaceField::Path,
-                WorkspaceField::Group,
-                WorkspaceField::Kind,
-                WorkspaceField::Modified,
-                WorkspaceField::Children,
-                WorkspaceField::ManifestError,
-            ]
-        );
-        let spellings: Vec<&str> = WorkspaceField::ALL.iter().map(|f| f.as_str()).collect();
-        assert_eq!(
-            spellings,
-            [
-                "name",
-                "entry",
-                "path",
-                "group",
-                "kind",
-                "modified",
-                "children",
-                "manifest_error"
-            ]
-        );
-        for field in WorkspaceField::ALL {
-            assert_eq!(field.to_string(), field.as_str());
-        }
-    }
-
-    /// Every variant maps to its own value of the fixture workspace
-    /// (distinguishable per field, so a swapped match arm fails).
-    #[test]
-    fn workspace_field_values_cover_every_variant() {
-        let w = demo_workspace();
-        assert!(matches!(
-            w.field_value(WorkspaceField::Name),
-            FieldValue::Text(ref s) if s == "demo-name"
-        ));
-        assert!(matches!(
-            w.field_value(WorkspaceField::Entry),
-            FieldValue::Text(ref s) if s == "/entry/demo"
-        ));
-        assert!(matches!(
-            w.field_value(WorkspaceField::Path),
-            FieldValue::Text(ref s) if s == "/tmp/demo"
-        ));
-        assert!(matches!(
-            w.field_value(WorkspaceField::Group),
-            FieldValue::Text(ref s) if s == "work"
-        ));
-        assert!(matches!(
-            w.field_value(WorkspaceField::Kind),
-            FieldValue::Text(ref s) if s == "repo"
-        ));
-        assert!(matches!(
-            w.field_value(WorkspaceField::Modified),
-            FieldValue::DateTime(Some(dt)) if dt.0 == time::OffsetDateTime::UNIX_EPOCH
-        ));
-        assert!(matches!(
-            w.field_value(WorkspaceField::Children),
-            FieldValue::Children(Some(ref list)) if list.len() == 1 && list[0].name == "kid"
-        ));
-        assert!(matches!(
-            w.field_value(WorkspaceField::ManifestError),
-            FieldValue::Text(ref s) if s == "bad manifest"
-        ));
-        // Absent optionals render as Nothing, per variant.
-        let bare = Workspace {
-            group: None,
-            manifest_error: None,
-            ..demo_workspace()
-        };
-        assert!(matches!(
-            bare.field_value(WorkspaceField::Group),
-            FieldValue::Nothing
-        ));
-        assert!(matches!(
-            bare.field_value(WorkspaceField::ManifestError),
-            FieldValue::Nothing
-        ));
-    }
-
-    /// The serde JSON key order (struct declaration order) must stay
-    /// in lockstep with `WorkspaceField::ALL` (Nu/CLI iteration order).
+    /// The serde JSON key order (struct declaration order) is the
+    /// contract the CLI field table and the Nushell record rendering
+    /// iterate (each pins this same literal list independently).
     /// Compares positions in the serialized string, not a decoded map.
     #[test]
-    fn workspace_json_key_order_matches_field_all() {
+    fn workspace_json_key_order_pinned() {
         let rendered = serde_json::to_string(&demo_workspace()).unwrap();
         // The Timestamp marker is transparent to JSON: scalar RFC3339.
         assert!(
@@ -623,8 +510,17 @@ mod tests {
             "{rendered}"
         );
         let mut cursor = 0;
-        for field in WorkspaceField::ALL {
-            let needle = format!("\"{}\":", field.as_str());
+        for key in [
+            "name",
+            "entry",
+            "path",
+            "group",
+            "kind",
+            "modified",
+            "children",
+            "manifest_error",
+        ] {
+            let needle = format!("\"{key}\":");
             let at = rendered[cursor..]
                 .find(&needle)
                 .unwrap_or_else(|| panic!("key {needle} missing or out of order in {rendered}"));

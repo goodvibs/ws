@@ -1,12 +1,24 @@
 //! Versioned wire protocol between the Lua adapter and the helper.
 //!
 //! One JSON object in on stdin, one JSON object out on stdout; the
-//! operation is named by argv (see [`StoreOp`]). Protocol version 2:
-//! every response carries `"protocol": 2` (additive — version 1
-//! consumers such as the current Lua adapter ignore unknown fields
-//! and read the same operation fields as always). A request may
-//! carry `"protocol": n`; a helper refuses `n` greater than its own
-//! with category `unsupported_protocol` instead of guessing.
+//! operation is named by argv (see [`StoreOp`]). Protocol version 3:
+//! every response carries `"protocol": 3` (additive — older consumers
+//! ignore unknown fields). A request may carry `"protocol": n`; a
+//! helper refuses `n` greater than its own with category
+//! `unsupported_protocol` instead of guessing.
+//!
+//! Protocol 3 changes coordinator request *requirements* (see
+//! [`PrepareOpenRequest`]): `prepare_open` must bind its live list
+//! to a pre-observation revision, and `settle_create` /
+//! `reconcile_claim` must present the generation they were
+//! authorized under. A protocol-2 helper executes the older,
+//! unsafe coordinator semantics, so capability is negotiated
+//! explicitly: `probe` advertises `capabilities`, and adapters
+//! select the coordinator only at protocol ≥ 3 with the markers
+//! present (older helpers fall back to the legacy per-operation
+//! flow, which reads the revision before listing). The v3 helper
+//! rejects under-specified coordinator requests before any
+//! authorization, so a stale adapter fails closed.
 //!
 //! Compatibility rules:
 //! - Field *names* and status spellings for the seven original
@@ -16,8 +28,8 @@
 //!   access) so installation checks keep working against any helper.
 //! - `probe` is the explicit capability check: side-effect-free, it
 //!   never opens or creates the registry and requires no `HOME`.
-//!   Mixed-version installs probe first (Phase 9/10) instead of
-//!   relying on `token`.
+//!   Mixed-version installs probe first instead of relying on
+//!   `token`.
 //! - Errors exit 1 with one JSON line on stderr:
 //!   `{"category": "...", "message": "..."}` (see [`super::RexError`]).
 
@@ -25,7 +37,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// The protocol version this helper speaks.
-pub const PROTOCOL_VERSION: i64 = 2;
+pub const PROTOCOL_VERSION: i64 = 3;
+
+/// Capability markers advertised by `probe` (protocol ≥ 3): the
+/// coordinator's revision-bound `prepare_open`.
+pub const CAPABILITY_REVISION_BOUND_PREPARE: &str = "revision_bound_prepare";
+/// Capability marker: generation-fenced `settle_create` /
+/// `reconcile_claim`.
+pub const CAPABILITY_GENERATION_SETTLEMENT: &str = "generation_settlement";
 
 /// Store operations accepted on argv, shared with the Lua adapter
 /// (`integrations/rex/ws.lua`). The enum is the single vocabulary:
@@ -243,26 +262,31 @@ pub struct ForgetRequest {
 }
 
 /// Coordinator `prepare_open`: the host supplies the live-session
-/// list it observed from Rex; the coordinator owns the snapshot,
-/// mapping lookup, and claim decisions from there.
+/// list it observed from Rex *and the registry revision it read
+/// before listing*. The coordinator applies the list only at that
+/// exact revision — a moved revision means the observation is
+/// stale and the host must re-list (`Retry`), never silently
+/// re-applied against newer state.
 #[derive(Debug, Clone, Deserialize)]
 pub struct PrepareOpenRequest {
     pub server: String,
     #[serde(default)]
     pub lineage: Option<String>,
     pub path: String,
+    pub revision: i64,
     pub live: Value,
 }
 
 /// Coordinator `settle_create`: a creation the host confirms
-/// (a returned session ID) settles against its reservation token.
+/// (a returned session ID) settles against its reservation token
+/// under the generation the creation was authorized in.
 #[derive(Debug, Clone, Deserialize)]
 pub struct SettleCreateRequest {
     pub server: String,
     pub path: String,
     pub session_id: String,
-    #[serde(default)]
-    pub token: Option<String>,
+    pub token: String,
+    pub generation: i64,
 }
 
 /// The conclusive verdicts a host may reconcile a claim against.
@@ -297,6 +321,7 @@ pub struct ReconcileClaimRequest {
     pub server: String,
     pub path: String,
     pub token: String,
+    pub generation: i64,
     pub verdict: String,
 }
 
@@ -315,6 +340,10 @@ pub struct ProbeResponse {
     pub status: StoreStatus,
     /// Operation spellings this helper accepts on argv.
     pub operations: Vec<&'static str>,
+    /// Coordinator contract markers (protocol ≥ 3). An adapter must
+    /// require the markers it relies on — operation presence alone
+    /// does not distinguish contract versions.
+    pub capabilities: Vec<&'static str>,
 }
 
 /// The capability probe answer. Constructed without touching the
@@ -324,6 +353,10 @@ pub fn probe_response() -> ProbeResponse {
         protocol: PROTOCOL_VERSION,
         status: StoreStatus::Ok,
         operations: StoreOp::ALL.iter().map(|op| op.as_str()).collect(),
+        capabilities: vec![
+            CAPABILITY_REVISION_BOUND_PREPARE,
+            CAPABILITY_GENERATION_SETTLEMENT,
+        ],
     }
 }
 
@@ -418,6 +451,10 @@ pub struct PrepareOpenResponse {
     pub status: PrepareStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub revision: Option<i64>,
+    /// Authorization generation for `create` outcomes: the host
+    /// must present it to `settle_create`/`reconcile_claim`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub generation: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -434,6 +471,7 @@ impl PrepareOpenResponse {
             protocol: PROTOCOL_VERSION,
             status,
             revision: None,
+            generation: None,
             session_id: None,
             label: None,
             token: None,

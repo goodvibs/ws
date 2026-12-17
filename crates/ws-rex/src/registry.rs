@@ -32,11 +32,25 @@ use std::sync::Arc;
 
 const ADAPTER: &str = "rex";
 
+/// SQL fragment (params `:generation`, `:adapter`, `:server`): true
+/// when the generation exists, belongs to this server, and has not
+/// been superseded by a newer generation carrying the same lineage.
+/// Folded into authorized writes so the fence check and the write
+/// are one statement.
+const GENERATION_FENCE: &str = "EXISTS (
+    SELECT 1 FROM scopes g
+    WHERE g.generation=:generation AND g.adapter=:adapter AND g.server=:server
+    AND NOT EXISTS (
+        SELECT 1 FROM scopes newer
+        WHERE newer.adapter=:adapter AND newer.lineage IS NOT NULL
+          AND newer.lineage=g.lineage AND newer.generation>g.generation))";
+
 /// The storage schema version this build can open. Protocol version
-/// ([`crate::protocol::PROTOCOL_VERSION`]) is independent: protocol 2
-/// uses storage schema 1 unchanged, so existing registries open
-/// as-is; a newer storage schema refuses explicitly instead of
-/// being half-read.
+/// ([`crate::protocol::PROTOCOL_VERSION`]) is independent: protocol 3
+/// uses storage schema 1 unchanged (generation fencing needs no new
+/// columns — claims/mappings stay keyed by server), so existing
+/// registries open as-is; a newer storage schema refuses explicitly
+/// instead of being half-read.
 const SUPPORTED_SCHEMA_VERSION: i64 = 1;
 
 /// Seconds a claim stays in the `wait` freshness window. At or past
@@ -248,6 +262,27 @@ impl Registry {
         if server.is_empty() {
             return Err(RexError::invalid_request("server must be nonempty"));
         }
+        // Read-mostly guard: only write when the scope row is absent,
+        // so routine operations never take a writer lock (or stall
+        // behind a reader at commit) merely to re-assert existence.
+        // The INSERT keeps ON CONFLICT DO NOTHING for the race where
+        // two first-time scopes appear concurrently.
+        let exists: bool = self.run_sql(|| {
+            self.conn
+                .query_row(
+                    "SELECT 1 FROM scopes WHERE adapter=:adapter AND server=:server",
+                    named_params! {":adapter": ADAPTER, ":server": server},
+                    |r| r.get::<_, i64>(0),
+                )
+                .map(|_| true)
+                .or_else(|e| match e {
+                    rusqlite::Error::QueryReturnedNoRows => Ok(false),
+                    other => Err(RexError::from(other)),
+                })
+        })?;
+        if exists {
+            return Ok(());
+        }
         self.run_sql(|| {
             self.conn
                 .execute(
@@ -263,6 +298,14 @@ impl Registry {
     /// first time one is presented (lineage assignment never
     /// advances the revision).
     pub fn revision(&self, server: &str, lineage: Option<&str>) -> RexResult<i64> {
+        Ok(self.scope_info(server, lineage)?.1)
+    }
+
+    /// `(generation, revision)` for `server`'s current scope row,
+    /// backfilling lineage exactly like [`Registry::revision`].
+    /// The generation identifies this server-instance scope: a
+    /// restart (new instance id, same lineage) mints a new one.
+    pub fn scope_info(&self, server: &str, lineage: Option<&str>) -> RexResult<(i64, i64)> {
         self.scoped(server)?;
         if let Some(lineage) = lineage.filter(|s| !s.is_empty()) {
             self.run_sql(|| {
@@ -278,10 +321,29 @@ impl Registry {
         self.run_sql(|| {
             self.conn
                 .query_row(
-                    "SELECT rev FROM scopes WHERE adapter=:adapter AND server=:server",
+                    "SELECT generation,rev FROM scopes WHERE adapter=:adapter AND server=:server",
                     named_params! {":adapter": ADAPTER, ":server": server},
-                    |r| r.get(0),
+                    |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
                 )
+                .map_err(RexError::from)
+        })
+    }
+
+    /// Generation fence predicate (SQL fragment, params `:generation`,
+    /// `:adapter`, `:server`): the generation exists, belongs to this
+    /// server, and is not superseded by a newer generation carrying
+    /// the same lineage. A settle/reconcile authorized under an
+    /// older generation (the server instance restarted mid-flight)
+    /// is fenced off — its claim and mapping writes must not land.
+    fn generation_current(&self, generation: i64, server: &str) -> RexResult<bool> {
+        self.run_sql(|| {
+            self.conn
+                .query_row(
+                    &format!("SELECT {GENERATION_FENCE}"),
+                    named_params! {":generation": generation, ":adapter": ADAPTER, ":server": server},
+                    |r| r.get::<_, i64>(0),
+                )
+                .map(|v| v != 0)
                 .map_err(RexError::from)
         })
     }
@@ -393,6 +455,11 @@ impl Registry {
         self.scoped(server)?;
         let token = crate::new_token();
         let now = self.clock.now_unix();
+        // Completion-checked write: `execute` steps to SQLITE_DONE,
+        // so a commit failure (e.g. a reader blocking the EXCLUSIVE
+        // upgrade) surfaces as an error instead of a phantom token.
+        // A RETURNING row consumed lazily would report success
+        // before the commit outcome is known.
         let claimed: Option<String> = self.run_sql(|| -> RexResult<Option<String>> {
             let mut stmt = self
                 .conn
@@ -400,16 +467,13 @@ impl Registry {
                     "INSERT INTO claims SELECT :adapter,:server,:path,:token,:now
                 WHERE (SELECT rev FROM scopes WHERE adapter=:adapter AND server=:server)=:rev
                 AND NOT EXISTS (SELECT 1 FROM mappings WHERE adapter=:adapter AND server=:server AND path=:path)
-                ON CONFLICT DO NOTHING RETURNING token",
+                ON CONFLICT DO NOTHING",
                 )
                 .map_err(RexError::from)?;
-            let mut rows = stmt
-                .query(named_params! {":adapter": ADAPTER, ":server": server, ":path": path, ":rev": rev, ":token": token, ":now": now})
+            let changed = stmt
+                .execute(named_params! {":adapter": ADAPTER, ":server": server, ":path": path, ":rev": rev, ":token": token, ":now": now})
                 .map_err(RexError::from)?;
-            match rows.next().map_err(RexError::from)? {
-                Some(row) => row.get::<_, String>(0).map(Some).map_err(RexError::from),
-                None => Ok(None),
-            }
+            Ok((changed > 0).then(|| token.clone()))
         })?;
         if claimed.is_some() {
             return Ok(ReserveOutcome::Create { token });
@@ -473,16 +537,100 @@ impl Registry {
                 OR EXISTS (SELECT 1 FROM mappings WHERE adapter=:adapter AND server=:server
                     AND path=:path AND session_id=:sid AND finished_token=:token)
                 ON CONFLICT(adapter,server,session_id) DO UPDATE SET path=excluded.path,finished_token=excluded.finished_token
-                    WHERE mappings.path IS NULL OR mappings.path=excluded.path
-                RETURNING session_id",
+                    WHERE mappings.path IS NULL OR mappings.path=excluded.path",
                 )
                 .map_err(RexError::from)?;
-            let mut rows = stmt
-                .query(named_params! {":adapter": ADAPTER, ":server": server, ":path": path, ":sid": sid, ":token": token})
+            // execute() runs to completion (commit included); the
+            // change count carries the same inserted/updated signal
+            // the RETURNING row used to.
+            let changed = stmt
+                .execute(named_params! {":adapter": ADAPTER, ":server": server, ":path": path, ":sid": sid, ":token": token})
                 .map_err(RexError::from)?;
-            Ok(rows.next().map_err(RexError::from)?.is_some())
+            Ok(changed > 0)
         })?;
         if !inserted {
+            return Err(RexError::conflict(
+                "reservation token mismatch or session already mapped to a different path",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Settlement under a coordinator authorization: `generation`
+    /// must still be current for `server` (see
+    /// [`Registry::generation_current`]), the claim token must
+    /// match, and an identical replay (this session already mapped
+    /// under this token) is a no-op success that writes nothing.
+    /// A superseded generation is a conflict. The fence is checked
+    /// in Rust first (clean error) and folded into the INSERT's
+    /// WHERE clause (atomic with the write).
+    pub fn record_authorized(
+        &self,
+        generation: i64,
+        server: &str,
+        path: &str,
+        sid: &str,
+        token: &str,
+    ) -> RexResult<()> {
+        if sid.is_empty() {
+            return Err(RexError::invalid_request("empty session ID"));
+        }
+        let path = absolute(path)?;
+        self.scoped(server)?;
+        if !self.generation_current(generation, server)? {
+            return Err(RexError::conflict(
+                "stale generation: settlement authorization superseded by a newer server instance",
+            ));
+        }
+        // Identical replay (ack-loss settle repeated): already recorded.
+        let existing = self.run_sql(|| {
+            self.conn
+                .query_row(
+                    "SELECT path, finished_token FROM mappings
+                     WHERE adapter=:adapter AND server=:server AND session_id=:sid",
+                    named_params! {":adapter": ADAPTER, ":server": server, ":sid": sid},
+                    |r| {
+                        Ok((
+                            r.get::<_, Option<String>>(0)?,
+                            r.get::<_, Option<String>>(1)?,
+                        ))
+                    },
+                )
+                .map(Some)
+                .or_else(|e| match e {
+                    rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                    other => Err(RexError::from(other)),
+                })
+        })?;
+        if let Some((existing_path, finished)) = existing {
+            if existing_path.as_deref() == Some(path.as_str()) && finished.as_deref() == Some(token)
+            {
+                return Ok(());
+            }
+        }
+        let inserted: bool = self.run_sql(|| -> RexResult<bool> {
+            let mut stmt = self
+                .conn
+                .prepare(&format!(
+                    "INSERT INTO mappings (adapter,server,session_id,path,finished_token)
+                SELECT :adapter,:server,:sid,:path,:token
+                WHERE {GENERATION_FENCE}
+                  AND (EXISTS (
+                    SELECT 1 FROM claims WHERE adapter=:adapter AND server=:server AND path=:path AND token=:token)
+                OR EXISTS (SELECT 1 FROM mappings WHERE adapter=:adapter AND server=:server
+                    AND path=:path AND session_id=:sid AND finished_token=:token))
+                ON CONFLICT(adapter,server,session_id) DO UPDATE SET path=excluded.path,finished_token=excluded.finished_token
+                    WHERE mappings.path IS NULL OR mappings.path=excluded.path",
+                ))
+                .map_err(RexError::from)?;
+            let changed = stmt
+                .execute(named_params! {":adapter": ADAPTER, ":server": server, ":path": path, ":sid": sid, ":token": token, ":generation": generation})
+                .map_err(RexError::from)?;
+            Ok(changed > 0)
+        })?;
+        if !inserted {
+            // The fence check above passed, so this is the token /
+            // path mismatch refusal (or the fence closed mid-flight).
             return Err(RexError::conflict(
                 "reservation token mismatch or session already mapped to a different path",
             ));
@@ -500,13 +648,41 @@ impl Registry {
             let mut stmt = self
                 .conn
                 .prepare(
-                    "DELETE FROM claims WHERE adapter=:adapter AND server=:server AND path=:path AND token=:token RETURNING token",
+                    "DELETE FROM claims WHERE adapter=:adapter AND server=:server AND path=:path AND token=:token",
                 )
                 .map_err(RexError::from)?;
-            let mut rows = stmt
-                .query(named_params! {":adapter": ADAPTER, ":server": server, ":path": path, ":token": token})
+            let changed = stmt
+                .execute(named_params! {":adapter": ADAPTER, ":server": server, ":path": path, ":token": token})
                 .map_err(RexError::from)?;
-            Ok(rows.next().map_err(RexError::from)?.is_some())
+            Ok(changed > 0)
+        })
+    }
+
+    /// Release a claim under a coordinator authorization: the
+    /// generation fence is folded into the DELETE, so a superseded
+    /// generation releases nothing (reported as `false`, like a
+    /// token mismatch).
+    pub fn release_in_generation(
+        &self,
+        generation: i64,
+        server: &str,
+        path: &str,
+        token: &str,
+    ) -> RexResult<bool> {
+        let path = absolute(path)?;
+        self.scoped(server)?;
+        self.run_sql(|| -> RexResult<bool> {
+            let mut stmt = self
+                .conn
+                .prepare(&format!(
+                    "DELETE FROM claims WHERE adapter=:adapter AND server=:server AND path=:path AND token=:token
+                     AND {GENERATION_FENCE}",
+                ))
+                .map_err(RexError::from)?;
+            let changed = stmt
+                .execute(named_params! {":adapter": ADAPTER, ":server": server, ":path": path, ":token": token, ":generation": generation})
+                .map_err(RexError::from)?;
+            Ok(changed > 0)
         })
     }
 
@@ -520,18 +696,18 @@ impl Registry {
             let mut stmt = self
                 .conn
                 .prepare(
-                    "UPDATE mappings SET path=NULL,finished_token=NULL WHERE adapter=:adapter AND server=:server AND path=:path AND session_id=:sid RETURNING session_id",
+                    "UPDATE mappings SET path=NULL,finished_token=NULL WHERE adapter=:adapter AND server=:server AND path=:path AND session_id=:sid",
                 )
                 .map_err(RexError::from)?;
-            let mut rows = stmt
-                .query(named_params! {":adapter": ADAPTER, ":server": server, ":path": path, ":sid": sid})
+            let changed = stmt
+                .execute(named_params! {":adapter": ADAPTER, ":server": server, ":path": path, ":sid": sid})
                 .map_err(RexError::from)?;
-            Ok(rows.next().map_err(RexError::from)?.is_some())
+            Ok(changed > 0)
         })
     }
 }
 
-fn absolute(path: &str) -> RexResult<String> {
+pub(crate) fn absolute(path: &str) -> RexResult<String> {
     if !path.starts_with('/') {
         return Err(RexError::invalid_request(
             "expected an absolute workspace path",
@@ -594,6 +770,71 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("registry.sqlite3");
         (Registry::open_with_clock(&path, clock).unwrap(), path)
+    }
+
+    /// A reader holding a SHARED lock (rollback-journal mode) lets a
+    /// writer step its INSERT but blocks the commit (which needs
+    /// EXCLUSIVE). Reserve/record must surface that failure — a
+    /// RETURNING row consumed before completion would falsely
+    /// report a durable claim/mapping.
+    #[test]
+    fn writes_surface_commit_contention() {
+        let (reg, path) = temp_registry(Arc::new(FixedClock(1000)));
+        // Zero busy timeout: contention must surface immediately per
+        // attempt (run_sql's 50 retries then bound the test at ~2s
+        // instead of amplifying the default 5s busy timeout).
+        reg.conn.busy_timeout(std::time::Duration::ZERO).unwrap();
+        let rev = reg.revision("srv", None).unwrap();
+
+        let hold_reader = |reg_path: &PathBuf| {
+            let reader = Connection::open(reg_path).unwrap();
+            reader.execute_batch("BEGIN").unwrap();
+            let _: i64 = reader
+                .query_row(
+                    "SELECT rev FROM scopes WHERE adapter=:adapter AND server='srv'",
+                    named_params! {":adapter": ADAPTER},
+                    |r| r.get(0),
+                )
+                .unwrap();
+            reader
+        };
+
+        let reader = hold_reader(&path);
+        let blocked = reg.reserve("srv", "/ws/a", rev);
+        assert!(
+            blocked.is_err(),
+            "reserve reported success under commit contention: {blocked:?}"
+        );
+        reader.execute_batch("ROLLBACK").unwrap();
+        let check = Connection::open(&path).unwrap();
+        let claims: i64 = check
+            .query_row("SELECT COUNT(*) FROM claims", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(claims, 0, "blocked reserve persisted a claim");
+
+        let rev = reg.revision("srv", None).unwrap();
+        let ReserveOutcome::Create { token } = reg.reserve("srv", "/ws/a", rev).unwrap() else {
+            panic!("expected create after reader released");
+        };
+
+        let reader = hold_reader(&path);
+        let blocked_record = reg.record("srv", "/ws/a", "s1", Some(&token));
+        assert!(
+            blocked_record.is_err(),
+            "record reported success under commit contention: {blocked_record:?}"
+        );
+        reader.execute_batch("ROLLBACK").unwrap();
+        let mappings: i64 = check
+            .query_row(
+                "SELECT COUNT(*) FROM mappings WHERE path='/ws/a'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(mappings, 0, "blocked record persisted a mapping");
+
+        reg.record("srv", "/ws/a", "s1", Some(&token)).unwrap();
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]

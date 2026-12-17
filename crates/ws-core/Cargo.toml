@@ -7,16 +7,13 @@ description = "Shared domain core for the ws workspace manager"
 
 [dependencies]
 serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
 toml_edit = "0.22"
 libc = "0.2"
 globset = "0.4"
 time = { version = "0.3", features = ["formatting"] }
-# Trait-only dependency: core owns the strict `FromText` spellings
-# for its types (orphan rule). No parsing, hosting, or dispatch here.
-nu-bridge = { path = "../nu-bridge", default-features = false }
 
 [dev-dependencies]
+serde_json = "1.0"
 tempfile = "3"
 
 [lints]

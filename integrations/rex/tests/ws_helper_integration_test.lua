@@ -4,9 +4,10 @@
 -- Unlike ws_client_test.lua (which fakes the helper protocol in-process),
 -- this script forwards every store call to the actual helper binary over
 -- real JSON stdin/stdout with a temporary SQLite registry. It drives the
--- public open flow end to end: revision snapshot, reserve, session.create
--- (including ack-loss replay with the same idempotency key), record, and
--- selection of the existing mapping on a second open.
+-- public open flow end to end: coordinator probe, revision-bound
+-- prepare_open, session.create (including ack-loss replay with the same
+-- idempotency key and a committed-but-unacked creation), generation-bound
+-- settle_create, and selection of the existing mapping on a second open.
 --
 -- Usage: lua ws_helper_integration_test.lua <helper-bin> <state-home> <home> [ws.lua]
 -- Run via the ws-rex Rust integration test, or manually from the repo root
@@ -253,10 +254,13 @@ local scenario = {
   server_id = "srv-real-1",
   next_session = "s-real-1",
   fail_first_create = false,
+  commit_first_create = false,
 }
 
 local live = {}
 local create_keys = {}
+-- Server-side idempotency dedup: key -> committed session_id.
+local created_by_key = {}
 -- Every helper operation invoked across all scenarios, cumulative:
 -- the final checks assert the coordinator path (probe/prepare_open/
 -- settle_create) drove the opens, not the legacy reserve/record ops.
@@ -269,12 +273,14 @@ local function ops_seen(op)
   return false
 end
 
-local function reset_scenario(server_id, next_session, fail_first)
+local function reset_scenario(server_id, next_session, fail_first, commit_first)
   scenario.server_id = server_id
   scenario.next_session = next_session
   scenario.fail_first_create = fail_first
+  scenario.commit_first_create = commit_first or false
   live = {}
   create_keys = {}
+  created_by_key = {}
 end
 
 local rex = {}
@@ -307,6 +313,19 @@ function rex.call(method, args)
     if scenario.fail_first_create and #create_keys == 1 then
       error("connection lost", 0)
     end
+    if scenario.commit_first_create and #create_keys == 1 then
+      -- The server committed the creation but the ack was lost:
+      -- record the dedup entry, then fail the call.
+      created_by_key[args.idempotency_key] = scenario.next_session
+      table.insert(live, { session_id = scenario.next_session, label = "ws" })
+      error("ack lost after commit", 0)
+    end
+    if created_by_key[args.idempotency_key] ~= nil then
+      -- Idempotent replay: return the earlier creation, create nothing.
+      return { session_id = created_by_key[args.idempotency_key],
+        initial_windows = { { window_id = "w1" } } }
+    end
+    created_by_key[args.idempotency_key] = scenario.next_session
     table.insert(live, { session_id = scenario.next_session, label = "ws" })
     return { session_id = scenario.next_session, initial_windows = { { window_id = "w1" } } }
   end
@@ -367,6 +386,23 @@ local ok4, opened4 = pcall(M.open, nil, "/ws2", {}, OPTS)
 check(ok4 and opened4.existing == true and opened4.session_id == "s-real-2",
   "real helper: replayed creation is recorded and selectable")
 check(#create_keys == 2, "real helper: no further creates after replay settles")
+
+-- Scenario 3: server committed the create but the ack was lost; the
+-- same-key replay returns the committed session (idempotent dedup),
+-- which then settles and selects like any confirmed creation. -------
+
+reset_scenario("srv-real-3", "s-real-3", false, true)
+local ok5, opened5 = pcall(M.open, nil, "/ws3", {}, OPTS)
+check(ok5 and opened5.session_id == "s-real-3" and opened5.existing == false,
+  "real helper: committed-but-unacked create settles via idempotent replay")
+check(#create_keys == 2 and create_keys[1] == create_keys[2] and create_keys[1] ~= nil,
+  "real helper: replay reuses the committed creation key")
+check(#live == 1, "real helper: committed creation exists exactly once")
+
+local ok6, opened6 = pcall(M.open, nil, "/ws3", {}, OPTS)
+check(ok6 and opened6.existing == true and opened6.session_id == "s-real-3",
+  "real helper: settled committed creation is selectable")
+check(#create_keys == 2, "real helper: no further creates after committed settlement")
 
 -- The probe succeeded against the real helper, so every open above
 -- ran through the Rust coordinator rather than the legacy fallback.

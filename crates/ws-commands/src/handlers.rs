@@ -15,8 +15,8 @@ use crate::Outcome;
 use ws_core::context::Context;
 use ws_core::error::WsResult;
 use ws_core::requests::{
-    ChildAddRequest, ChildRmRequest, CompleteRequest, CreateRequest, DoctorRequest, InfoRequest,
-    ListRequest, PathRequest, RmRequest, StatusRequest, WorktreeAddRequest, WorktreeRmRequest,
+    ChildAddRequest, ChildRmRequest, CompleteRequest, CreateRequest, ListRequest, RmRequest,
+    TargetRequest, WorktreeAddRequest, WorktreeDest, WorktreeRmRequest,
 };
 
 pub fn list_workspaces(ctx: &Context, args: &ListArgs) -> WsResult<Outcome> {
@@ -24,7 +24,7 @@ pub fn list_workspaces(ctx: &Context, args: &ListArgs) -> WsResult<Outcome> {
         ctx,
         &ListRequest {
             group: args.group.clone(),
-            kind: args.kind,
+            kind: args.kind.map(|k| k.0),
         },
     )?))
 }
@@ -32,14 +32,14 @@ pub fn list_workspaces(ctx: &Context, args: &ListArgs) -> WsResult<Outcome> {
 pub fn info(ctx: &Context, args: &InfoArgs) -> WsResult<Outcome> {
     Ok(Outcome::Workspace(ws_core::ops::info(
         ctx,
-        &InfoRequest {
+        &TargetRequest {
             target: args.target.clone(),
         },
     )?))
 }
 
 pub fn resolve_path(ctx: &Context, args: &PathArgs) -> WsResult<Outcome> {
-    let request = PathRequest {
+    let request = TargetRequest {
         target: args.target.clone(),
     };
     // The transport `lenient` flag selects a differently-named core
@@ -95,8 +95,11 @@ pub fn worktree_add(ctx: &Context, args: &WorktreeAddArgs) -> WsResult<Outcome> 
             branch: args.branch.clone(),
             repo: args.repo.clone(),
             base: args.base.clone(),
-            dest: args.dest.clone(),
-            parent: args.parent.clone(),
+            dest: match (&args.dest, &args.parent) {
+                (Some(d), _) => WorktreeDest::Path(d.clone()),
+                (_, Some(p)) => WorktreeDest::Parent(p.clone()),
+                _ => WorktreeDest::Default,
+            },
         },
     )?))
 }
@@ -127,22 +130,19 @@ pub fn remove_workspace(ctx: &Context, args: &RmArgs) -> WsResult<Outcome> {
 pub fn workspace_status(ctx: &Context, args: &StatusArgs) -> WsResult<Outcome> {
     Ok(Outcome::Statuses(ws_core::ops::workspace_status(
         ctx,
-        &StatusRequest {
+        &TargetRequest {
             target: args.target.clone(),
         },
     )?))
 }
 
 pub fn doctor(ctx: &Context, _args: &DoctorArgs) -> WsResult<Outcome> {
-    Ok(Outcome::Checks(ws_core::ops::doctor(
-        ctx,
-        &DoctorRequest {},
-    )?))
+    Ok(Outcome::Checks(ws_core::ops::doctor(ctx)?))
 }
 
 pub fn complete(ctx: &Context, args: &CompleteArgs) -> WsResult<Outcome> {
     Ok(Outcome::Completions(ws_core::ops::complete(
         ctx,
-        &CompleteRequest { kind: args.kind },
+        &CompleteRequest { kind: args.kind.0 },
     )?))
 }

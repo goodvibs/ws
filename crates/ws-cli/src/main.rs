@@ -195,9 +195,12 @@ fn run() -> CliResult<i32> {
     if node.path[0] == "rex" {
         return rex_run(&ctx, node, res.rest, json_requested);
     }
-    let name = node.spec.cli_name;
-    let Some(entry) = ws_commands::args::DISPATCH.iter().find(|d| d.name == name) else {
-        let hint = match ws_commands::command_spec::suggest_command(name) {
+    // Descriptor-owned dispatch: the leaf carries its handler
+    // structurally. Only custom leaves (`rex *`, handled above)
+    // lack one; reaching this with none is an internal mismatch.
+    let Some(run) = node.handler else {
+        let name = node.display_name();
+        let hint = match ws_commands::command_spec::suggest_command(&name) {
             Some(s) => format!("did you mean '{s}'? Run 'ws help' for usage."),
             None => "Run 'ws help' for usage.".to_string(),
         };
@@ -223,7 +226,7 @@ fn run() -> CliResult<i32> {
             return Ok(0);
         }
     }
-    let outcome = map_err!((entry.run)(&ctx, &p));
+    let outcome = map_err!(run(&ctx, &p));
     render(&outcome, p.has("json"));
     Ok(0)
 }
@@ -309,6 +312,7 @@ fn rex_run(
             store_ok,
             artifact,
             helper_protocol,
+            helper_coordinator,
         } => {
             if json {
                 print_json(&serde_json::json!({
@@ -327,8 +331,10 @@ fn rex_run(
                         "template_sha256": artifact.template_sha256,
                         "intact": artifact.intact,
                         "current": artifact.current,
+                        "classification": artifact.classification.as_str(),
                     },
                     "helper_protocol": helper_protocol,
+                    "helper_coordinator": helper_coordinator,
                 }));
             } else {
                 println!("{}", format::rex(&outcome));

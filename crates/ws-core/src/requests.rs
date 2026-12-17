@@ -14,18 +14,15 @@ pub struct ListRequest {
     pub kind: Option<Kind>,
 }
 
-#[derive(Debug, Clone, PartialEq, Default)]
-pub struct InfoRequest {
-    pub target: Option<String>,
-}
-
-/// Path resolution inputs. The interactive `pick` flag and the
-/// absent-workspace (`lenient`) mode are adapter-owned surface
-/// choices, deliberately absent here: adapters pick between the
-/// strict [`crate::ops::resolve_path`] and the explicitly named
+/// The shared single-target input of `info`, `path`, and `status`
+/// (and absent-identity resolution): one optional target spelling,
+/// defaulting to the caller cwd at resolution time. Transport-only
+/// surface choices (the interactive `pick` flag, the absent-workspace
+/// `lenient` mode) are deliberately absent: adapters pick between
+/// the strict [`crate::ops::resolve_path`] and the explicitly named
 /// [`crate::ops::resolve_absent_workspace_identity`] operations.
 #[derive(Debug, Clone, PartialEq, Default)]
-pub struct PathRequest {
+pub struct TargetRequest {
     pub target: Option<String>,
 }
 
@@ -52,13 +49,27 @@ pub struct ChildRmRequest {
     pub dry_run: bool,
 }
 
+/// Where `worktree add` places the new worktree. The transport
+/// `--dest`/`--parent` flags are mutually exclusive at parse time;
+/// the domain sees one closed choice, never two booleans-as-options.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum WorktreeDest {
+    /// Sibling of the source checkout, named `<main><sep><slug>`.
+    #[default]
+    Default,
+    /// Explicit destination directory (`--dest`).
+    Path(String),
+    /// Inside the named parent workspace, registered owned
+    /// (`--parent`).
+    Parent(String),
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct WorktreeAddRequest {
     pub branch: String,
     pub repo: Option<String>,
     pub base: Option<String>,
-    pub dest: Option<String>,
-    pub parent: Option<String>,
+    pub dest: WorktreeDest,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -75,14 +86,6 @@ pub struct RmRequest {
     pub force: bool,
     pub dry_run: bool,
 }
-
-#[derive(Debug, Clone, PartialEq, Default)]
-pub struct StatusRequest {
-    pub target: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Default)]
-pub struct DoctorRequest {}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct CompleteRequest {

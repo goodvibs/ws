@@ -54,15 +54,18 @@ pub fn writer_lock(ctx: &Context) -> WsResult<FileLock> {
 }
 
 /// A held manifest lock, bound to the exact manifest path it
-/// protects. The guard is the only proof of manifest authority a
-/// mutation may act on, and it names the file it covers — a guard
-/// minted for one manifest cannot be passed off as another's.
-pub struct ManifestGuard {
+/// protects and borrowing the [`WriterGuard`] it was minted under.
+/// The guard is the only proof of manifest authority a mutation may
+/// act on, and it names the file it covers — a guard minted for one
+/// manifest cannot be passed off as another's, and it cannot outlive
+/// (or be detached from) the writer authority it nests inside.
+pub struct ManifestGuard<'a> {
+    _writer: &'a WriterGuard,
     _lock: FileLock,
     manifest_path: std::path::PathBuf,
 }
 
-impl ManifestGuard {
+impl ManifestGuard<'_> {
     /// The exact manifest path this guard protects.
     pub fn manifest_path(&self) -> &Path {
         &self.manifest_path
@@ -86,11 +89,21 @@ fn manifest_lock_file(ctx: &Context, manifest_path: &Path) -> WsResult<FileLock>
 /// repeated path. Lock files live in the state directory, never in
 /// the repo; each name is a hash of the manifest path so distinct
 /// manifests never contend.
-pub(crate) fn manifest_locks(
+pub(crate) fn manifest_locks<'a>(
     ctx: &Context,
-    _guard: &WriterGuard,
+    guard: &'a WriterGuard,
     manifest_paths: &[&Path],
-) -> WsResult<Vec<ManifestGuard>> {
+) -> WsResult<Vec<ManifestGuard<'a>>> {
+    // The writer guard must belong to this context's lock namespace:
+    // a guard acquired against another state directory proves
+    // nothing here, however it was obtained.
+    let expected = ctx.state_dir().join("writer.lock");
+    if guard.lock_path != expected {
+        return Err(WsError::ownership(format!(
+            "writer guard belongs to a different state directory ({}); refusing manifest lock",
+            guard.lock_path.display()
+        )));
+    }
     let mut sorted: Vec<PathBuf> = manifest_paths.iter().map(|p| p.to_path_buf()).collect();
     sorted.sort();
     sorted.dedup();
@@ -98,6 +111,7 @@ pub(crate) fn manifest_locks(
     for path in sorted {
         let lock = manifest_lock_file(ctx, &path)?;
         out.push(ManifestGuard {
+            _writer: guard,
             _lock: lock,
             manifest_path: path,
         });
@@ -111,12 +125,17 @@ pub(crate) fn manifest_locks(
 /// encoded by this token, not by convention.
 pub struct WriterGuard {
     _lock: FileLock,
+    /// The lock file this guard holds, naming its lock namespace so
+    /// [`manifest_locks`] can reject guards minted elsewhere.
+    lock_path: std::path::PathBuf,
 }
 
 /// Acquire the writer lock as a [`WriterGuard`].
 pub fn acquire_writer(ctx: &Context) -> WsResult<WriterGuard> {
+    let lock_path = ctx.state_dir().join("writer.lock");
     Ok(WriterGuard {
-        _lock: writer_lock(ctx)?,
+        _lock: FileLock::acquire(&lock_path)?,
+        lock_path,
     })
 }
 
@@ -177,6 +196,32 @@ mod tests {
         drop(guards);
         drop(guard);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn manifest_locks_reject_a_guard_from_another_namespace() {
+        let (ctx_a, dir_a) = ctx_for("ns-a");
+        let (ctx_b, dir_b) = ctx_for("ns-b");
+        let guard_a = acquire_writer(&ctx_a).unwrap();
+        let manifest = dir_b.join("ws").join(".ws.toml");
+        // A writer guard minted under ctx_a's state directory proves
+        // no authority over ctx_b's manifests.
+        let err = match manifest_locks(&ctx_b, &guard_a, &[&manifest]) {
+            Ok(_) => panic!("cross-namespace manifest locks must fail"),
+            Err(e) => e,
+        };
+        assert_eq!(err.code.as_str(), "ownership");
+        assert!(
+            err.message.contains("different state directory"),
+            "{}",
+            err.message
+        );
+        // The matching guard works.
+        let guard_b = acquire_writer(&ctx_b).unwrap();
+        let guards = manifest_locks(&ctx_b, &guard_b, &[&manifest]).unwrap();
+        assert_eq!(guards.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
     }
 
     #[test]

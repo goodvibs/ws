@@ -135,9 +135,7 @@ impl Discovery {
         let entries = out
             .into_iter()
             .map(|entry| {
-                let canonical = std::fs::canonicalize(&entry.entry)
-                    .ok()
-                    .map(paths::CanonicalPath::new);
+                let canonical = paths::canonicalized(&entry.entry).ok();
                 DiscoveredEntry { entry, canonical }
             })
             .collect();
@@ -232,10 +230,10 @@ fn selection(
     display: &str,
 ) -> WsResult<SelectedTarget> {
     let entry = paths::normalize_lexical(&candidate_lexical);
-    let canonical = std::fs::canonicalize(&entry).ok();
+    let canonical = paths::canonicalized(&entry).ok();
     if had_parent_ref {
         if let Some(c) = &canonical {
-            if *c != entry {
+            if c.as_path() != entry {
                 return Err(WsError::invalid_path(format!(
                     "ambiguous path through a symlink and '..': {display}; use a direct path"
                 )));
@@ -243,7 +241,10 @@ fn selection(
         }
     }
     let is_final_link = paths::is_symlink_entry(&entry);
-    let is_dir = canonical.as_ref().map(|c| c.is_dir()).unwrap_or(false);
+    let is_dir = canonical
+        .as_ref()
+        .map(|c| c.as_path().is_dir())
+        .unwrap_or(false);
     let dangling_ok = allow_dangling && is_final_link && canonical.is_none();
     if !is_dir && !dangling_ok {
         let _ = candidate_raw;
@@ -255,11 +256,7 @@ fn selection(
     let group = group_hint.or_else(|| infer_group(&entry, cfg));
     Ok(SelectedTarget {
         entry: paths::EntryPath::new(entry),
-        canonical: if is_dir {
-            canonical.map(paths::CanonicalPath::new)
-        } else {
-            None
-        },
+        canonical: if is_dir { canonical } else { None },
         is_final_link,
         name,
         group,
