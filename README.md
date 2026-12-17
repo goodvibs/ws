@@ -117,15 +117,16 @@ The mechanical regions of `nu/ws/mod.nu` and `integrations/rex/ws.lua` are gener
 
 ## Verification
 
+Requires Rust via cargo/rustup (including the `rustfmt` and `Clippy` components), Git, Lua (`lua`; LuaJIT optional), Nushell 0.117.0, and `brew install just stylua selene`. Rex is only needed for `just smoke`.
+
 ```sh
-cargo fmt --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
-cargo run -p ws-gen -- check
-lua integrations/rex/tests/ws_client_test.lua
-nu --no-config-file --plugins target/debug/nu_plugin_ws tests/rust_interfaces.nu
-nu --no-config-file tests/rust_rex_smoke.nu   # disposable Rex server; needs `rex` on PATH
+just check   # static: fmt checks (cargo fmt + StyLua), clippy + Selene, ws-gen freshness
+just test    # cargo test, Lua harness, Nushell interface test
+just smoke   # disposable Rex server smoke test (needs `rex` on PATH)
+just fmt     # apply all formatters and regenerate the generated regions
 ```
+
+The generated region in `integrations/rex/ws.lua` is byte-pinned by `ws-gen check`, so it is bracketed with `-- stylua: ignore start/end` (outside the `GENERATED` markers) and must not be hand-formatted — regenerate it with `just fmt` (or `cargo run -p ws-gen -- write`). Lua linting uses Selene with the checked-in `rex.yml` std (stock `lua51` plus the host-injected `rex` API), selected by `selene.toml`.
 
 ## Tested baseline
 
