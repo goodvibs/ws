@@ -339,34 +339,49 @@ fn cli_help_surface() {
 }
 
 #[test]
-fn rex_template_binding_points_match_the_substitutions() {
+fn rex_template_keeps_installer_binding_points() {
+    // Behavioral contract, not source-text: the canonical template
+    // keeps the two `nil` binding points the installer substitutes.
+    // That setup renders them as quoted literals under the artifact
+    // header (and status parses them back) is exercised end-to-end
+    // by `rex_install_binary_lifecycle_and_overwrite_protection`
+    // below and by the installer's own unit tests in `ws-rex`.
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     let lua = std::fs::read_to_string(root.join("integrations/rex/ws.lua")).unwrap();
-    let main_src = std::fs::read_to_string(root.join("crates/ws-cli/src/rex_install.rs")).unwrap();
     for key in ["PACKAGED_WS_BIN", "PACKAGED_STORE_BIN"] {
         assert!(
             lua.contains(&format!("local {key} = nil")),
             "template must keep the {key} binding point"
         );
-        assert!(
-            main_src.contains(&format!("local {key} = ")),
-            "setup must substitute the {key} binding point"
-        );
     }
-    // The canonical template is embedded in the CLI binary, and the
-    // rendered module carries a verifiable artifact header.
-    assert!(
-        main_src.contains("include_str!(\"../../../integrations/rex/ws.lua\")"),
-        "setup must embed the canonical template, not search for it"
-    );
-    assert!(
-        main_src.contains("-- ws-rex-artifact: ws.lua "),
-        "rendered modules must carry artifact metadata"
-    );
-    assert!(
-        main_src.contains("fn lua_string_literal"),
-        "bindings must be quoted Lua literals, not long-string substitution"
-    );
+}
+
+#[test]
+fn rex_force_is_setup_only() {
+    // `--force` parses everywhere (full RexArgs spec) but is only
+    // meaningful for setup: structured applicability validation
+    // rejects it for status/unlink before anything is read or
+    // written — a usage error (exit 2), JSON diagnostic on stderr.
+    // (Regression coverage for the former `validate_force` unit
+    // test, now pinned at the binary boundary.)
+    let fx = Fixture::new();
+    for action in ["status", "unlink"] {
+        let out = fx.run(&["rex", action, "--force", "--json"]);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{action} --force stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            out.stdout.is_empty(),
+            "{action} --force stdout must be empty"
+        );
+        let diag: serde_json::Value =
+            serde_json::from_slice(&out.stderr).expect("stderr diagnostic must be JSON");
+        assert_eq!(diag["code"], "usage", "{action}: {diag}");
+        assert_eq!(diag["message"], "unexpected --force", "{action}: {diag}");
+    }
 }
 
 #[cfg(unix)]

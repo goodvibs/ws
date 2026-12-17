@@ -111,14 +111,17 @@ front doors  ws-cli (standalone `ws`), ws-nu (`nu_plugin_ws`), ws-gen
              (regeneration tooling). Thin: parse, dispatch, render.
 ws-rex       sibling library + `ws-rex-helper` binary: versioned JSON
              protocol (v3; `probe` also reports coordinator capabilities),
-             SQLite session registry, and the Rust session coordinator
-             (prepare_open / settle_create / reconcile_claim).
-             Depends on ws-core only.
+             SQLite session registry and Rust session coordinator
+             (prepare_open / settle_create / reconcile_claim) behind the
+             `helper` feature, and the Rex module installer behind the
+             `install` feature (sha2 only — no SQLite). Depends on
+             ws-core only; ws-commands reaches the installer through an
+             optional, defaults-off edge that only ws-cli enables.
 ```
 
 Each command's arguments are declared once on a typed args struct; the `NuArgs` derive in `nu-bridge-derive` generates the inventory row, the Nushell signature metadata, and the single parser both front doors share (via `nu-bridge`'s `ArgSource`, implemented by the CLI tokenizer and by the plugin's reduced call values). The plugin is one generic command instantiation (`nu_bridge::cmd`) fed by `ws-nu` hooks (context, error mapping, outcome rendering, completions). Context and settings are built once at each composition root from a captured environment; core never reads process env itself. The Lua Rex adapter is a host adapter only — Rex RPCs, the picker, the validated layout callback — while lifecycle decisions over registry state live in the `ws-rex` coordinator; Lua uses the coordinator only when `probe` reports protocol ≥ 3 with both capability markers, otherwise the legacy per-operation flow, so mixed-version installs keep working.
 
-The mechanical regions of `nu/ws/mod.nu` and `integrations/rex/ws.lua` are generated from the same descriptors — regenerate and verify with `cargo run -p ws-gen -- write` / `-- check`. `ws rex setup` renders the template embedded in the `ws` binary deterministically (artifact format v2: banner + metadata line + quoted-literal path bindings preamble, all covered by the body SHA-256); `ws rex status` verifies the installed module against those digests (current / stale / legacy / modified / unknown — setup refuses modified or unknown without `--force` and never executes a helper bound by a modified artifact) and reports the bound helper's protocol and coordinator support.
+The mechanical regions of `nu/ws/mod.nu` and `integrations/rex/ws.lua` are generated from the same descriptors — regenerate and verify with `cargo run -p ws-gen -- write` / `-- check`. `ws rex setup` renders the canonical template embedded in `ws-rex` deterministically (artifact format v2: banner + metadata line + quoted-literal path bindings preamble, all covered by the body SHA-256); `ws rex status` verifies the installed module against those digests (current / stale / legacy / modified / unknown — setup refuses modified or unknown without `--force` and never executes a helper bound by a modified artifact) and reports the bound helper's protocol and coordinator support.
 
 ## Verification
 

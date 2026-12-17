@@ -14,6 +14,11 @@
 //! ws-cli / ws-nu / ws-gen  front doors (thin rendering/dispatch).
 //! ws-rex ──────────────── sibling: depends on ws-core only; the Lua
 //!                          adapter drives it over stdin/stdout JSON.
+//!                          Its `install` feature (module installer)
+//!                          is an optional, defaults-off edge from
+//!                          ws-commands only — never direct from a
+//!                          front door, so rusqlite/uuid stay out of
+//!                          standalone CLI builds.
 //! ```
 //!
 //! Dependency edges are read from `cargo metadata` JSON (package
@@ -31,6 +36,68 @@ use std::process::Command;
 
 fn root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+/// One declared dependency edge's shape, from `cargo metadata`:
+/// the features it requests, whether default features are on, and
+/// whether it is optional. The graph test ignores these fields;
+/// the `rex-install` pin below asserts them exactly.
+#[derive(Debug, Clone, PartialEq)]
+struct DepEdge {
+    features: Vec<String>,
+    uses_default_features: bool,
+    optional: bool,
+}
+
+/// `(from, to)` -> declared edge shape for every normal dependency.
+fn dep_edges() -> HashMap<(String, String), DepEdge> {
+    let out = Command::new(env!("CARGO"))
+        .args(["metadata", "--format-version", "1", "--no-deps"])
+        .current_dir(root())
+        .output()
+        .expect("cargo metadata should run");
+    assert!(
+        out.status.success(),
+        "cargo metadata failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let meta: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("cargo metadata emits JSON");
+    let packages: HashMap<&str, &serde_json::Value> = meta["packages"]
+        .as_array()
+        .expect("packages array")
+        .iter()
+        .map(|p| (p["id"].as_str().expect("package id"), p))
+        .collect();
+    let mut edges = HashMap::new();
+    for member_id in meta["workspace_members"].as_array().expect("members") {
+        let id = member_id.as_str().expect("member id");
+        let pkg = packages[id];
+        let from = pkg["name"].as_str().expect("package name").to_string();
+        for dep in pkg["dependencies"].as_array().expect("dependencies") {
+            if !dep["kind"].is_null() {
+                continue;
+            }
+            let to = dep["name"].as_str().expect("dep name").to_string();
+            let features = dep["features"]
+                .as_array()
+                .expect("dep features")
+                .iter()
+                .map(|f| f.as_str().expect("feature name").to_string())
+                .collect();
+            edges.insert(
+                (from.clone(), to),
+                DepEdge {
+                    features,
+                    uses_default_features: dep["uses_default_features"]
+                        .as_bool()
+                        .expect("uses_default_features"),
+                    optional: dep["optional"].as_bool().expect("optional"),
+                },
+            );
+        }
+    }
+    edges
 }
 
 /// Workspace member name -> set of normal-dependency package names,
@@ -106,10 +173,57 @@ fn commands_sits_between_core_and_front_doors() {
         deps.contains("ws-core"),
         "ws-commands builds on ws-core: {deps:?}"
     );
-    for banned in ["ws-cli", "ws-nu", "ws-gen", "ws-rex"] {
+    // `ws-rex` is the one deliberate exception above core: the
+    // optional, install-only edge pinned by
+    // `commands_rex_edge_is_install_only` below.
+    for banned in ["ws-cli", "ws-nu", "ws-gen"] {
         assert!(
             !deps.contains(banned),
             "ws-commands must not depend on {banned}: {deps:?}"
+        );
+    }
+}
+
+#[test]
+fn commands_rex_edge_is_install_only() {
+    // The rex installer lives in ws-rex behind its `install`
+    // feature. ws-commands may depend on it only optionally, with
+    // default features off (so the helper's rusqlite/uuid stay out
+    // of install-only builds) and only the `install` feature
+    // requested. The `rex-install` feature that activates the edge
+    // is enabled by ws-cli alone (asserted below; front doors also
+    // have no direct ws-rex edge — see
+    // `front_doors_do_not_depend_on_each_other`).
+    let edges = dep_edges();
+    let edge = edges
+        .get(&("ws-commands".to_string(), "ws-rex".to_string()))
+        .expect("ws-commands must declare its ws-rex edge");
+    assert!(
+        edge.optional,
+        "ws-commands -> ws-rex must be optional (rex-install feature): {edge:?}"
+    );
+    assert!(
+        !edge.uses_default_features,
+        "ws-commands -> ws-rex must disable default features (no rusqlite/uuid): {edge:?}"
+    );
+    assert_eq!(
+        edge.features,
+        vec!["install".to_string()],
+        "ws-commands -> ws-rex must request only the install feature: {edge:?}"
+    );
+    // Exclusive activation: only ws-cli turns the edge on (via
+    // `ws-commands/rex-install`); the Nu plugin and the generator
+    // must not carry the feature, so their builds never compile
+    // the installer.
+    for (front_door, enabled) in [("ws-cli", true), ("ws-nu", false), ("ws-gen", false)] {
+        let edge = edges
+            .get(&(front_door.to_string(), "ws-commands".to_string()))
+            .unwrap_or_else(|| panic!("{front_door} -> ws-commands edge must exist"));
+        assert_eq!(
+            edge.features.iter().any(|f| f == "rex-install"),
+            enabled,
+            "{front_door} -> ws-commands must {}rex-install: {edge:?}",
+            if enabled { "enable " } else { "not enable " }
         );
     }
 }
@@ -138,6 +252,11 @@ fn front_doors_do_not_depend_on_each_other() {
         ("ws-cli", "ws-nu"),
         ("ws-gen", "ws-cli"),
         ("ws-gen", "ws-nu"),
+        // Front doors reach the rex installer only through
+        // ws-commands' optional rex-install edge, never directly.
+        ("ws-cli", "ws-rex"),
+        ("ws-nu", "ws-rex"),
+        ("ws-gen", "ws-rex"),
     ] {
         let deps = deps_of(&graph, krate);
         assert!(

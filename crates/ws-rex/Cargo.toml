@@ -5,20 +5,31 @@ edition.workspace = true
 license.workspace = true
 description = "Private Rex session-store helper for ws (used by the Lua adapter)"
 
+[features]
+default = ["helper"]
+helper = ["dep:rusqlite", "dep:uuid"]
+install = ["dep:sha2"]
+
 [[bin]]
 name = "ws-rex-helper"
 path = "src/main.rs"
+required-features = ["helper"]
+
+[[test]]
+name = "helper"
+path = "tests/helper.rs"
+required-features = ["helper"]
 
 [dependencies]
 ws-core = { path = "../ws-core" }
-rusqlite = { version = "0.40", features = ["bundled"] }
+rusqlite = { version = "0.40", features = ["bundled"], optional = true }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1.0"
-uuid = { version = "1", features = ["v4"] }
+serde_json = { version = "1.0" }
+uuid = { version = "1", features = ["v4"], optional = true }
+sha2 = { version = "0.10", optional = true }
 
 [dev-dependencies]
 tempfile = "3"
-rusqlite = { version = "0.40", features = ["bundled"] }
 
 [lints]
 workspace = true

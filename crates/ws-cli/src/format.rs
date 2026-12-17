@@ -258,10 +258,10 @@ fn shell_quote(path: &str) -> String {
 }
 
 /// Human text for one `ws rex` lifecycle outcome.
-pub fn rex(outcome: &crate::rex_install::RexOutcome) -> String {
-    use crate::rex_install::{probe_attempted, ArtifactClass, RexOutcome};
+pub fn rex(outcome: &ws_commands::InstallOutcome) -> String {
+    use ws_commands::{ArtifactClass, InstallOutcome, ProbeOutcome};
     match outcome {
-        RexOutcome::Setup {
+        InstallOutcome::Setup {
             already_linked,
             updated,
             link,
@@ -294,7 +294,7 @@ pub fn rex(outcome: &crate::rex_install::RexOutcome) -> String {
             }
             out
         }
-        RexOutcome::Status {
+        InstallOutcome::Status {
             link,
             module,
             entry_file,
@@ -303,26 +303,26 @@ pub fn rex(outcome: &crate::rex_install::RexOutcome) -> String {
             ws_ok,
             store_ok,
             artifact,
-            helper_protocol,
-            helper_coordinator,
+            probe,
         } => {
             let binding = |bin: &Option<String>, ok: bool| match bin {
                 None => "not configured".to_string(),
                 Some(p) => format!("{}  {p}", if ok { "ok" } else { "unavailable" }),
             };
-            let (protocol, coordinator) = match helper_protocol {
-                Some(p) => (
-                    p.to_string(),
-                    match helper_coordinator {
-                        Some(true) => "supported".to_string(),
-                        Some(false) => "not supported".to_string(),
-                        None => "unknown".to_string(),
+            let (protocol, coordinator) = match probe {
+                ProbeOutcome::Answered {
+                    protocol,
+                    coordinator,
+                } => (
+                    protocol.to_string(),
+                    if *coordinator {
+                        "supported".to_string()
+                    } else {
+                        "not supported".to_string()
                     },
                 ),
-                None if probe_attempted(*store_ok, artifact.classification) => {
-                    ("unavailable".to_string(), "unknown".to_string())
-                }
-                None => ("not probed".to_string(), "not probed".to_string()),
+                ProbeOutcome::Unavailable => ("unavailable".to_string(), "unknown".to_string()),
+                ProbeOutcome::NotAttempted => ("not probed".to_string(), "not probed".to_string()),
             };
             let mut chunks = vec![
                 "Rex module linked.".to_string(),
@@ -392,7 +392,7 @@ pub fn rex(outcome: &crate::rex_install::RexOutcome) -> String {
             }
             chunks.join("\n\n")
         }
-        RexOutcome::Unlink {
+        InstallOutcome::Unlink {
             removed,
             link,
             entry_file,
@@ -767,11 +767,9 @@ USAGE:
         std::path::PathBuf::from(format!("/tmp/demo/{suffix}"))
     }
 
-    fn rex_artifact(
-        classification: crate::rex_install::ArtifactClass,
-    ) -> crate::rex_install::ArtifactInfo {
-        use crate::rex_install::ArtifactClass;
-        crate::rex_install::ArtifactInfo {
+    fn rex_artifact(classification: ws_commands::ArtifactClass) -> ws_commands::ArtifactInfo {
+        use ws_commands::ArtifactClass;
+        ws_commands::ArtifactInfo {
             legacy: classification == ArtifactClass::Legacy,
             format: Some(2),
             protocol: Some(3),
@@ -784,15 +782,14 @@ USAGE:
 
     #[allow(clippy::too_many_arguments)]
     fn rex_status(
-        classification: crate::rex_install::ArtifactClass,
+        classification: ws_commands::ArtifactClass,
         ws_bin: Option<String>,
         store_bin: Option<String>,
         ws_ok: bool,
         store_ok: bool,
-        helper_protocol: Option<i64>,
-        helper_coordinator: Option<bool>,
-    ) -> crate::rex_install::RexOutcome {
-        crate::rex_install::RexOutcome::Status {
+        probe: ws_commands::ProbeOutcome,
+    ) -> ws_commands::InstallOutcome {
+        ws_commands::InstallOutcome::Status {
             link: rex_path("cfg/rex/ws_rex.lua"),
             module: rex_path("data/ws/rex/ws.lua"),
             entry_file: rex_path("cfg/rex/init.lua"),
@@ -801,16 +798,15 @@ USAGE:
             ws_ok,
             store_ok,
             artifact: rex_artifact(classification),
-            helper_protocol,
-            helper_coordinator,
+            probe,
         }
     }
 
     #[test]
     fn rex_setup_goldens() {
-        use crate::rex_install::RexOutcome;
+        use ws_commands::InstallOutcome;
         let fields_text = "Link  : /tmp/demo/cfg/rex/ws_rex.lua\nModule: /tmp/demo/data/ws/rex/ws.lua\nConfig: /tmp/demo/cfg/rex/init.lua";
-        let setup = |already_linked: bool, updated: bool| RexOutcome::Setup {
+        let setup = |already_linked: bool, updated: bool| InstallOutcome::Setup {
             already_linked,
             updated,
             link: rex_path("cfg/rex/ws_rex.lua"),
@@ -838,7 +834,7 @@ USAGE:
 
     #[test]
     fn rex_status_goldens() {
-        use crate::rex_install::ArtifactClass;
+        use ws_commands::{ArtifactClass, ProbeOutcome};
         let (link, module, entry) = (
             "/tmp/demo/cfg/rex/ws_rex.lua",
             "/tmp/demo/data/ws/rex/ws.lua",
@@ -860,8 +856,10 @@ USAGE:
                 Some(store.to_string()),
                 true,
                 true,
-                Some(3),
-                Some(true),
+                ProbeOutcome::Answered {
+                    protocol: 3,
+                    coordinator: true,
+                },
             )),
             format!(
                 "{}\n\n{bindings_ok}\n\nHelper:\n  Protocol   : 3\n  Coordinator: supported",
@@ -877,8 +875,7 @@ USAGE:
                 Some(store.to_string()),
                 true,
                 false,
-                None,
-                None,
+                ProbeOutcome::NotAttempted,
             )),
             format!(
                 "{}\n\nBindings:\n  ws           : ok  {ws}\n  ws-rex-helper: unavailable  {store}\n\nHelper:\n  Protocol   : not probed\n  Coordinator: not probed\n\nhint: run `ws rex setup --config {entry}` to restore the missing bindings.",
@@ -893,8 +890,7 @@ USAGE:
                 Some(store.to_string()),
                 true,
                 true,
-                None,
-                None,
+                ProbeOutcome::NotAttempted,
             )),
             format!(
                 "{}\n\n{bindings_ok}\n\nHelper:\n  Protocol   : not probed\n  Coordinator: not probed\n\nhint: run `ws rex setup --force --config {entry}` to replace the locally modified module.",
@@ -910,8 +906,7 @@ USAGE:
                 Some(store.to_string()),
                 true,
                 true,
-                None,
-                None,
+                ProbeOutcome::Unavailable,
             )),
             format!(
                 "{}\n\n{bindings_ok}\n\nHelper:\n  Protocol   : unavailable\n  Coordinator: unknown",
@@ -926,8 +921,7 @@ USAGE:
                 None,
                 false,
                 false,
-                None,
-                None,
+                ProbeOutcome::NotAttempted,
             )),
             format!(
                 "{}\n\nBindings:\n  ws           : not configured\n  ws-rex-helper: not configured\n\nHelper:\n  Protocol   : not probed\n  Coordinator: not probed\n\nhint: run `ws rex setup --config {entry}` to restore the missing bindings.",
@@ -943,8 +937,7 @@ USAGE:
                 None,
                 true,
                 false,
-                None,
-                None,
+                ProbeOutcome::NotAttempted,
             )),
             format!(
                 "{}\n\nBindings:\n  ws           : ok  {ws}\n  ws-rex-helper: not configured\n\nHelper:\n  Protocol   : not probed\n  Coordinator: not probed\n\nhint: run `ws rex setup --force --config {entry}` to replace the locally modified module and restore the bindings.",
@@ -955,8 +948,8 @@ USAGE:
 
     #[test]
     fn rex_unlink_goldens() {
-        use crate::rex_install::RexOutcome;
-        let unlink = |removed: bool| RexOutcome::Unlink {
+        use ws_commands::InstallOutcome;
+        let unlink = |removed: bool| InstallOutcome::Unlink {
             removed,
             link: rex_path("cfg/rex/ws_rex.lua"),
             entry_file: rex_path("cfg/rex/init.lua"),

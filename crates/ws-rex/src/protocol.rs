@@ -39,6 +39,16 @@ use serde_json::Value;
 /// The protocol version this helper speaks.
 pub const PROTOCOL_VERSION: i64 = 3;
 
+/// The minimum helper protocol that advertises coordinator
+/// operations (with both capability markers below). Distinct from
+/// [`PROTOCOL_VERSION`]: the installed Lua adapter gates on
+/// `>= 3` (`integrations/rex/ws.lua`), so a future helper speaking
+/// protocol 4 must not make status retroactively report a
+/// protocol-3 helper unsupported. The installer compares probed
+/// helpers against this floor; artifact rendering compares
+/// against [`PROTOCOL_VERSION`] (what this build writes).
+pub const MIN_COORDINATOR_PROTOCOL: i64 = 3;
+
 /// Capability markers advertised by `probe` (protocol ≥ 3): the
 /// coordinator's revision-bound `prepare_open`.
 pub const CAPABILITY_REVISION_BOUND_PREPARE: &str = "revision_bound_prepare";

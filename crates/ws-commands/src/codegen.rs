@@ -205,8 +205,9 @@ fn wrapper_as(desc: &CommandDescriptor, meta: &SigMeta, head: &str, comment: &st
 
 /// Wrapper for one custom `rex *` leaf: the leaf's flag filter over the
 /// shared `RexArgs` signature, delegating to the shell-owned `rex-call`
-/// transport helper (the binary owns the lifecycle; there is no plugin
-/// command to call).
+/// transport helper (Nu has no plugin command for rex; the call
+/// reaches the `ws` binary, whose `ws-commands` dispatch runs the
+/// installer).
 fn rex_wrapper(node: &CommandNode) -> String {
     let meta = &crate::args::RexArgs::SIGMETA;
     let (params, call_args) = sig_params(meta, node.flags);

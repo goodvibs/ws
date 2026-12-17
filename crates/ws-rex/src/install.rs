@@ -3,16 +3,22 @@
 //! with artifact metadata, helper location, and the
 //! setup/status/unlink lifecycle.
 //!
-//! The CLI binary owns argv, rendering, and machine locations: it
-//! threads an [`InstallPaths`] value (its own exe directory and
-//! absolute exe path) into [`execute`]. This module never calls
-//! `current_exe`, so the whole lifecycle is unit-testable without a
-//! Rex server or a real installation layout.
+//! Callers (front doors) own argv, rendering, and machine
+//! locations: they thread an [`InstallPaths`] value (the ws exe
+//! directory and absolute exe path) into [`execute`]. This module
+//! never calls `current_exe`, so the whole lifecycle is
+//! unit-testable without a Rex server or a real installation
+//! layout. Transport concerns (subcommand-token diagnostics,
+//! flag-applicability validation) deliberately stay caller-side:
+//! this crate must not depend on `ws-commands`.
 
+use crate::protocol::{
+    CAPABILITY_GENERATION_SETTLEMENT, CAPABILITY_REVISION_BOUND_PREPARE, MIN_COORDINATOR_PROTOCOL,
+    PROTOCOL_VERSION,
+};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use ws_commands::command_spec::suggest_from;
 use ws_core::context::Context;
 use ws_core::error::{WsError, WsResult};
 use ws_core::paths;
@@ -36,48 +42,32 @@ pub struct InstallPaths {
     pub ws_bin: Option<PathBuf>,
 }
 
-/// The `ws rex` lifecycle action.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum RexAction {
-    Setup,
-    Status,
-    Unlink,
+/// One `ws rex` lifecycle operation, as a typed request. The
+/// action is part of the type, so flags that only apply to one
+/// action (`--force` on setup) cannot be expressed for the others;
+/// front doors validate flag applicability before constructing
+/// this value.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RexInstallRequest {
+    Setup { config: Option<String>, force: bool },
+    Status { config: Option<String> },
+    Unlink { config: Option<String> },
 }
 
-impl RexAction {
-    /// Parse the subcommand token (the first token after `rex`). A
-    /// bare `ws rex` never reaches here: like every bare group, it is
-    /// the generic group-usage error in the CLI front door.
-    pub fn from_token(sub: &str) -> WsResult<Self> {
-        match sub {
-            "setup" => Ok(Self::Setup),
-            "status" => Ok(Self::Status),
-            "unlink" => Ok(Self::Unlink),
-            _ => {
-                let suggestion = suggest_from(sub, &["setup", "status", "unlink"])
-                    .map(|s| format!(" (did you mean '{s}'?)"))
-                    .unwrap_or_default();
-                Err(WsError::usage(format!(
-                    "unknown rex command: {sub} (expected setup, status, or unlink){suggestion}"
-                )))
-            }
+impl RexInstallRequest {
+    /// The `--config` override carried by every variant.
+    pub fn config(&self) -> Option<&str> {
+        match self {
+            RexInstallRequest::Setup { config, .. }
+            | RexInstallRequest::Status { config }
+            | RexInstallRequest::Unlink { config } => config.as_deref(),
         }
     }
 }
 
-/// `--force` is meaningful only for setup. The front door parses
-/// the full RexArgs spec for every leaf, then applies this
-/// structured validation — no error-message string matching.
-pub fn validate_force(action: RexAction, force: bool) -> WsResult<()> {
-    if force && action != RexAction::Setup {
-        return Err(WsError::usage("unexpected --force"));
-    }
-    Ok(())
-}
-
 /// Structured result of a [`execute`] call; front doors render it.
 #[derive(Debug, Clone, PartialEq)]
-pub enum RexOutcome {
+pub enum InstallOutcome {
     Setup {
         already_linked: bool,
         /// Whether setup rewrote the module file this run (the
@@ -101,17 +91,12 @@ pub enum RexOutcome {
         /// Provenance of the installed module (legacy/current/stale/
         /// locally modified), verified against artifact metadata.
         artifact: ArtifactInfo,
-        /// Protocol the bound helper reports via `probe`, when it
-        /// answers; the installed adapter requires nothing here —
-        /// it probe-gates coordinator operations at runtime — but
-        /// status surfaces a helper too old for them. A modified
-        /// or unrecognized artifact is never executed, so this is
-        /// `None` until the installation verifies intact.
-        helper_protocol: Option<i64>,
-        /// Whether the probed helper advertises coordinator
-        /// support (protocol >= 3 with both capability markers);
-        /// `None` whenever no probe ran.
-        helper_coordinator: Option<bool>,
+        /// Outcome of probing the bound helper. The installed
+        /// adapter requires nothing here — it probe-gates
+        /// coordinator operations at runtime — but status surfaces
+        /// a helper too old for them. A modified or unrecognized
+        /// artifact is never executed (`ProbeOutcome::NotAttempted`).
+        probe: ProbeOutcome,
     },
     Unlink {
         removed: bool,
@@ -169,86 +154,19 @@ fn template_source_lenient(ctx: &Context) -> String {
     template_source(ctx).unwrap_or_else(|_| CANONICAL_LUA.to_string())
 }
 
-// SHA-256 (FIPS 180-4), hand-rolled to keep the CLI dependency set
-// closed: the artifact digests only need to detect modification and
-// staleness of files this installer itself wrote. Test vectors in
-// this module's tests pin the implementation.
-
-const SHA256_K: [u32; 64] = [
-    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
-];
+// SHA-256 (FIPS 180-4) via the `sha2` crate (pulled in only by
+// this crate's `install` feature): the artifact digests only need
+// to detect modification and staleness of files this installer
+// itself wrote. Test vectors in this module's tests pin the
+// digests, so swapping implementations cannot change the format.
 
 fn sha256_hex(data: &[u8]) -> String {
-    let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-        0x5be0cd19,
-    ];
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut msg = data.to_vec();
-    msg.push(0x80);
-    while msg.len() % 64 != 56 {
-        msg.push(0);
-    }
-    msg.extend_from_slice(&bit_len.to_be_bytes());
-    for block in msg.as_chunks::<64>().0 {
-        let mut w = [0u32; 64];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes([
-                block[i * 4],
-                block[i * 4 + 1],
-                block[i * 4 + 2],
-                block[i * 4 + 3],
-            ]);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-        }
-        let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh) =
-            (h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ (!e & g);
-            let t1 = hh
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(SHA256_K[i])
-                .wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let t2 = s0.wrapping_add(maj);
-            hh = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(t1);
-            d = c;
-            c = b;
-            b = a;
-            a = t1.wrapping_add(t2);
-        }
-        h[0] = h[0].wrapping_add(a);
-        h[1] = h[1].wrapping_add(b);
-        h[2] = h[2].wrapping_add(c);
-        h[3] = h[3].wrapping_add(d);
-        h[4] = h[4].wrapping_add(e);
-        h[5] = h[5].wrapping_add(f);
-        h[6] = h[6].wrapping_add(g);
-        h[7] = h[7].wrapping_add(hh);
-    }
+    use sha2::{Digest, Sha256};
+
+    let digest = Sha256::digest(data);
     let mut out = String::with_capacity(64);
-    for v in h {
-        out.push_str(&format!("{v:08x}"));
+    for byte in digest {
+        out.push_str(&format!("{byte:02x}"));
     }
     out
 }
@@ -411,15 +329,16 @@ const ARTIFACT_FORMAT: u32 = 2;
 /// Metadata format version written by previous builds; verified
 /// under v1 rules and migrated, never written.
 const ARTIFACT_FORMAT_V1: u32 = 1;
-/// The ws-rex-helper protocol version this adapter generation
-/// targets (coordinator operations included). A v2 artifact is
-/// only `current` when it declares this protocol.
-const ARTIFACT_PROTOCOL: i64 = 3;
-/// Probe capability markers (mirror `PROTOCOL_VERSION` semantics
-/// in the ws-rex-helper): the coordinator is usable only when the
-/// helper reports both.
-const CAPABILITY_REVISION_BOUND_PREPARE: &str = "revision_bound_prepare";
-const CAPABILITY_GENERATION_SETTLEMENT: &str = "generation_settlement";
+// The adapter-generation protocol version and the probe capability
+// markers are the shared `crate::protocol` constants
+// (`PROTOCOL_VERSION`, `MIN_COORDINATOR_PROTOCOL`, `CAPABILITY_*`):
+// a v2 artifact is only `current` when it declares the current
+// protocol, and the coordinator is usable only when a probed
+// helper reports both markers at protocol >=
+// `MIN_COORDINATOR_PROTOCOL` (the floor the Lua adapter gates on,
+// which a future `PROTOCOL_VERSION` bump must not raise
+// retroactively). One definition site, in this crate — the
+// installer and the helper cannot drift apart.
 const ARTIFACT_HEADER_PREFIX: &str = "-- ws-rex-artifact: ws.lua ";
 const ARTIFACT_BANNER: &str =
     "-- ws-rex managed module: generated by `ws rex setup`; do not edit by hand.";
@@ -467,14 +386,31 @@ impl ArtifactClass {
     }
 }
 
-/// Whether `status` executes the bound helper's `probe`: only an
-/// executable helper bound by an intact artifact runs. Module
-/// read failures are errors before this gate is reached, so a
-/// `false` here always means "not probed by policy", never
-/// "probe failed" — the renderer keys its `not probed` /
-/// `unavailable` wording off this single predicate.
-pub(crate) fn probe_attempted(store_ok: bool, classification: ArtifactClass) -> bool {
-    store_ok && classification.overwritable()
+/// Outcome of probing the bound helper during `status`.
+///
+/// The trust policy is part of the type: only an executable helper
+/// bound by an intact artifact (current, stale, or recognized
+/// legacy) is ever executed. Module read failures are errors
+/// before probing is reached, so `NotAttempted` always means "not
+/// probed by policy", never "probe failed" — renderers key their
+/// `not probed` / `unavailable` wording off this single value
+/// instead of reconstructing the gate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProbeOutcome {
+    /// Policy gate refused: helper not executable, or the artifact
+    /// binding it is modified/unrecognized. Nothing was run.
+    NotAttempted,
+    /// The bound helper was executed but produced no usable probe
+    /// answer (predates `probe`, crashed, or answered garbage).
+    Unavailable,
+    /// The helper answered `probe`.
+    Answered {
+        protocol: i64,
+        /// Whether the helper advertises coordinator support
+        /// (protocol >= `MIN_COORDINATOR_PROTOCOL` with both
+        /// capability markers).
+        coordinator: bool,
+    },
 }
 
 /// What status learned about the installed module's provenance.
@@ -492,6 +428,22 @@ pub struct ArtifactInfo {
     pub current: bool,
     /// Full provenance classification (JSON `artifact.classification`).
     pub classification: ArtifactClass,
+}
+
+/// One inspection of the installed module: provenance plus the
+/// bindings parsed in the same pass. Callers never re-scan the
+/// module text with a second, permissive parser just to recover
+/// the binding paths the strict parse already decoded.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InspectedArtifact {
+    pub info: ArtifactInfo,
+    /// Binding paths by binding name (`PACKAGED_WS_BIN`,
+    /// `PACKAGED_STORE_BIN`). Empty when no bindings parse. For
+    /// malformed/unknown artifacts this still carries whatever the
+    /// permissive compatibility scan finds, matching the paths
+    /// `status` has always reported; execution remains gated on
+    /// `info.classification` via [`ProbeOutcome`].
+    pub bindings: HashMap<String, String>,
 }
 
 fn is_sha256_hex(s: &str) -> bool {
@@ -523,6 +475,9 @@ struct V2Header {
     /// Byte offset where the digest-covered region starts (the
     /// first binding line).
     covered_start: usize,
+    /// Binding paths decoded during the strict parse, keyed by
+    /// binding name.
+    bindings: HashMap<String, String>,
 }
 
 /// Parse the v2 preamble anchored at file start. Whole-line
@@ -548,12 +503,17 @@ fn parse_v2_header(text: &str) -> Option<V2Header> {
     if !is_sha256_hex(template_sha256) || !is_sha256_hex(body_sha256) {
         return None;
     }
-    for (line, binding) in [(&lines[2], WS_BINDING), (&lines[3], STORE_BINDING)] {
+    let mut bindings = HashMap::new();
+    for (line, binding, key) in [
+        (&lines[2], WS_BINDING, "PACKAGED_WS_BIN"),
+        (&lines[3], STORE_BINDING, "PACKAGED_STORE_BIN"),
+    ] {
         let literal = line.strip_prefix(binding)?;
         let value = decode_lua_string_literal(literal)?;
         if lua_string_literal(&value) != literal || !value.starts_with('/') {
             return None;
         }
+        bindings.insert(key.to_string(), value);
     }
     // Byte offset just past the metadata line: the
     // digest-covered region (bindings + body) starts here.
@@ -563,6 +523,7 @@ fn parse_v2_header(text: &str) -> Option<V2Header> {
         template_sha256: template_sha256.to_string(),
         body_sha256: body_sha256.to_string(),
         covered_start,
+        bindings,
     })
 }
 
@@ -604,9 +565,10 @@ fn verify_v1_header(text: &str) -> Option<(Option<i64>, Option<String>, bool)> {
 }
 
 /// Inspect installed module text against the current template
-/// source. Never fails: any anomaly is reported structurally in
-/// the returned [`ArtifactInfo`].
-fn inspect_artifact(installed: &str, template: &str) -> ArtifactInfo {
+/// source, returning provenance and bindings from a single pass.
+/// Never fails: any anomaly is reported structurally in the
+/// returned [`InspectedArtifact`].
+fn inspect_installed(installed: &str, template: &str) -> InspectedArtifact {
     let mut info = ArtifactInfo::default();
     if let Some(header) = parse_v2_header(installed) {
         info.format = Some(ARTIFACT_FORMAT);
@@ -616,7 +578,7 @@ fn inspect_artifact(installed: &str, template: &str) -> ArtifactInfo {
             sha256_hex(&installed.as_bytes()[header.covered_start..]) == header.body_sha256;
         info.classification = if !info.intact {
             ArtifactClass::Modified
-        } else if header.protocol != ARTIFACT_PROTOCOL
+        } else if header.protocol != PROTOCOL_VERSION
             || header.template_sha256 != sha256_hex(template.as_bytes())
         {
             ArtifactClass::Stale
@@ -624,7 +586,10 @@ fn inspect_artifact(installed: &str, template: &str) -> ArtifactInfo {
             ArtifactClass::Current
         };
         info.current = info.classification == ArtifactClass::Current;
-        return info;
+        return InspectedArtifact {
+            info,
+            bindings: header.bindings,
+        };
     }
     if let Some((protocol, template_sha256, intact)) = verify_v1_header(installed) {
         info.format = Some(ARTIFACT_FORMAT_V1);
@@ -638,14 +603,18 @@ fn inspect_artifact(installed: &str, template: &str) -> ArtifactInfo {
         } else {
             ArtifactClass::Modified
         };
-        return info;
+        // V1 bindings are interpolated into the digest-covered
+        // body; the compatibility scan recovers them for reporting.
+        let bindings = bound_paths_text(installed);
+        return InspectedArtifact { info, bindings };
     }
     info.legacy = true;
     // A banner with a corrupt/unrecognized header is not a
     // pre-metadata installation; it is simply unknown.
     if installed.starts_with(ARTIFACT_BANNER) {
         info.classification = ArtifactClass::Unknown;
-        return info;
+        let bindings = bound_paths_text(installed);
+        return InspectedArtifact { info, bindings };
     }
     // Pre-metadata recognition is strict: the raw canonical
     // template (the old installer's copy) qualifies, as does a
@@ -662,7 +631,14 @@ fn inspect_artifact(installed: &str, template: &str) -> ArtifactInfo {
     } else {
         ArtifactClass::Unknown
     };
-    info
+    InspectedArtifact { info, bindings }
+}
+
+/// Classification-only inspection (setup's overwrite gate and the
+/// unit tests). `status` uses [`inspect_installed`] directly so
+/// bindings come from the same single parse.
+fn inspect_artifact(installed: &str, template: &str) -> ArtifactInfo {
+    inspect_installed(installed, template).info
 }
 
 // Binding convention: one prefix per binding. Rendering emits
@@ -725,7 +701,7 @@ pub fn render_module_text(text: &str, ws_bin: &Path, helper: &Path) -> WsResult<
     let covered = format!("{bindings}{body}");
     let meta = format!(
         "{ARTIFACT_HEADER_PREFIX}format={ARTIFACT_FORMAT} \
-         protocol={ARTIFACT_PROTOCOL} template-sha256={} body-sha256={}",
+         protocol={PROTOCOL_VERSION} template-sha256={} body-sha256={}",
         sha256_hex(text.as_bytes()),
         sha256_hex(covered.as_bytes()),
     );
@@ -787,7 +763,7 @@ fn probe_helper(store_bin: &str) -> Option<(i64, bool)> {
             .and_then(|c| c.as_array())
             .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some(marker)))
     };
-    let coordinator = protocol >= 3
+    let coordinator = protocol >= MIN_COORDINATOR_PROTOCOL
         && has(CAPABILITY_REVISION_BOUND_PREPARE)
         && has(CAPABILITY_GENERATION_SETTLEMENT);
     Some((protocol, coordinator))
@@ -833,22 +809,20 @@ fn resolve(ctx: &Context, config_override: Option<&str>) -> Resolved {
     }
 }
 
-/// Run one Rex lifecycle action. `force` is meaningful only for
-/// setup; [`validate_force`] rejects it for other actions before
-/// anything is read or written.
+/// Run one Rex lifecycle operation. Flag applicability (`--force`
+/// is setup-only) is enforced by callers before constructing the
+/// typed [`RexInstallRequest`]; nothing is read or written here
+/// until the request resolves.
 pub fn execute(
     ctx: &Context,
     paths: &InstallPaths,
-    action: RexAction,
-    config_override: Option<&str>,
-    force: bool,
-) -> WsResult<RexOutcome> {
-    validate_force(action, force)?;
-    let resolved = resolve(ctx, config_override);
-    match action {
-        RexAction::Setup => setup(ctx, paths, &resolved, force),
-        RexAction::Status => status(ctx, &resolved),
-        RexAction::Unlink => unlink(&resolved),
+    request: RexInstallRequest,
+) -> WsResult<InstallOutcome> {
+    let resolved = resolve(ctx, request.config());
+    match request {
+        RexInstallRequest::Setup { force, .. } => setup(ctx, paths, &resolved, force),
+        RexInstallRequest::Status { .. } => status(ctx, &resolved),
+        RexInstallRequest::Unlink { .. } => unlink(&resolved),
     }
 }
 
@@ -1032,7 +1006,7 @@ fn setup(
     paths: &InstallPaths,
     resolved: &Resolved,
     force: bool,
-) -> WsResult<RexOutcome> {
+) -> WsResult<InstallOutcome> {
     let Resolved {
         entry_file,
         entry_dir,
@@ -1124,7 +1098,7 @@ fn setup(
             ));
         }
     }
-    Ok(RexOutcome::Setup {
+    Ok(InstallOutcome::Setup {
         already_linked: already,
         updated,
         link: link_path.clone(),
@@ -1133,7 +1107,7 @@ fn setup(
     })
 }
 
-fn status(ctx: &Context, resolved: &Resolved) -> WsResult<RexOutcome> {
+fn status(ctx: &Context, resolved: &Resolved) -> WsResult<InstallOutcome> {
     let Resolved {
         entry_file,
         entry_dir,
@@ -1155,8 +1129,9 @@ fn status(ctx: &Context, resolved: &Resolved) -> WsResult<RexOutcome> {
     // shipped template.
     let installed = std::fs::read_to_string(module)
         .map_err(|e| WsError::io(format!("could not read {}: {e}", module.display())))?;
-    let artifact = inspect_artifact(&installed, &template_source_lenient(ctx));
-    let bindings = bound_paths_text(&installed);
+    let inspected = inspect_installed(&installed, &template_source_lenient(ctx));
+    let artifact = inspected.info;
+    let bindings = inspected.bindings;
     let ws_bin = bindings.get("PACKAGED_WS_BIN").cloned();
     let store_bin = bindings.get("PACKAGED_STORE_BIN").cloned();
     let ws_ok = ws_bin
@@ -1171,16 +1146,18 @@ fn status(ctx: &Context, resolved: &Resolved) -> WsResult<RexOutcome> {
     // the artifact that binds it verified intact (current, stale,
     // or recognized legacy). A modified or unrecognized module
     // never gets its helper run.
-    let (helper_protocol, helper_coordinator) =
-        if probe_attempted(store_ok, artifact.classification) {
-            match store_bin.as_deref().and_then(probe_helper) {
-                Some((protocol, coordinator)) => (Some(protocol), Some(coordinator)),
-                None => (None, None),
-            }
-        } else {
-            (None, None)
-        };
-    Ok(RexOutcome::Status {
+    let probe = if store_ok && artifact.classification.overwritable() {
+        match store_bin.as_deref().and_then(probe_helper) {
+            Some((protocol, coordinator)) => ProbeOutcome::Answered {
+                protocol,
+                coordinator,
+            },
+            None => ProbeOutcome::Unavailable,
+        }
+    } else {
+        ProbeOutcome::NotAttempted
+    };
+    Ok(InstallOutcome::Status {
         link: link_path.clone(),
         module: module.clone(),
         entry_file: entry_file.clone(),
@@ -1189,12 +1166,11 @@ fn status(ctx: &Context, resolved: &Resolved) -> WsResult<RexOutcome> {
         ws_ok,
         store_ok,
         artifact,
-        helper_protocol,
-        helper_coordinator,
+        probe,
     })
 }
 
-fn unlink(resolved: &Resolved) -> WsResult<RexOutcome> {
+fn unlink(resolved: &Resolved) -> WsResult<InstallOutcome> {
     let Resolved {
         entry_file,
         entry_dir,
@@ -1224,7 +1200,7 @@ fn unlink(resolved: &Resolved) -> WsResult<RexOutcome> {
             }
         }
     }
-    Ok(RexOutcome::Unlink {
+    Ok(InstallOutcome::Unlink {
         removed,
         link: link_path.clone(),
         entry_file: entry_file.clone(),
@@ -1246,6 +1222,21 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::canonicalize(&dir).unwrap()
+    }
+
+    fn setup_req(force: bool) -> RexInstallRequest {
+        RexInstallRequest::Setup {
+            config: None,
+            force,
+        }
+    }
+
+    fn status_req() -> RexInstallRequest {
+        RexInstallRequest::Status { config: None }
+    }
+
+    fn unlink_req() -> RexInstallRequest {
+        RexInstallRequest::Unlink { config: None }
     }
 
     fn make_executable(p: &Path) {
@@ -1401,7 +1392,7 @@ mod tests {
         assert!(!info.legacy && info.intact && info.current, "{info:?}");
         assert_eq!(info.classification, ArtifactClass::Current);
         assert_eq!(info.format, Some(ARTIFACT_FORMAT));
-        assert_eq!(info.protocol, Some(ARTIFACT_PROTOCOL));
+        assert_eq!(info.protocol, Some(PROTOCOL_VERSION));
 
         // Byte-level rendering is deterministic: re-rendering the
         // same inputs reproduces the file exactly (idempotent setup).
@@ -1487,18 +1478,6 @@ mod tests {
             inspect_artifact(&dup, TEMPLATE).classification,
             ArtifactClass::Unknown
         );
-    }
-
-    #[test]
-    fn validate_force_is_setup_only() {
-        assert!(validate_force(RexAction::Setup, true).is_ok());
-        assert!(validate_force(RexAction::Setup, false).is_ok());
-        for action in [RexAction::Status, RexAction::Unlink] {
-            let err = validate_force(action, true).unwrap_err();
-            assert_eq!(err.code.as_str(), "usage", "{}", err.message);
-            assert_eq!(err.message, "unexpected --force");
-            assert!(validate_force(action, false).is_ok());
-        }
     }
 
     #[test]
@@ -1600,7 +1579,7 @@ mod tests {
         std::fs::create_dir_all(&f.entry_dir).unwrap();
         std::fs::write(&f.link_path, "-- somebody else's module\n").unwrap();
         let module = module_path(&f.ctx);
-        let err = execute(&f.ctx, &f.paths, RexAction::Setup, None, false).unwrap_err();
+        let err = execute(&f.ctx, &f.paths, setup_req(false)).unwrap_err();
         assert_eq!(err.code.as_str(), "busy", "{}", err.message);
         // The refusal happens before any module rewrite.
         assert!(!module.exists(), "module must not be written on refusal");
@@ -1609,9 +1588,9 @@ mod tests {
             "-- somebody else's module\n"
         );
         // With force, setup proceeds and links to the rendered module.
-        let outcome = execute(&f.ctx, &f.paths, RexAction::Setup, None, true).unwrap();
+        let outcome = execute(&f.ctx, &f.paths, setup_req(true)).unwrap();
         match outcome {
-            RexOutcome::Setup {
+            InstallOutcome::Setup {
                 already_linked,
                 ref module,
                 ..
@@ -1633,20 +1612,20 @@ mod tests {
     #[test]
     fn setup_status_unlink_round_trip() {
         let f = install_fixture("roundtrip");
-        let outcome = execute(&f.ctx, &f.paths, RexAction::Setup, None, false).unwrap();
+        let outcome = execute(&f.ctx, &f.paths, setup_req(false)).unwrap();
         assert!(matches!(
             outcome,
-            RexOutcome::Setup {
+            InstallOutcome::Setup {
                 already_linked: false,
                 updated: true,
                 ..
             }
         ));
         // Second setup is a no-op link and does not rewrite the module.
-        let outcome = execute(&f.ctx, &f.paths, RexAction::Setup, None, false).unwrap();
+        let outcome = execute(&f.ctx, &f.paths, setup_req(false)).unwrap();
         assert!(matches!(
             outcome,
-            RexOutcome::Setup {
+            InstallOutcome::Setup {
                 already_linked: true,
                 updated: false,
                 ..
@@ -1656,19 +1635,19 @@ mod tests {
         // even though the link is already correct.
         let template_path = f.paths.exe_dir.as_ref().unwrap().join("ws.lua");
         std::fs::write(&template_path, format!("{TEMPLATE}-- v2\n")).unwrap();
-        let outcome = execute(&f.ctx, &f.paths, RexAction::Setup, None, false).unwrap();
+        let outcome = execute(&f.ctx, &f.paths, setup_req(false)).unwrap();
         assert!(matches!(
             outcome,
-            RexOutcome::Setup {
+            InstallOutcome::Setup {
                 already_linked: true,
                 updated: true,
                 ..
             }
         ));
         // Status reads the bindings back through the same convention.
-        let outcome = execute(&f.ctx, &f.paths, RexAction::Status, None, false).unwrap();
+        let outcome = execute(&f.ctx, &f.paths, status_req()).unwrap();
         match &outcome {
-            RexOutcome::Status {
+            InstallOutcome::Status {
                 ws_bin,
                 store_bin,
                 ws_ok,
@@ -1693,13 +1672,19 @@ mod tests {
             other => panic!("expected status outcome, got {other:?}"),
         }
         // Unlink removes only our link.
-        let outcome = execute(&f.ctx, &f.paths, RexAction::Unlink, None, false).unwrap();
-        assert!(matches!(outcome, RexOutcome::Unlink { removed: true, .. }));
+        let outcome = execute(&f.ctx, &f.paths, unlink_req()).unwrap();
+        assert!(matches!(
+            outcome,
+            InstallOutcome::Unlink { removed: true, .. }
+        ));
         assert!(!f.link_path.exists());
-        let outcome = execute(&f.ctx, &f.paths, RexAction::Unlink, None, false).unwrap();
-        assert!(matches!(outcome, RexOutcome::Unlink { removed: false, .. }));
+        let outcome = execute(&f.ctx, &f.paths, unlink_req()).unwrap();
+        assert!(matches!(
+            outcome,
+            InstallOutcome::Unlink { removed: false, .. }
+        ));
         // Status now reports not-linked.
-        let err = execute(&f.ctx, &f.paths, RexAction::Status, None, false).unwrap_err();
+        let err = execute(&f.ctx, &f.paths, status_req()).unwrap_err();
         assert!(err.message.contains("module not linked"), "{}", err.message);
         let _ = std::fs::remove_dir_all(&f.root);
     }
@@ -1709,9 +1694,9 @@ mod tests {
         let f = install_fixture("legacy");
         // A pre-metadata installation: long-string bindings, no
         // header, linked correctly so status can inspect it.
-        let outcome = execute(&f.ctx, &f.paths, RexAction::Setup, None, false).unwrap();
+        let outcome = execute(&f.ctx, &f.paths, setup_req(false)).unwrap();
         let module = match outcome {
-            RexOutcome::Setup { module, .. } => module,
+            InstallOutcome::Setup { module, .. } => module,
             other => panic!("expected setup outcome, got {other:?}"),
         };
         let ws_path = f.paths.ws_bin.as_ref().unwrap().to_string_lossy();
@@ -1730,9 +1715,9 @@ mod tests {
         // bindings (executable checks pass; the helper is a stub
         // script, so scripted probe output won't parse — protocol
         // stays None, which is exactly the reported degradation).
-        let outcome = execute(&f.ctx, &f.paths, RexAction::Status, None, false).unwrap();
+        let outcome = execute(&f.ctx, &f.paths, status_req()).unwrap();
         match &outcome {
-            RexOutcome::Status {
+            InstallOutcome::Status {
                 artifact, ws_ok, ..
             } => {
                 assert!(artifact.legacy, "{artifact:?}");
@@ -1741,12 +1726,12 @@ mod tests {
             other => panic!("expected status outcome, got {other:?}"),
         }
         // Setup re-renders with metadata; status now verifies current.
-        execute(&f.ctx, &f.paths, RexAction::Setup, None, false).unwrap();
+        execute(&f.ctx, &f.paths, setup_req(false)).unwrap();
         let installed = std::fs::read_to_string(&module).unwrap();
         assert!(installed.contains(ARTIFACT_HEADER_PREFIX), "{installed}");
-        let outcome = execute(&f.ctx, &f.paths, RexAction::Status, None, false).unwrap();
+        let outcome = execute(&f.ctx, &f.paths, status_req()).unwrap();
         match &outcome {
-            RexOutcome::Status { artifact, .. } => {
+            InstallOutcome::Status { artifact, .. } => {
                 assert!(
                     !artifact.legacy && artifact.intact && artifact.current,
                     "{artifact:?}"
@@ -1760,9 +1745,9 @@ mod tests {
     #[test]
     fn setup_refuses_modified_module_without_force() {
         let f = install_fixture("modified");
-        let outcome = execute(&f.ctx, &f.paths, RexAction::Setup, None, false).unwrap();
+        let outcome = execute(&f.ctx, &f.paths, setup_req(false)).unwrap();
         let module = match outcome {
-            RexOutcome::Setup { module, .. } => module,
+            InstallOutcome::Setup { module, .. } => module,
             other => panic!("expected setup outcome, got {other:?}"),
         };
         // Hand-edit the installed module body: setup must refuse
@@ -1771,23 +1756,22 @@ mod tests {
             .unwrap()
             .replace("return {}", "return { -- hand edited\n}");
         std::fs::write(&module, &edited).unwrap();
-        let err = execute(&f.ctx, &f.paths, RexAction::Setup, None, false).unwrap_err();
+        let err = execute(&f.ctx, &f.paths, setup_req(false)).unwrap_err();
         assert_eq!(err.code.as_str(), "busy", "{}", err.message);
         assert!(err.message.contains("locally modified"), "{}", err.message);
         assert_eq!(std::fs::read_to_string(&module).unwrap(), edited);
         // --force replaces it, and status verifies current again.
-        execute(&f.ctx, &f.paths, RexAction::Setup, None, true).unwrap();
-        let outcome = execute(&f.ctx, &f.paths, RexAction::Status, None, false).unwrap();
+        execute(&f.ctx, &f.paths, setup_req(true)).unwrap();
+        let outcome = execute(&f.ctx, &f.paths, status_req()).unwrap();
         match &outcome {
-            RexOutcome::Status {
-                artifact,
-                helper_protocol,
-                ..
+            InstallOutcome::Status {
+                artifact, probe, ..
             } => {
                 assert_eq!(artifact.classification, ArtifactClass::Current);
                 // The fixture helper is a stub script that answers
-                // no probe JSON: protocol stays None.
-                assert_eq!(*helper_protocol, None);
+                // no probe JSON: the probe was attempted (current
+                // artifact, executable helper) but unavailable.
+                assert_eq!(*probe, ProbeOutcome::Unavailable);
             }
             other => panic!("expected status outcome, got {other:?}"),
         }
@@ -1797,9 +1781,9 @@ mod tests {
     #[test]
     fn setup_refuses_binding_only_edit_without_force() {
         let f = install_fixture("bindingedit");
-        let outcome = execute(&f.ctx, &f.paths, RexAction::Setup, None, false).unwrap();
+        let outcome = execute(&f.ctx, &f.paths, setup_req(false)).unwrap();
         let module = match outcome {
-            RexOutcome::Setup { module, .. } => module,
+            InstallOutcome::Setup { module, .. } => module,
             other => panic!("expected setup outcome, got {other:?}"),
         };
         // Repoint only the helper binding: the v2 digest covers
@@ -1810,19 +1794,19 @@ mod tests {
             .unwrap()
             .replace(&helper.to_string_lossy().into_owned(), "/bin/true");
         std::fs::write(&module, &edited).unwrap();
-        let err = execute(&f.ctx, &f.paths, RexAction::Setup, None, false).unwrap_err();
+        let err = execute(&f.ctx, &f.paths, setup_req(false)).unwrap_err();
         assert_eq!(err.code.as_str(), "busy", "{}", err.message);
         assert_eq!(std::fs::read_to_string(&module).unwrap(), edited);
-        execute(&f.ctx, &f.paths, RexAction::Setup, None, true).unwrap();
+        execute(&f.ctx, &f.paths, setup_req(true)).unwrap();
         let _ = std::fs::remove_dir_all(&f.root);
     }
 
     #[test]
     fn setup_migrates_intact_v1_and_refuses_modified_v1() {
         let f = install_fixture("v1");
-        let outcome = execute(&f.ctx, &f.paths, RexAction::Setup, None, false).unwrap();
+        let outcome = execute(&f.ctx, &f.paths, setup_req(false)).unwrap();
         let module = match outcome {
-            RexOutcome::Setup { module, .. } => module,
+            InstallOutcome::Setup { module, .. } => module,
             other => panic!("expected setup outcome, got {other:?}"),
         };
         let ws_bin = f.paths.ws_bin.clone().unwrap();
@@ -1830,33 +1814,33 @@ mod tests {
         // Intact v1 migrates without force.
         let v1 = v1_module(TEMPLATE, &ws_bin, &helper);
         std::fs::write(&module, &v1).unwrap();
-        execute(&f.ctx, &f.paths, RexAction::Setup, None, false).unwrap();
+        execute(&f.ctx, &f.paths, setup_req(false)).unwrap();
         let installed = std::fs::read_to_string(&module).unwrap();
         assert!(installed.contains("format=2"), "{installed}");
         // Modified v1 requires force.
         let v1_edited = v1.replace("return {}", "return { -- edited\n}");
         std::fs::write(&module, &v1_edited).unwrap();
-        let err = execute(&f.ctx, &f.paths, RexAction::Setup, None, false).unwrap_err();
+        let err = execute(&f.ctx, &f.paths, setup_req(false)).unwrap_err();
         assert_eq!(err.code.as_str(), "busy", "{}", err.message);
         assert_eq!(std::fs::read_to_string(&module).unwrap(), v1_edited);
-        execute(&f.ctx, &f.paths, RexAction::Setup, None, true).unwrap();
+        execute(&f.ctx, &f.paths, setup_req(true)).unwrap();
         let _ = std::fs::remove_dir_all(&f.root);
     }
 
     #[test]
     fn setup_migrates_raw_template_without_force() {
         let f = install_fixture("rawtemplate");
-        let outcome = execute(&f.ctx, &f.paths, RexAction::Setup, None, false).unwrap();
+        let outcome = execute(&f.ctx, &f.paths, setup_req(false)).unwrap();
         let module = match outcome {
-            RexOutcome::Setup { module, .. } => module,
+            InstallOutcome::Setup { module, .. } => module,
             other => panic!("expected setup outcome, got {other:?}"),
         };
         // The old installer's copy: byte-identical raw template.
         std::fs::write(&module, TEMPLATE).unwrap();
-        execute(&f.ctx, &f.paths, RexAction::Setup, None, false).unwrap();
-        let outcome = execute(&f.ctx, &f.paths, RexAction::Status, None, false).unwrap();
+        execute(&f.ctx, &f.paths, setup_req(false)).unwrap();
+        let outcome = execute(&f.ctx, &f.paths, status_req()).unwrap();
         match &outcome {
-            RexOutcome::Status { artifact, .. } => {
+            InstallOutcome::Status { artifact, .. } => {
                 assert!(artifact.current, "{artifact:?}");
             }
             other => panic!("expected status outcome, got {other:?}"),
@@ -1869,7 +1853,7 @@ mod tests {
         let f = install_fixture("unlinkforeign");
         std::fs::create_dir_all(&f.entry_dir).unwrap();
         std::fs::write(&f.link_path, "-- foreign\n").unwrap();
-        let err = execute(&f.ctx, &f.paths, RexAction::Unlink, None, false).unwrap_err();
+        let err = execute(&f.ctx, &f.paths, unlink_req()).unwrap_err();
         assert_eq!(err.code.as_str(), "protected", "{}", err.message);
         assert!(f.link_path.exists());
         let _ = std::fs::remove_dir_all(&f.root);

@@ -7,14 +7,18 @@
 //! from that one declaration (see `crate::codegen`).
 //!
 //! Remaining handwritten exceptions, by necessity: `rex` dispatch
-//! (its handler lives in the binaries; its leaves are tree nodes over
-//! the derived `RexArgs` spec, and codegen projects those leaves and
-//! every group prefix into `mod.nu` — the shell section only owns the
-//! `rex-call` transport to the binary), the `path --pick` wrapper and
+//! targets (its leaves are tree nodes over the derived `RexArgs`
+//! spec carrying a typed [`DispatchTarget::Rex`] action instead of
+//! a shared descriptor handler; execution is gated on the
+//! `rex-install` feature and lives in `crate::handlers`, and
+//! codegen projects those leaves and every group prefix into
+//! `mod.nu` — the shell section only owns the `rex-call` transport
+//! to the binary), the `path --pick` wrapper and
 //! the shell-owned `main`/`help` entry points, `cd`/`exec`/picker in
 //! `mod.nu`, and dynamic completion content (discovery-driven).
 
 use nu_bridge::{CmdFlag, CmdPositional, OutputKind};
+use ws_core::error::{WsError, WsResult};
 
 /// One command in the inventory.
 pub struct CommandSpec {
@@ -96,7 +100,9 @@ pub struct CommandDescriptor {
     pub path: &'static [&'static str],
     /// Return-type annotation for generated `mod.nu` wrappers.
     pub nu_return: &'static str,
-    /// CLI dispatch entry (`None` for custom leaves like `rex *`).
+    /// Shared inventory dispatch entry. Rex is not an inventory
+    /// command (no Nu plugin surface); its tree leaves carry a
+    /// [`DispatchTarget::Rex`] instead (see [`COMMAND_TREE`]).
     pub handler: Option<
         fn(
             &ws_core::context::Context,
@@ -155,11 +161,71 @@ macro_rules! collect_specs {
 
 /// The single inventory of the public command surface, generated from the
 /// typed argument structs in `crate::args` by `#[derive(NuArgs)]`
-/// (including `rex`, whose spec is generated from `RexArgs` even
-/// though its subcommand lifecycle is dispatched by the CLI binary).
+/// (including `rex`, whose spec is generated from `RexArgs`; its
+/// lifecycle dispatch is a typed tree target executed by the CLI
+/// boundary in `crate::handlers`).
 pub const COMMANDS: &[CommandSpec] = command_inventory!(collect_specs);
 
 /// Look up a command by CLI name.
+/// The `ws rex` lifecycle action, in transport vocabulary. The
+/// tree binds it structurally into each rex leaf's
+/// [`DispatchTarget::Rex`]; front doors never re-parse the path
+/// segment to recover it. (The lifecycle itself — requests,
+/// outcomes, artifact policy — lives in `ws-rex` behind its
+/// `install` feature; this enum is only the CLI spelling.)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RexAction {
+    Setup,
+    Status,
+    Unlink,
+}
+
+impl RexAction {
+    /// Parse the subcommand token (the first token after `rex`).
+    /// A bare `ws rex` never reaches here: like every bare group,
+    /// it is the generic group-usage error at the front door.
+    pub fn from_token(sub: &str) -> WsResult<Self> {
+        match sub {
+            "setup" => Ok(Self::Setup),
+            "status" => Ok(Self::Status),
+            "unlink" => Ok(Self::Unlink),
+            _ => {
+                let suggestion = suggest_from(sub, &["setup", "status", "unlink"])
+                    .map(|s| format!(" (did you mean '{s}'?)"))
+                    .unwrap_or_default();
+                Err(WsError::usage(format!(
+                    "unknown rex command: {sub} (expected setup, status, or unlink){suggestion}"
+                )))
+            }
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            RexAction::Setup => "setup",
+            RexAction::Status => "status",
+            RexAction::Unlink => "unlink",
+        }
+    }
+}
+
+/// How one tree leaf executes. Shared inventory commands carry
+/// their descriptor handler; rex leaves carry their action
+/// (execution needs executable locations a plain `&Context`
+/// handler cannot see, and is gated on the `rex-install` feature
+/// in `crate::handlers`). Metadata — specs, flag filters, help,
+/// codegen — is unconditional either way.
+#[derive(Clone, Copy)]
+pub enum DispatchTarget {
+    Shared(
+        fn(
+            &ws_core::context::Context,
+            &crate::parse::Parsed,
+        ) -> ws_core::error::WsResult<crate::Outcome>,
+    ),
+    Rex(RexAction),
+}
+
 /// One leaf of the command tree: hierarchy is data (the path), assembled
 /// once here from each args struct's derived `PATH`. Groups (`child`,
 /// `worktree`, `rex`) are prefixes, not rows — their children are the
@@ -167,15 +233,10 @@ pub const COMMANDS: &[CommandSpec] = command_inventory!(collect_specs);
 pub struct CommandNode {
     pub path: &'static [&'static str],
     pub spec: &'static CommandSpec,
-    /// The leaf's descriptor handler, carried structurally so the
-    /// CLI invokes it directly (`None` for custom leaves like
-    /// `rex *`, whose dispatch lives in the CLI binary).
-    pub handler: Option<
-        fn(
-            &ws_core::context::Context,
-            &crate::parse::Parsed,
-        ) -> ws_core::error::WsResult<crate::Outcome>,
-    >,
+    /// Typed dispatch target, carried structurally so the CLI
+    /// invokes it directly: a shared descriptor handler, or a rex
+    /// action. Every visible leaf has one.
+    pub dispatch: Option<DispatchTarget>,
     /// Flag longs this leaf accepts; `None` = the spec's full flag set.
     /// Only `rex` leaves need it (per-action flag sets over `RexArgs`).
     pub flags: Option<&'static [&'static str]>,
@@ -188,23 +249,29 @@ const fn tree_leaf(desc: &'static CommandDescriptor) -> CommandNode {
     CommandNode {
         path: desc.path,
         spec: desc.spec,
-        handler: desc.handler,
+        dispatch: match desc.handler {
+            Some(handler) => Some(DispatchTarget::Shared(handler)),
+            None => None,
+        },
         flags: None,
         hidden: !desc.spec.cli,
     }
 }
 
-const fn tree_leaf_flags(
+/// One `rex *` leaf: the shared derived `RexArgs` spec filtered to
+/// the action's flags, with the action bound as its dispatch
+/// target at construction.
+const fn rex_leaf(
     path: &'static [&'static str],
-    spec: &'static CommandSpec,
+    action: RexAction,
     flags: &'static [&'static str],
 ) -> CommandNode {
     CommandNode {
         path,
-        spec,
-        handler: None,
+        spec: &crate::args::RexArgs::SPEC,
+        dispatch: Some(DispatchTarget::Rex(action)),
         flags: Some(flags),
-        hidden: !spec.cli,
+        hidden: false,
     }
 }
 
@@ -240,13 +307,9 @@ macro_rules! collect_tree {
         &[$(
             tree_leaf(&<$ty>::DESCRIPTOR)
         ),*,
-        tree_leaf_flags(
-            &["rex", "setup"],
-            &crate::args::RexArgs::SPEC,
-            &["config", "force"],
-        ),
-        tree_leaf_flags(&["rex", "status"], &crate::args::RexArgs::SPEC, &["config"]),
-        tree_leaf_flags(&["rex", "unlink"], &crate::args::RexArgs::SPEC, &["config"])]
+        rex_leaf(&["rex", "setup"], RexAction::Setup, &["config", "force"]),
+        rex_leaf(&["rex", "status"], RexAction::Status, &["config"]),
+        rex_leaf(&["rex", "unlink"], RexAction::Unlink, &["config"])]
     };
 }
 
@@ -334,22 +397,6 @@ pub fn resolve_command_path(argv: &[String]) -> Resolution<'_> {
         rest: &argv[i..],
         unknown: None,
     }
-}
-
-/// The help topic for argv when a `--help`/`-h` token follows the command
-/// path: the matched tree path, or the first token when nothing matched
-/// (so callers can render the unknown-topic diagnostic themselves).
-/// Delegates the walk to [`resolve_command_path`] — the one routing
-/// walk — and only adds the help-token test on its rest.
-pub fn help_topic_for(argv: &[String]) -> Option<Vec<String>> {
-    let res = resolve_command_path(argv);
-    if !res.rest.iter().any(|a| a == "--help" || a == "-h") {
-        return None;
-    }
-    if res.path.is_empty() {
-        return argv.first().cloned().map(|first| vec![first]);
-    }
-    Some(res.path.iter().map(|s| s.to_string()).collect())
 }
 
 fn edit_distance(a: &str, b: &str) -> usize {
@@ -571,31 +618,5 @@ mod tests {
         let a = argv(&[]);
         let r = resolve_command_path(&a);
         assert!(r.node.is_none() && r.unknown.is_none() && r.path.is_empty());
-    }
-
-    #[test]
-    fn help_topic_detection() {
-        assert_eq!(
-            help_topic_for(&argv(&["list", "--help"])).unwrap(),
-            ["list"]
-        );
-        assert_eq!(
-            help_topic_for(&argv(&["child", "add", "-h"])).unwrap(),
-            ["child", "add"]
-        );
-        assert_eq!(
-            help_topic_for(&argv(&["rex", "setup", "--help"])).unwrap(),
-            ["rex", "setup"]
-        );
-        assert_eq!(
-            help_topic_for(&argv(&["child", "--help"])).unwrap(),
-            ["child"]
-        );
-        assert_eq!(
-            help_topic_for(&argv(&["bogus", "--help"])).unwrap(),
-            ["bogus"]
-        );
-        assert!(help_topic_for(&argv(&["list"])).is_none());
-        assert!(help_topic_for(&argv(&[])).is_none());
     }
 }

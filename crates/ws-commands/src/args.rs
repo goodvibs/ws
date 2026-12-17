@@ -272,18 +272,21 @@ pub struct CompleteArgs {
     pub kind: CompletionKindArg,
 }
 
-/// Arguments of `ws rex setup|status|unlink`. The subcommand token is
-/// resolved by the command tree in the CLI binary (which also threads
-/// install paths); this struct carries only the flags — enough to
-/// generate the `rex` inventory row that used to be hand-written. It
-/// deliberately stays out of `command_inventory!`: the dispatch and
-/// plugin tables are for handler-driven commands, and rex has neither
-/// a plugin surface (`nu = false`) nor a `Context`-only handler. Its
-/// Nu wrappers are still generated — from the tree leaves in
-/// `command_spec` (per-action flag sets; `--force` is setup-only)
-/// over this spec — delegating to the binary through the shell-owned
-/// `rex-call` helper in `mod.nu`. `arg_usage` is empty: leaf names
-/// carry the subcommands.
+/// Arguments of `ws rex setup|status|unlink`. This struct carries
+/// only the flags — enough to generate the `rex` inventory row that
+/// used to be hand-written. It deliberately stays out of
+/// `command_inventory!`: the plugin tables are for handler-driven
+/// commands, and rex has no plugin surface (`nu = false`) — its
+/// handler needs the calling binary's executable location, which a
+/// `Context`-only handler cannot see. Instead its three tree
+/// leaves in `command_spec` carry typed
+/// `DispatchTarget::Rex(action)` targets, executed by the CLI
+/// boundary in `crate::handlers` (gated on `rex-install`) against
+/// the installer in `ws-rex`. Its Nu wrappers are still generated
+/// — from the tree leaves in `command_spec` (per-action flag sets;
+/// `--force` is setup-only) over this spec — delegating to the
+/// binary through the shell-owned `rex-call` helper in `mod.nu`.
+/// `arg_usage` is empty: leaf names carry the subcommands.
 #[derive(NuArgs, Debug, Clone, PartialEq)]
 #[nu_command(
     name = "rex",
@@ -559,23 +562,48 @@ mod tests {
     /// generation).
     #[test]
     fn registry_surfaces_agree() {
-        // Every CLI spec (except the custom-dispatched `rex` row)
-        // has exactly one tree leaf, and that leaf carries the
-        // handler structurally — no name-keyed join.
-        let cli_names: HashSet<&str> = COMMANDS
+        // Every CLI spec has exactly one tree leaf carrying a
+        // typed dispatch target structurally — no name-keyed join.
+        // Inventory commands dispatch `Shared(handler)`; the three
+        // rex leaves (one COMMANDS row, three tree leaves) dispatch
+        // `Rex(action)`. Both are present unconditionally as data;
+        // only rex *execution* is feature-gated.
+        let mut cli_names: HashSet<&str> = COMMANDS
             .iter()
             .filter(|c| c.cli && c.slug != "rex")
             .map(|c| c.cli_name)
             .collect();
+        cli_names.insert("rex setup");
+        cli_names.insert("rex status");
+        cli_names.insert("rex unlink");
         let handled: HashSet<String> = COMMAND_TREE
             .iter()
-            .filter(|n| !n.hidden && n.handler.is_some())
+            .filter(|n| !n.hidden && n.dispatch.is_some())
             .map(|n| n.display_name())
             .collect();
         assert_eq!(
             cli_names,
             handled.iter().map(|s| s.as_str()).collect::<HashSet<_>>()
         );
+        // The rex targets are the typed actions, bound at leaf
+        // construction — not re-parsed from path strings.
+        for (path, action) in [
+            (&["rex", "setup"][..], crate::command_spec::RexAction::Setup),
+            (
+                &["rex", "status"][..],
+                crate::command_spec::RexAction::Status,
+            ),
+            (
+                &["rex", "unlink"][..],
+                crate::command_spec::RexAction::Unlink,
+            ),
+        ] {
+            let node = crate::command_spec::tree_node(path).expect("rex leaf");
+            assert!(
+                matches!(node.dispatch, Some(crate::command_spec::DispatchTarget::Rex(a)) if a == action),
+                "{path:?} must dispatch Rex({action:?})"
+            );
+        }
 
         // Every registered command except rex (CLI-only lifecycle)
         // has signature metadata, reached through its descriptor.
