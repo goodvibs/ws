@@ -252,16 +252,44 @@ fn render_module_text(text: &str, ws_bin: &Path) -> WsResult<String> {
     Ok(format!("{BANNER_LINE}{binding}{body}"))
 }
 
+/// Decode a binding value: it must be one complete quoted Lua
+/// literal, optionally followed by whitespace or a `--` comment.
+/// Trailing content that is part of a larger expression
+/// (concatenation, calls) is not a binding this installer
+/// recognises — `decode_lua_string_literal` alone would accept
+/// its quoted prefix and ignore the rest.
+fn binding_value(rest: &str) -> Option<String> {
+    let bytes = rest.as_bytes();
+    if bytes.first() != Some(&b'"') {
+        return None;
+    }
+    let mut i = 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 2,
+            b'"' => {
+                let trailing = rest[i + 1..].trim();
+                if trailing.is_empty() || trailing.starts_with("--") {
+                    return decode_lua_string_literal(rest);
+                }
+                return None;
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
 /// Parse the ws binding back out of rendered module text: the
 /// first `PACKAGED_WS_BIN` assignment line, in quoted-literal
-/// form. Anything else (missing, malformed, or an older
-/// long-string form) reports no binding.
+/// form. Anything else (missing, malformed, a larger expression,
+/// or an older long-string form) reports no binding.
 fn bound_ws_bin(text: &str) -> Option<String> {
     for line in text.lines() {
         let Some(rest) = line.trim().strip_prefix(WS_BINDING) else {
             continue;
         };
-        return decode_lua_string_literal(rest);
+        return binding_value(rest);
     }
     None
 }
@@ -281,7 +309,7 @@ fn has_current_preamble(bytes: &[u8]) -> bool {
     lines.next().is_some_and(|line| {
         line.trim_start()
             .strip_prefix(WS_BINDING)
-            .is_some_and(|rest| decode_lua_string_literal(rest).is_some())
+            .is_some_and(|rest| binding_value(rest).is_some())
     })
 }
 
@@ -977,6 +1005,27 @@ mod tests {
         assert_eq!(err.code.as_str(), "busy", "{}", err.message);
         assert!(err.message.contains("unrecognized"), "{}", err.message);
         assert_eq!(std::fs::read_to_string(&module).unwrap(), malformed);
+        execute(&f.ctx, &f.paths, setup_req(true)).unwrap();
+
+        // A binding whose value is not one complete quoted literal
+        // (concatenation here) is likewise unrecognized: a quoted
+        // prefix grants no overwrite authority, and status reports
+        // no binding for it.
+        let concat = format!(
+            "{BANNER_LINE}local PACKAGED_WS_BIN = \"/opt/ws\" .. \"-custom\"\nreturn {{}}\n"
+        );
+        std::fs::write(&module, &concat).unwrap();
+        let outcome = execute(&f.ctx, &f.paths, status_req()).unwrap();
+        match &outcome {
+            InstallOutcome::Status { ws_bin, ws_ok, .. } => {
+                assert!(ws_bin.is_none() && !*ws_ok)
+            }
+            other => panic!("expected status outcome, got {other:?}"),
+        }
+        let err = execute(&f.ctx, &f.paths, setup_req(false)).unwrap_err();
+        assert_eq!(err.code.as_str(), "busy", "{}", err.message);
+        assert!(err.message.contains("unrecognized"), "{}", err.message);
+        assert_eq!(std::fs::read_to_string(&module).unwrap(), concat);
         execute(&f.ctx, &f.paths, setup_req(true)).unwrap();
         let _ = std::fs::remove_dir_all(&f.root);
     }
