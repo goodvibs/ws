@@ -9,7 +9,6 @@ Requires Rust (to build) and Git. The CLI alone needs neither Nushell nor Rex.
 ```sh
 nu install.nu            # full install (CLI + Nushell module/plugin)
 nu install.nu --no-nu    # standalone CLI only
-nu install.nu --no-rex   # accepted no-op; Rex linking stays explicit via `ws rex setup`
 nu install.nu --no-autoload  # skip the Nushell autoload shim
 ```
 

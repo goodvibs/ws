@@ -331,9 +331,7 @@ pub enum Invocation {
     Usage,
     /// `-V`/`--version`: the front door prints its own version.
     Version,
-    /// Help for a topic path (segments may carry an unmatched
-    /// first token from `ws <topic> --help`, which the renderer
-    /// falls back to full usage — historical behavior).
+    /// Help for a matched topic path.
     HelpTopic(Vec<String>),
     /// A resolved leaf with its arguments parsed.
     Command {
@@ -411,18 +409,18 @@ pub fn resolve_invocation(argv: &[String]) -> Result<Invocation, InvocationError
         return resolve_help_topic(&argv[1..]);
     }
     let res = resolve_command_path(argv);
-    // Per-command help: a `--help`/`-h` token anywhere after the
-    // matched path prints generated help, exit 0, before dispatch,
-    // argument parsing, or unknown-token errors. (An unmatched
-    // root token yields itself as the topic; the renderer falls
-    // back to full usage for it.)
-    if res.rest.iter().any(|a| a == "--help" || a == "-h") {
-        let topic: Vec<String> = if res.path.is_empty() {
-            vec![argv[0].clone()]
-        } else {
-            res.path.iter().map(|s| s.to_string()).collect()
-        };
-        return Ok(Invocation::HelpTopic(topic));
+    // Per-command help: a `--help`/`-h` token after a matched path
+    // prints generated help, exit 0, before dispatch or argument
+    // parsing. An unmatched segment before `--help` is an unknown
+    // command, exactly as without `--help`; `--help` itself as the
+    // unmatched segment (group help, e.g. `ws child --help`) still
+    // resolves to the matched group.
+    let help_after_match =
+        res.unknown.is_none() || matches!(res.unknown.as_deref(), Some("--help" | "-h"));
+    if help_after_match && res.rest.iter().any(|a| a == "--help" || a == "-h") {
+        return Ok(Invocation::HelpTopic(
+            res.path.iter().map(|s| s.to_string()).collect(),
+        ));
     }
     let Some(node) = res.node else {
         return Err(resolve_unknown(&res));
@@ -439,9 +437,8 @@ pub fn resolve_invocation(argv: &[String]) -> Result<Invocation, InvocationError
     Ok(Invocation::Command { node, parsed })
 }
 
-/// `ws help [topic...]`: walk matched tree segments; an unmatched
-/// tail is ignored, matching the historical `ws help child bogus`
-/// -> group help behavior. An unmatched FIRST token is an error.
+/// `ws help [topic...]`: walk matched tree segments; any unmatched
+/// segment is an unknown help topic error.
 fn resolve_help_topic(args: &[String]) -> Result<Invocation, InvocationError> {
     if args.is_empty() {
         return Ok(Invocation::Usage);
@@ -450,15 +447,20 @@ fn resolve_help_topic(args: &[String]) -> Result<Invocation, InvocationError> {
     for token in args {
         match tree_child_segment(&path, token) {
             Some(segment) => path.push(segment),
-            None => break,
+            None => {
+                let siblings: Vec<&str> = tree_children(&path)
+                    .iter()
+                    .map(|c| c.path[path.len()])
+                    .collect();
+                let hint = suggest_from(token, &siblings)
+                    .map(|s| format!("did you mean '{s}'? Run 'ws help' for usage."))
+                    .unwrap_or_else(|| "Run 'ws help' for usage.".to_string());
+                return Err(usage_err(
+                    WsError::usage(format!("unknown help topic: {token}")),
+                    Some(hint),
+                ));
+            }
         }
-    }
-    if path.is_empty() {
-        let topic = &args[0];
-        return Err(usage_err(
-            WsError::usage(format!("unknown help topic: {topic}")),
-            Some(suggest_hint(topic)),
-        ));
     }
     Ok(Invocation::HelpTopic(
         path.iter().map(|s| s.to_string()).collect(),
@@ -466,9 +468,7 @@ fn resolve_help_topic(args: &[String]) -> Result<Invocation, InvocationError> {
 }
 
 /// Group/unknown diagnostics from a tree resolution with no leaf:
-/// one shared shape for every group, except an unknown `rex`
-/// subcommand, which keeps its richer wording from
-/// `RexAction::from_token`.
+/// one shared shape for every group.
 fn resolve_unknown(res: &crate::command_spec::Resolution<'_>) -> InvocationError {
     let group = res.path.join(" ");
     let segments: Vec<&str> = tree_children(&res.path)
@@ -481,9 +481,6 @@ fn resolve_unknown(res: &crate::command_spec::Resolution<'_>) -> InvocationError
                 WsError::usage(format!("unknown command: {unknown}")),
                 Some(suggest_hint(unknown)),
             );
-        }
-        if group == "rex" {
-            return usage_err(RexAction::from_token(unknown).unwrap_err(), None);
         }
         let suggestion = suggest_from(unknown, &segments)
             .map(|s| format!(" (did you mean '{s}'?)"))
@@ -534,17 +531,19 @@ mod tests {
             Invocation::HelpTopic(path) => assert_eq!(path, vec!["worktree"]),
             _ => panic!("expected help topic"),
         }
-        // Historical: `ws help child bogus` ignores the unmatched tail.
-        match resolve_invocation(&argv(&["help", "child", "bogus"])).unwrap() {
+        // Group help via `--help` on the group itself still resolves.
+        match resolve_invocation(&argv(&["child", "--help"])).unwrap() {
             Invocation::HelpTopic(path) => assert_eq!(path, vec!["child"]),
             _ => panic!("expected help topic"),
         }
-        // Unmatched root topic keeps itself (renderer falls back to
-        // full usage) instead of erroring.
-        match resolve_invocation(&argv(&["bogus", "--help"])).unwrap() {
-            Invocation::HelpTopic(path) => assert_eq!(path, vec!["bogus"]),
-            _ => panic!("expected help topic"),
-        }
+        // An unmatched help tail is an unknown help topic.
+        let err = resolve_invocation(&argv(&["help", "child", "bogus"])).unwrap_err();
+        assert_eq!(err.error.message, "unknown help topic: bogus");
+        // --help does not rescue an unmatched command segment.
+        let err = resolve_invocation(&argv(&["bogus", "--help"])).unwrap_err();
+        assert_eq!(err.error.message, "unknown command: bogus");
+        let err = resolve_invocation(&argv(&["child", "bogus", "--help"])).unwrap_err();
+        assert_eq!(err.error.message, "unknown child command: bogus");
     }
 
     #[test]
@@ -556,7 +555,7 @@ mod tests {
             err.hint.as_deref(),
             Some("did you mean 'list'? Run 'ws help' for usage.")
         );
-        // Unknown rex subcommand keeps its richer wording.
+        // Unknown rex subcommand uses the shared group diagnostic.
         let err = resolve_invocation(&argv(&["rex", "bogus"])).unwrap_err();
         assert!(
             err.error.message.contains("unknown rex command: bogus"),

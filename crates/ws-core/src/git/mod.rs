@@ -308,7 +308,7 @@ mod tests {
         // Git could not even launch: capture fails instead of
         // reading the failure as "nothing configured".
         let launched = GitOutput {
-            code: Some(127),
+            code: None,
             stdout: Vec::new(),
             stderr: b"could not run git: nope".to_vec(),
             launch_failed: true,

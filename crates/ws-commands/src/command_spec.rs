@@ -18,7 +18,6 @@
 //! `mod.nu`, and dynamic completion content (discovery-driven).
 
 use nu_bridge::{CmdFlag, CmdPositional, OutputKind};
-use ws_core::error::{WsError, WsResult};
 
 /// One command in the inventory.
 pub struct CommandSpec {
@@ -181,25 +180,6 @@ pub enum RexAction {
 }
 
 impl RexAction {
-    /// Parse the subcommand token (the first token after `rex`).
-    /// A bare `ws rex` never reaches here: like every bare group,
-    /// it is the generic group-usage error at the front door.
-    pub fn from_token(sub: &str) -> WsResult<Self> {
-        match sub {
-            "setup" => Ok(Self::Setup),
-            "status" => Ok(Self::Status),
-            "unlink" => Ok(Self::Unlink),
-            _ => {
-                let suggestion = suggest_from(sub, &["setup", "status", "unlink"])
-                    .map(|s| format!(" (did you mean '{s}'?)"))
-                    .unwrap_or_default();
-                Err(WsError::usage(format!(
-                    "unknown rex command: {sub} (expected setup, status, or unlink){suggestion}"
-                )))
-            }
-        }
-    }
-
     pub fn as_str(&self) -> &'static str {
         match self {
             RexAction::Setup => "setup",

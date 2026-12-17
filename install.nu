@@ -53,7 +53,6 @@ def copy-exe [source: path, dest: path] {
 def main [
     --no-autoload   # Do not create the Nushell autoload/ws.nu shim
     --no-nu         # Install only the standalone CLI (no module/plugin files)
-    --no-rex        # Accepted for compatibility; the Rex module is rendered by `ws rex setup`
     --skip-build    # Reuse existing target/release binaries
 ] {
     let repo_root = $env.FILE_PWD | path expand
@@ -87,7 +86,7 @@ def main [
     # 3. Rex module: `ws rex setup` renders the template embedded in the ws
     # binary and links it beside your Rex entry file. There is nothing to
     # copy here; copying the raw (unbound) template over the managed module
-    # path would clobber a working installation. (--no-rex is a no-op.)
+    # path would clobber a working installation.
     print "Rex integration: run `ws rex setup` to link the session adapter"
 
     # 4. Nushell module + plugin binary.

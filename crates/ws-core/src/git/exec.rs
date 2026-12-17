@@ -16,8 +16,9 @@ pub struct GitOutput {
     pub stderr: Vec<u8>,
     /// True when the process could not be launched at all (spawn
     /// failure), as opposed to Git running and exiting nonzero.
-    /// `code` remains `Some(127)` for compatibility with existing
-    /// failure handling; this flag is the internal distinction.
+    /// `code` is `None` when no process produced an exit status
+    /// (spawn failure, or death by signal); this flag marks the
+    /// spawn-failure case specifically.
     pub launch_failed: bool,
 }
 
@@ -93,7 +94,7 @@ impl GitRunner for SubprocessGitRunner {
                 launch_failed: false,
             },
             Err(e) => GitOutput {
-                code: Some(127),
+                code: None,
                 stdout: Vec::new(),
                 stderr: format!("could not run git: {e}").into_bytes(),
                 launch_failed: true,
