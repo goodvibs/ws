@@ -443,8 +443,8 @@ fn leaf_component(path: &str) -> String {
 /// error untouched.
 ///
 /// This is deliberately a separate operation from strict target
-/// resolution (not a permissive mode of it): the Rex adapter's close
-/// flow needs the identity a deleted workspace had, and adapters must
+/// resolution (not a permissive mode of it): `ws path --lenient`
+/// needs the identity a deleted workspace had, and adapters must
 /// not re-implement it.
 pub fn resolve_absent_workspace_path(ctx: &Context, target: Option<&str>) -> WsResult<PathBuf> {
     let Some(target) = target else {

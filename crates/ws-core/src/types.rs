@@ -225,9 +225,8 @@ impl EffectKind {
     }
 
     /// Whether executing this effect consumes the entry's directory
-    /// contents. Preview `consumes_contents` (and Rex eligibility,
-    /// which reads it) depend on this; unlinking an alias never
-    /// consumes its target's contents.
+    /// contents. Preview `consumes_contents` depends on this;
+    /// unlinking an alias never consumes its target's contents.
     pub fn consumes_contents(&self) -> bool {
         match self {
             EffectKind::RemoveDir | EffectKind::RemoveWorktree => true,

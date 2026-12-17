@@ -16,7 +16,6 @@ pub const ENV_KEYS: &[&str] = &[
     "PATH",
     "REX_CONFIG",
     "WS_REX_LUA",
-    "WS_REX_HELPER",
 ];
 
 /// Typed snapshot of the environment variables core selection reads.
@@ -33,7 +32,6 @@ pub struct CapturedEnv {
     pub path: Option<String>,
     pub rex_config: Option<String>,
     pub ws_rex_lua: Option<String>,
-    pub ws_rex_helper: Option<String>,
 }
 
 impl CapturedEnv {
@@ -52,7 +50,6 @@ impl CapturedEnv {
                 "PATH" => captured.path = Some(value),
                 "REX_CONFIG" => captured.rex_config = Some(value),
                 "WS_REX_LUA" => captured.ws_rex_lua = Some(value),
-                "WS_REX_HELPER" => captured.ws_rex_helper = Some(value),
                 _ => {}
             }
         }
@@ -73,7 +70,6 @@ impl CapturedEnv {
             "PATH" => self.path.as_deref(),
             "REX_CONFIG" => self.rex_config.as_deref(),
             "WS_REX_LUA" => self.ws_rex_lua.as_deref(),
-            "WS_REX_HELPER" => self.ws_rex_helper.as_deref(),
             _ => None,
         }
     }
@@ -93,9 +89,6 @@ pub struct Settings {
     pub config_path: PathBuf,
     /// State root for lock files (`$XDG_STATE_HOME/ws` or `~/.local/state/ws`).
     pub state_dir: PathBuf,
-    /// State home without the `ws` suffix, for adapters with their own
-    /// state subdirectory (the Rex session registry).
-    pub state_home: PathBuf,
     /// Data home (`$XDG_DATA_HOME` or `~/.local/share`).
     pub data_dir: PathBuf,
 }
@@ -109,14 +102,12 @@ impl Settings {
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("/"));
         let config_path = select_config_path(captured, &home, cwd);
-        let state_home = state_home_for(captured, &home);
         let state_dir = select_state_dir(captured, &home, cwd);
         let data_dir = select_data_dir(captured, &home, cwd);
         Settings {
             home,
             config_path,
             state_dir,
-            state_home,
             data_dir,
         }
     }
@@ -192,10 +183,6 @@ impl Context {
 
     pub fn state_dir(&self) -> &Path {
         &self.settings.state_dir
-    }
-
-    pub fn state_home(&self) -> &Path {
-        &self.settings.state_home
     }
 
     pub fn data_dir(&self) -> &Path {
@@ -281,10 +268,9 @@ fn select_state_dir(captured: &CapturedEnv, home: &Path, cwd: &Path) -> PathBuf 
     state_home_for(captured, home).join("ws")
 }
 
-/// State home without the `ws` suffix: absolute `$XDG_STATE_HOME`, else
-/// `~/.local/state`. For adapters with their own state subdirectory (the
-/// Rex session registry).
-pub fn state_home_for(captured: &CapturedEnv, home: &Path) -> PathBuf {
+/// State home: absolute `$XDG_STATE_HOME`, else `~/.local/state`.
+/// (The `ws` suffix for lock files is added by [`select_state_dir`].)
+fn state_home_for(captured: &CapturedEnv, home: &Path) -> PathBuf {
     if let Some(xdg) = captured
         .xdg_state_home
         .as_deref()
@@ -424,7 +410,6 @@ mod tests {
         assert_eq!(ctx.home(), Path::new("/home/u"));
         assert_eq!(ctx.config_path(), Path::new("/xdg/ws/config.toml"));
         assert_eq!(ctx.state_dir(), Path::new("/home/u/.local/state/ws"));
-        assert_eq!(ctx.state_home(), Path::new("/home/u/.local/state"));
         assert_eq!(ctx.data_dir(), Path::new("/home/u/.local/share"));
         // Blank HOME collapses to "/".
         let ctx = Context::from_env_pairs(PathBuf::from("/work"), env(&[("HOME", " ")]));

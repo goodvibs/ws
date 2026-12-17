@@ -13,7 +13,7 @@ nu install.nu --no-rex   # accepted no-op; Rex linking stays explicit via `ws re
 nu install.nu --no-autoload  # skip the Nushell autoload shim
 ```
 
-The installer builds release binaries with Cargo and installs into `~/.local/bin` (`ws`, `ws-rex-helper`) and `~/.local/share/ws` (plugin binary). The Rex Lua module is not copied by the installer — `ws rex setup` renders it from the template embedded in the `ws` binary. It never seeds a config file. Two steps stay explicit:
+The installer builds release binaries with Cargo and installs into `~/.local/bin` (`ws`) and `~/.local/share/ws` (plugin binary). The Rex Lua module is not copied by the installer — `ws rex setup` renders it from the template embedded in the `ws` binary. It never seeds a config file. Two steps stay explicit:
 
 - Nushell plugin registration (once): `plugin add ~/.local/share/ws/nu_plugin_ws`
 - Rex linking: `ws rex setup` (see below)
@@ -88,7 +88,7 @@ Use `.worktreeinclude` in the source repo to copy local files such as ignored do
 
 ## Rex integration (optional)
 
-With Rex installed, `ws rex setup` links the adapter module beside your Rex entry file (it never edits the entry file itself; add `require("ws_rex").setup()` there). `ws rex status` and `ws rex unlink` manage the link. `ws rex status` always prints its report and exits 0 when inspection succeeds, even if bindings are broken — check health in the payload (`ws rex status --json | jq -e '.ws_ok and .store_ok'`), not the exit code. Sessions are keyed by workspace address: picking a workspace focuses its existing session exactly as left; first open starts one shell at the workspace root (custom layouts run only at creation). Removing a workspace through Rex keeps its terminals open and forgets only the associations for confirmed deletions; closing sessions is always explicit by exact ID. Plain `ws rm` never touches Rex state.
+With Rex installed, `ws rex setup` links the adapter module beside your Rex entry file (it never edits the entry file itself; add `require("ws_rex").setup()` there). `ws rex status` and `ws rex unlink` manage the link. `ws rex status` always prints its report and exits 0 when inspection succeeds, even if the bound `ws` binary is missing — check health in the payload (`ws rex status --json | jq -e '.ws_ok'`), not the exit code. The adapter is stateless: picking a workspace starts one shell at the workspace root (custom layouts run at creation), and opening the same workspace again creates another session — use Rex's own UI to switch between sessions. There is no close/associate/remove action; plain `ws rm` never touches Rex sessions.
 
 ## Upgrading from the Nushell implementation
 
@@ -109,19 +109,16 @@ ws-commands  transport: one structural descriptor per command binds typed
              diagnostic projection ({code,message,details}), codegen sources.
 front doors  ws-cli (standalone `ws`), ws-nu (`nu_plugin_ws`), ws-gen
              (regeneration tooling). Thin: parse, dispatch, render.
-ws-rex       sibling library + `ws-rex-helper` binary: versioned JSON
-             protocol (v3; `probe` also reports coordinator capabilities),
-             SQLite session registry and Rust session coordinator
-             (prepare_open / settle_create / reconcile_claim) behind the
-             `helper` feature, and the Rex module installer behind the
-             `install` feature (sha2 only — no SQLite). Depends on
-             ws-core only; ws-commands reaches the installer through an
-             optional, defaults-off edge that only ws-cli enables.
+ws-rex       sibling installer library: renders the Rex Lua module
+             deterministically from the embedded template (artifact
+             format v3, with v1/v2 migration) and binds the absolute
+             `ws` path. Depends on ws-core only; ws-commands reaches
+             it through an optional edge that only ws-cli enables.
 ```
 
-Each command's arguments are declared once on a typed args struct; the `NuArgs` derive in `nu-bridge-derive` generates the inventory row, the Nushell signature metadata, and the single parser both front doors share (via `nu-bridge`'s `ArgSource`, implemented by the CLI tokenizer and by the plugin's reduced call values). The plugin is one generic command instantiation (`nu_bridge::cmd`) fed by `ws-nu` hooks (context, error mapping, outcome rendering, completions). Context and settings are built once at each composition root from a captured environment; core never reads process env itself. The Lua Rex adapter is a host adapter only — Rex RPCs, the picker, the validated layout callback — while lifecycle decisions over registry state live in the `ws-rex` coordinator; Lua uses the coordinator only when `probe` reports protocol ≥ 3 with both capability markers, otherwise the legacy per-operation flow, so mixed-version installs keep working.
+Each command's arguments are declared once on a typed args struct; the `NuArgs` derive in `nu-bridge-derive` generates the inventory row, the Nushell signature metadata, and the single parser both front doors share (via `nu-bridge`'s `ArgSource`, implemented by the CLI tokenizer and by the plugin's reduced call values). The plugin is one generic command instantiation (`nu_bridge::cmd`) fed by `ws-nu` hooks (context, error mapping, outcome rendering, completions). Context and settings are built once at each composition root from a captured environment; core never reads process env itself. The Lua Rex adapter is stateless — Rex RPCs, the picker, the validated layout callback, exactly one `session.create` per open — and persists nothing; there is no helper binary or registry.
 
-The mechanical regions of `nu/ws/mod.nu` and `integrations/rex/ws.lua` are generated from the same descriptors — regenerate and verify with `cargo run -p ws-gen -- write` / `-- check`. `ws rex setup` renders the canonical template embedded in `ws-rex` deterministically (artifact format v2: banner + metadata line + quoted-literal path bindings preamble, all covered by the body SHA-256); `ws rex status` verifies the installed module against those digests (current / stale / legacy / modified / unknown — setup refuses modified or unknown without `--force` and never executes a helper bound by a modified artifact) and reports the bound helper's protocol and coordinator support.
+The mechanical regions of `nu/ws/mod.nu` and `integrations/rex/ws.lua` are generated from the same descriptors — regenerate and verify with `cargo run -p ws-gen -- write` / `-- check`. `ws rex setup` renders the canonical template embedded in `ws-rex` deterministically (artifact format v3: banner + metadata line + quoted-literal `ws` path binding preamble, covered by the body SHA-256); `ws rex status` verifies the installed module against those digests (current / stale / legacy / modified / unknown — setup refuses modified or unknown without `--force`) and reports whether the bound `ws` binary is executable. Intact v1/v2 installations migrate to v3 on setup.
 
 ## Verification
 

@@ -1,10 +1,14 @@
 #!/usr/bin/env nu
-# Disposable Rex server smoke test for the Rust adapter.
-#   cargo build -p ws-cli -p ws-rex
+# Disposable Rex server smoke test for the stateless Lua adapter.
+#   cargo build -p ws-cli
 #   nu --no-config-file tests/rust_rex_smoke.nu
-# Spins up a throwaway Rex server (temp HOME/XDG/socket), exercises
-# open/resume/lineage-recovery/keep-terminals-remove/close-remove through
-# the real Lua adapter + ws-rex-helper, then tears everything down.
+# Spins up a throwaway Rex server (temp HOME/XDG/socket), renders the
+# adapter via the real `ws rex setup` (embedded template, bound ws
+# path — the exercise PATH deliberately excludes the build dir),
+# exercises always-create opens (duplicates accepted), obsolete
+# session_id rejection, absent close/associate/remove actions, and
+# plain `ws rm` leaving sessions alone; restarts the server and
+# verifies opens are still stateless. No registry is ever created.
 use std/assert
 
 def --wrapped checked [bin: string, ...args: string] {
@@ -17,6 +21,10 @@ def --wrapped checked [bin: string, ...args: string] {
 
 def --wrapped rx [...args: string] {
     checked $env.REX_BIN --autostart=false -S $env.REX_SERVER --timeout 15s ...$args
+}
+
+def rx_result [...args: string] {
+    ^$env.REX_BIN --autostart=false -S $env.REX_SERVER --timeout 15s ...$args | complete
 }
 
 def action [name: string, ...args: string] {
@@ -42,45 +50,56 @@ def exercise [--restored] {
     let proj = ($work | path join proj)
     let proj2 = ($work | path join proj2)
     if not $restored {
-        let first = (action smoke_open $"path=($proj)")
+        let first = (action workspace_session_open $"path=($proj)")
         assert equal $first.existing false
         let s1 = $first.session_id
         assert equal (ids) [$s1]
-        # Resume focuses the existing session and launches nothing.
-        let again = (action smoke_open $"path=($proj)")
-        assert equal $again.existing true
-        assert equal $again.session_id $s1
-        let other = (action smoke_open $"path=($proj2)")
+        # Stateless: a second open of the same workspace creates a
+        # second (duplicate) session instead of resuming the first.
+        let again = (action workspace_session_open $"path=($proj)")
+        assert equal $again.existing false
+        assert not ($again.session_id == $s1)
+        let other = (action workspace_session_open $"path=($proj2)")
         assert equal $other.existing false
         assert not ($other.session_id == $s1)
+        assert not ($other.session_id == $again.session_id)
+        assert equal (ids) ([$s1 $again.session_id $other.session_id] | sort)
         $other.session_id | save --force ($env.WS_SANDBOX | path join proj2.session)
-        $s1 | save --force ($env.WS_SANDBOX | path join proj.session)
-        # Registry lives beside the other state, keyed by address.
-        assert (($env.XDG_STATE_HOME | path join workspace-sessions registry.sqlite3) | path exists)
-        # Keep-terminals removal: directory goes, session + terminal stay.
-        let removed = (action smoke_remove $"target=($proj)")
-        assert equal $removed.removed true
-        assert equal $removed.partial false
-        assert equal $removed.session_destroyed false
-        assert (($removed.sessions | where session_id == $s1 | first).detached == true)
-        assert equal (ids) ([$s1 $other.session_id] | sort)
+        # session_id is obsolete and rejected, creating nothing.
+        let before = (ids)
+        let rej = (rx_result do workspace_session_open $"path=($proj2)" $"session_id=($other.session_id)" -- --json)
+        assert ($rej.exit_code != 0)
+        assert (($rej.stderr | str contains "session_id") or ($rej.stdout | str contains "session_id"))
+        assert equal (ids) $before
+        # Registered surface: production actions present, removed
+        # actions (and their bindings) absent from the listing.
+        let listing = (rx actions)
+        assert ($listing | str contains "workspace_session_open")
+        assert ($listing | str contains "workspace_session_picker")
+        assert ($listing | str contains "workspace_session_create")
+        assert ($listing | str contains "worktree_session_create")
+        assert ($listing | str contains "worktree_session_new")
+        assert not ($listing | str contains "workspace_session_close")
+        assert not ($listing | str contains "workspace_session_associate")
+        assert not ($listing | str contains "workspace_session_remove")
+        # No registry anywhere: the adapter persists nothing.
+        assert not (($env.XDG_STATE_HOME | path join workspace-sessions registry.sqlite3) | path exists)
+        # Plain `ws rm` removes the directory and never touches
+        # sessions: all three terminals stay open.
+        checked $env.WS_CLI rm --force $proj | ignore
         assert not ($proj | path exists)
-        # A new occupant of the same address gets a fresh session.
-        mkdir $proj
-        let fresh = (action smoke_open $"path=($proj)")
-        assert equal $fresh.existing false
-        assert not ($fresh.session_id == $s1)
+        assert equal (ids) $before
     } else {
+        # After a server restart opens are still stateless: opening
+        # proj2 creates a fresh session rather than resuming the
+        # pre-restart one.
         let s2 = (open --raw ($env.WS_SANDBOX | path join proj2.session) | str trim)
-        # Restart recovery by verified lineage + exact ID.
-        let reopened = (action smoke_open $"path=($proj2)")
-        assert equal $reopened.existing true
-        assert equal $reopened.session_id $s2
-        # Explicit close_sessions destroys by exact ID.
-        let removed = (action smoke_remove $"target=($proj2)" "close_sessions=true")
-        assert equal $removed.removed true
-        assert equal $removed.session_destroyed true
-        assert not ($s2 in (ids))
+        let reopened = (action workspace_session_open $"path=($proj2)")
+        assert equal $reopened.existing false
+        assert not ($reopened.session_id == $s2)
+        assert ($reopened.session_id in (ids))
+        assert ($s2 in (ids))
+        assert not (($env.XDG_STATE_HOME | path join workspace-sessions registry.sqlite3) | path exists)
     }
 }
 
@@ -110,10 +129,7 @@ start
 '#
     let root = ($env.FILE_PWD | path dirname | path expand)
     let ws_bin = ($root | path join target debug ws)
-    let helper = ($root | path join target debug ws-rex-helper)
-    for b in [$ws_bin $helper] {
-        if not ($b | path exists) { error make {msg: $"missing ($b); run cargo build -p ws-cli -p ws-rex first"} }
-    }
+    if not ($ws_bin | path exists) { error make {msg: $"missing ($ws_bin); run cargo build -p ws-cli first"} }
     let tmp = (mktemp -d -p /tmp ws-rex-smoke.XXXXXX | path expand)
     let result = try {
         mkdir ($tmp | path join home)
@@ -131,16 +147,21 @@ start
             $"work = \"($tmp | path join work)\""
         ] | str join (char nl)) + (char nl))
             | save --force ($tmp | path join cfg ws.toml)
-        # Real setup path: renders bindings + links the module beside init.lua.
-        with-env {
-            HOME: ($tmp | path join home)
-            XDG_CONFIG_HOME: ($tmp | path join cfg)
-            XDG_DATA_HOME: ($tmp | path join data)
-            XDG_STATE_HOME: ($tmp | path join state)
-            WS_REX_LUA: ($root | path join integrations rex ws.lua)
-            WS_REX_HELPER: $helper
-        } {
-            checked $ws_bin rex setup --config ($tmp | path join cfg rex init.lua) | ignore
+        # Real setup path: renders the embedded template with only
+        # the ws path bound, links it beside init.lua. Run under
+        # `env -i` so an inherited WS_REX_LUA/WS_REX_HELPER from the
+        # developer environment cannot leak into the exercise.
+        let setup_envs = [
+            $"HOME=($tmp | path join home)"
+            'PATH=/usr/bin:/bin:/usr/sbin:/sbin'
+            $"XDG_CONFIG_HOME=($tmp | path join cfg)"
+            $"XDG_DATA_HOME=($tmp | path join data)"
+            $"XDG_STATE_HOME=($tmp | path join state)"
+            $"WS_CONFIG=($tmp | path join cfg ws.toml)"
+        ]
+        let setup = (^/usr/bin/env -i ...$setup_envs $ws_bin rex setup --config ($tmp | path join cfg rex init.lua) | complete)
+        if $setup.exit_code != 0 {
+            error make {msg: $"ws rex setup failed: ($setup.stderr)($setup.stdout)"}
         }
         assert (($tmp | path join cfg rex ws_rex.lua) | path exists)
         let rex_bin = (which rex | where type == external | first | get path)
@@ -150,7 +171,7 @@ start
             $"XDG_CACHE_HOME=($tmp | path join cache)" $"XDG_STATE_HOME=($tmp | path join state)"
             $"REX_RUNTIME_DIR=($tmp | path join run)" 'REX_AUTOSTART=false'
             $"REX_SERVER=unix://($tmp | path join run server.sock)" $"REX_CONFIG=($tmp | path join cfg rex init.lua)"
-            $"WS_CONFIG=($tmp | path join cfg ws.toml)" $"WS_SANDBOX=($tmp)" $"REX_BIN=($rex_bin)"
+            $"WS_CONFIG=($tmp | path join cfg ws.toml)" $"WS_SANDBOX=($tmp)" $"REX_BIN=($rex_bin)" $"WS_CLI=($ws_bin)"
         ]
         let proc = (^/usr/bin/env -i ...$envs /bin/sh -c $script smoke $nu.current-exe ($env.FILE_PWD | path join rust_rex_smoke.nu) | complete)
         if $proc.exit_code != 0 {

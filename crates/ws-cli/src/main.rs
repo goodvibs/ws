@@ -1,7 +1,7 @@
 //! Standalone `ws` CLI: resolves argv via `ws-commands`, builds a
 //! core `Context`, executes through the transport boundary, and
-//! renders results. Ordinary commands never probe Rex, require
-//! Nushell, or create a session registry.
+//! renders results. Ordinary commands never touch Rex and never
+//! require Nushell.
 
 use std::io::{BufRead, IsTerminal, Write};
 use std::process::ExitCode;

@@ -171,8 +171,8 @@ pub const COMMANDS: &[CommandSpec] = command_inventory!(collect_specs);
 /// tree binds it structurally into each rex leaf's
 /// [`DispatchTarget::Rex`]; front doors never re-parse the path
 /// segment to recover it. (The lifecycle itself — requests,
-/// outcomes, artifact policy — lives in `ws-rex` behind its
-/// `install` feature; this enum is only the CLI spelling.)
+/// outcomes, artifact policy — lives in `ws-rex`; this enum is
+/// only the CLI spelling.)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RexAction {
     Setup,

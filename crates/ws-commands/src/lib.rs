@@ -44,4 +44,4 @@ pub enum Outcome {
 /// only with the `rex-install` feature (the standalone CLI enables
 /// it; Nushell and code generation do not).
 #[cfg(feature = "rex-install")]
-pub use ws_rex::install::{ArtifactClass, ArtifactInfo, InstallOutcome, ProbeOutcome};
+pub use ws_rex::install::{ArtifactClass, ArtifactInfo, InstallOutcome};

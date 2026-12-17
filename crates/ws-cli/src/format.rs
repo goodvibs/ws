@@ -259,7 +259,7 @@ fn shell_quote(path: &str) -> String {
 
 /// Human text for one `ws rex` lifecycle outcome.
 pub fn rex(outcome: &ws_commands::InstallOutcome) -> String {
-    use ws_commands::{ArtifactClass, InstallOutcome, ProbeOutcome};
+    use ws_commands::{ArtifactClass, InstallOutcome};
     match outcome {
         InstallOutcome::Setup {
             already_linked,
@@ -299,30 +299,12 @@ pub fn rex(outcome: &ws_commands::InstallOutcome) -> String {
             module,
             entry_file,
             ws_bin,
-            store_bin,
             ws_ok,
-            store_ok,
             artifact,
-            probe,
         } => {
-            let binding = |bin: &Option<String>, ok: bool| match bin {
+            let binding = match ws_bin {
                 None => "not configured".to_string(),
-                Some(p) => format!("{}  {p}", if ok { "ok" } else { "unavailable" }),
-            };
-            let (protocol, coordinator) = match probe {
-                ProbeOutcome::Answered {
-                    protocol,
-                    coordinator,
-                } => (
-                    protocol.to_string(),
-                    if *coordinator {
-                        "supported".to_string()
-                    } else {
-                        "not supported".to_string()
-                    },
-                ),
-                ProbeOutcome::Unavailable => ("unavailable".to_string(), "unknown".to_string()),
-                ProbeOutcome::NotAttempted => ("not probed".to_string(), "not probed".to_string()),
+                Some(p) => format!("{}  {p}", if *ws_ok { "ok" } else { "unavailable" }),
             };
             let mut chunks = vec![
                 "Rex module linked.".to_string(),
@@ -332,20 +314,10 @@ pub fn rex(outcome: &ws_commands::InstallOutcome) -> String {
                     ("Module", module.display().to_string()),
                     ("Config", entry_file.display().to_string()),
                 ]),
-                section(
-                    "Bindings",
-                    &fields(&[
-                        ("ws", binding(ws_bin, *ws_ok)),
-                        ("ws-rex-helper", binding(store_bin, *store_ok)),
-                    ]),
-                ),
-                section(
-                    "Helper",
-                    &fields(&[("Protocol", protocol), ("Coordinator", coordinator)]),
-                ),
+                section("Bindings", &fields(&[("ws", binding)])),
             ];
             let config_arg = shell_quote(&entry_file.display().to_string());
-            let bindings_broken = !ws_ok || !store_ok;
+            let bindings_broken = !ws_ok;
             let hint = match artifact.classification {
                 ArtifactClass::Modified | ArtifactClass::Unknown => {
                     let what = if artifact.classification == ArtifactClass::Modified {
@@ -355,7 +327,7 @@ pub fn rex(outcome: &ws_commands::InstallOutcome) -> String {
                     };
                     if bindings_broken {
                         format!(
-                            "hint: run `ws rex setup --force --config {config_arg}` to replace the {what} and restore the bindings."
+                            "hint: run `ws rex setup --force --config {config_arg}` to replace the {what} and restore the binding."
                         )
                     } else {
                         format!(
@@ -371,7 +343,7 @@ pub fn rex(outcome: &ws_commands::InstallOutcome) -> String {
                     };
                     if bindings_broken {
                         format!(
-                            "hint: run `ws rex setup --config {config_arg}` {action} and restore the bindings."
+                            "hint: run `ws rex setup --config {config_arg}` {action} and restore the binding."
                         )
                     } else {
                         format!("hint: run `ws rex setup --config {config_arg}` {action}.")
@@ -380,7 +352,7 @@ pub fn rex(outcome: &ws_commands::InstallOutcome) -> String {
                 ArtifactClass::Current => {
                     if bindings_broken {
                         format!(
-                            "hint: run `ws rex setup --config {config_arg}` to restore the missing bindings."
+                            "hint: run `ws rex setup --config {config_arg}` to restore the missing binding."
                         )
                     } else {
                         String::new()
@@ -771,8 +743,7 @@ USAGE:
         use ws_commands::ArtifactClass;
         ws_commands::ArtifactInfo {
             legacy: classification == ArtifactClass::Legacy,
-            format: Some(2),
-            protocol: Some(3),
+            format: Some(3),
             template_sha256: Some("0e16".to_string()),
             intact: classification != ArtifactClass::Modified,
             current: classification == ArtifactClass::Current,
@@ -780,25 +751,18 @@ USAGE:
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn rex_status(
         classification: ws_commands::ArtifactClass,
         ws_bin: Option<String>,
-        store_bin: Option<String>,
         ws_ok: bool,
-        store_ok: bool,
-        probe: ws_commands::ProbeOutcome,
     ) -> ws_commands::InstallOutcome {
         ws_commands::InstallOutcome::Status {
             link: rex_path("cfg/rex/ws_rex.lua"),
             module: rex_path("data/ws/rex/ws.lua"),
             entry_file: rex_path("cfg/rex/init.lua"),
             ws_bin,
-            store_bin,
             ws_ok,
-            store_ok,
             artifact: rex_artifact(classification),
-            probe,
         }
     }
 
@@ -834,113 +798,67 @@ USAGE:
 
     #[test]
     fn rex_status_goldens() {
-        use ws_commands::{ArtifactClass, ProbeOutcome};
+        use ws_commands::ArtifactClass;
         let (link, module, entry) = (
             "/tmp/demo/cfg/rex/ws_rex.lua",
             "/tmp/demo/data/ws/rex/ws.lua",
             "/tmp/demo/cfg/rex/init.lua",
         );
-        let (ws, store) = ("/tmp/demo/bin/ws", "/tmp/demo/bin/ws-rex-helper");
+        let ws = "/tmp/demo/bin/ws";
         let top = |word: &str| {
             format!(
                 "Rex module linked.\n\nArtifact: {word}\nLink    : {link}\nModule  : {module}\nConfig  : {entry}"
             )
         };
-        let bindings_ok =
-            format!("Bindings:\n  ws           : ok  {ws}\n  ws-rex-helper: ok  {store}");
-        // Healthy: probed helper, no remediation.
+        let bindings_ok = format!("Bindings:\n  ws: ok  {ws}");
+        // Healthy: current artifact, working ws binding, no hint.
         assert_eq!(
             super::rex(&rex_status(
                 ArtifactClass::Current,
                 Some(ws.to_string()),
-                Some(store.to_string()),
                 true,
-                true,
-                ProbeOutcome::Answered {
-                    protocol: 3,
-                    coordinator: true,
-                },
             )),
-            format!(
-                "{}\n\n{bindings_ok}\n\nHelper:\n  Protocol   : 3\n  Coordinator: supported",
-                top("current")
-            )
+            format!("{}\n\n{bindings_ok}", top("current"))
         );
-        // Broken helper binding: report stays on the success path;
-        // the probe was never attempted (helper not executable).
+        // Bound ws binary is not executable: report stays on the
+        // success path with a restore hint.
         assert_eq!(
             super::rex(&rex_status(
                 ArtifactClass::Current,
                 Some(ws.to_string()),
-                Some(store.to_string()),
-                true,
                 false,
-                ProbeOutcome::NotAttempted,
             )),
             format!(
-                "{}\n\nBindings:\n  ws           : ok  {ws}\n  ws-rex-helper: unavailable  {store}\n\nHelper:\n  Protocol   : not probed\n  Coordinator: not probed\n\nhint: run `ws rex setup --config {entry}` to restore the missing bindings.",
+                "{}\n\nBindings:\n  ws: unavailable  {ws}\n\nhint: run `ws rex setup --config {entry}` to restore the missing binding.",
                 top("current")
             )
         );
-        // Modified artifact: never probed, --force remediation.
+        // Modified artifact: --force remediation.
         assert_eq!(
             super::rex(&rex_status(
                 ArtifactClass::Modified,
                 Some(ws.to_string()),
-                Some(store.to_string()),
                 true,
-                true,
-                ProbeOutcome::NotAttempted,
             )),
             format!(
-                "{}\n\n{bindings_ok}\n\nHelper:\n  Protocol   : not probed\n  Coordinator: not probed\n\nhint: run `ws rex setup --force --config {entry}` to replace the locally modified module.",
+                "{}\n\n{bindings_ok}\n\nhint: run `ws rex setup --force --config {entry}` to replace the locally modified module.",
                 top("modified")
             )
         );
-        // Probe attempted (executable helper, intact artifact) but
-        // unanswered: `unavailable`/`unknown`, no hint.
+        // Unconfigured binding.
         assert_eq!(
-            super::rex(&rex_status(
-                ArtifactClass::Current,
-                Some(ws.to_string()),
-                Some(store.to_string()),
-                true,
-                true,
-                ProbeOutcome::Unavailable,
-            )),
+            super::rex(&rex_status(ArtifactClass::Current, None, false)),
             format!(
-                "{}\n\n{bindings_ok}\n\nHelper:\n  Protocol   : unavailable\n  Coordinator: unknown",
+                "{}\n\nBindings:\n  ws: not configured\n\nhint: run `ws rex setup --config {entry}` to restore the missing binding.",
                 top("current")
             )
         );
-        // Unconfigured bindings.
-        assert_eq!(
-            super::rex(&rex_status(
-                ArtifactClass::Current,
-                None,
-                None,
-                false,
-                false,
-                ProbeOutcome::NotAttempted,
-            )),
-            format!(
-                "{}\n\nBindings:\n  ws           : not configured\n  ws-rex-helper: not configured\n\nHelper:\n  Protocol   : not probed\n  Coordinator: not probed\n\nhint: run `ws rex setup --config {entry}` to restore the missing bindings.",
-                top("current")
-            )
-        );
-        // Combined modified artifact + missing helper binding: one
+        // Combined modified artifact + missing binding: one
         // coherent --force remediation.
         assert_eq!(
-            super::rex(&rex_status(
-                ArtifactClass::Modified,
-                Some(ws.to_string()),
-                None,
-                true,
-                false,
-                ProbeOutcome::NotAttempted,
-            )),
+            super::rex(&rex_status(ArtifactClass::Modified, None, false)),
             format!(
-                "{}\n\nBindings:\n  ws           : ok  {ws}\n  ws-rex-helper: not configured\n\nHelper:\n  Protocol   : not probed\n  Coordinator: not probed\n\nhint: run `ws rex setup --force --config {entry}` to replace the locally modified module and restore the bindings.",
+                "{}\n\nBindings:\n  ws: not configured\n\nhint: run `ws rex setup --force --config {entry}` to replace the locally modified module and restore the binding.",
                 top("modified")
             )
         );

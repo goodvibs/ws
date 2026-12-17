@@ -12,13 +12,11 @@
 //! ws-commands ─────────── transport: argv parsing, descriptors,
 //!     ^                    diagnostics projection, codegen sources.
 //! ws-cli / ws-nu / ws-gen  front doors (thin rendering/dispatch).
-//! ws-rex ──────────────── sibling: depends on ws-core only; the Lua
-//!                          adapter drives it over stdin/stdout JSON.
-//!                          Its `install` feature (module installer)
-//!                          is an optional, defaults-off edge from
-//!                          ws-commands only — never direct from a
-//!                          front door, so rusqlite/uuid stay out of
-//!                          standalone CLI builds.
+//! ws-rex ──────────────── sibling: depends on ws-core only; the
+//!                          Rex module installer. The ws-commands
+//!                          edge to it is optional (behind
+//!                          `rex-install`, enabled by ws-cli alone)
+//!                          — never direct from a front door.
 //! ```
 //!
 //! Dependency edges are read from `cargo metadata` JSON (package
@@ -174,8 +172,8 @@ fn commands_sits_between_core_and_front_doors() {
         "ws-commands builds on ws-core: {deps:?}"
     );
     // `ws-rex` is the one deliberate exception above core: the
-    // optional, install-only edge pinned by
-    // `commands_rex_edge_is_install_only` below.
+    // optional installer edge pinned by
+    // `commands_rex_edge_is_installer_only` below.
     for banned in ["ws-cli", "ws-nu", "ws-gen"] {
         assert!(
             !deps.contains(banned),
@@ -185,15 +183,13 @@ fn commands_sits_between_core_and_front_doors() {
 }
 
 #[test]
-fn commands_rex_edge_is_install_only() {
-    // The rex installer lives in ws-rex behind its `install`
-    // feature. ws-commands may depend on it only optionally, with
-    // default features off (so the helper's rusqlite/uuid stay out
-    // of install-only builds) and only the `install` feature
-    // requested. The `rex-install` feature that activates the edge
-    // is enabled by ws-cli alone (asserted below; front doors also
-    // have no direct ws-rex edge — see
-    // `front_doors_do_not_depend_on_each_other`).
+fn commands_rex_edge_is_installer_only() {
+    // The rex installer lives in ws-rex. ws-commands may depend on
+    // it only optionally and must request no features on the edge
+    // (ws-rex has none: it is installer-only). The `rex-install`
+    // feature that activates the edge is enabled by ws-cli alone
+    // (asserted below; front doors also have no direct ws-rex
+    // edge — see `front_doors_do_not_depend_on_each_other`).
     let edges = dep_edges();
     let edge = edges
         .get(&("ws-commands".to_string(), "ws-rex".to_string()))
@@ -202,14 +198,14 @@ fn commands_rex_edge_is_install_only() {
         edge.optional,
         "ws-commands -> ws-rex must be optional (rex-install feature): {edge:?}"
     );
-    assert!(
-        !edge.uses_default_features,
-        "ws-commands -> ws-rex must disable default features (no rusqlite/uuid): {edge:?}"
-    );
     assert_eq!(
         edge.features,
-        vec!["install".to_string()],
-        "ws-commands -> ws-rex must request only the install feature: {edge:?}"
+        Vec::<String>::new(),
+        "ws-commands -> ws-rex must request no features: {edge:?}"
+    );
+    assert!(
+        edge.uses_default_features,
+        "ws-commands -> ws-rex keeps default features (ws-rex has none to add): {edge:?}"
     );
     // Exclusive activation: only ws-cli turns the edge on (via
     // `ws-commands/rex-install`); the Nu plugin and the generator
@@ -236,7 +232,16 @@ fn rex_depends_on_core_only() {
         deps.contains("ws-core"),
         "ws-rex builds on ws-core: {deps:?}"
     );
-    for banned in ["ws-commands", "ws-cli", "ws-nu", "ws-gen"] {
+    // ws-rex is installer-only: no SQLite store, no helper deps.
+    for banned in [
+        "ws-commands",
+        "ws-cli",
+        "ws-nu",
+        "ws-gen",
+        "rusqlite",
+        "uuid",
+        "libsqlite3-sys",
+    ] {
         assert!(
             !deps.contains(banned),
             "ws-rex must not depend on {banned}: {deps:?}"

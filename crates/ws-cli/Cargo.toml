@@ -12,7 +12,7 @@ path = "src/main.rs"
 [dependencies]
 ws-core = { path = "../ws-core" }
 # The CLI is the only front door that enables rex installation:
-# ws-commands then depends on ws-rex[install] (no SQLite deps).
+# ws-commands then depends on ws-rex (the installer).
 # ws-cli itself never depends on ws-rex directly.
 ws-commands = { path = "../ws-commands", features = ["rex-install"] }
 nu-bridge = { path = "../nu-bridge", default-features = false }

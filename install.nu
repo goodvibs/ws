@@ -64,7 +64,7 @@ def main [
     # 1. Build the release binaries.
     if not $skip_build {
         print "Building release binaries (cargo)…"
-        ^cargo build --release --locked --manifest-path ($repo_root | path join 'Cargo.toml') -p ws-cli -p ws-nu -p ws-rex
+        ^cargo build --release --locked --manifest-path ($repo_root | path join 'Cargo.toml') -p ws-cli -p ws-nu
         if $env.LAST_EXIT_CODE != 0 {
             error make {msg: "cargo build failed"}
         }
@@ -72,8 +72,7 @@ def main [
     let release = $repo_root | path join 'target' 'release'
     let ws_bin = $release | path join 'ws'
     let plugin_bin = $release | path join 'nu_plugin_ws'
-    let helper_bin = $release | path join 'ws-rex-helper'
-    for needed in [$ws_bin $helper_bin] {
+    for needed in [$ws_bin] {
         if not ($needed | path exists) {
             error make {msg: $"missing build artifact ($needed); run without --skip-build"}
         }
@@ -82,9 +81,8 @@ def main [
         error make {msg: $"missing build artifact ($plugin_bin); run without --skip-build"}
     }
 
-    # 2. Standalone CLI (+ Rex store helper beside it).
+    # 2. Standalone CLI.
     copy-exe $ws_bin ($local_bin | path join 'ws')
-    copy-exe $helper_bin ($local_bin | path join 'ws-rex-helper')
 
     # 3. Rex module: `ws rex setup` renders the template embedded in the ws
     # binary and links it beside your Rex entry file. There is nothing to

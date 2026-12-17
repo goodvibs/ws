@@ -341,19 +341,22 @@ fn cli_help_surface() {
 #[test]
 fn rex_template_keeps_installer_binding_points() {
     // Behavioral contract, not source-text: the canonical template
-    // keeps the two `nil` binding points the installer substitutes.
+    // keeps the `nil` ws binding point the installer substitutes,
+    // and no longer carries a store-helper binding point.
     // That setup renders them as quoted literals under the artifact
     // header (and status parses them back) is exercised end-to-end
     // by `rex_install_binary_lifecycle_and_overwrite_protection`
     // below and by the installer's own unit tests in `ws-rex`.
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     let lua = std::fs::read_to_string(root.join("integrations/rex/ws.lua")).unwrap();
-    for key in ["PACKAGED_WS_BIN", "PACKAGED_STORE_BIN"] {
-        assert!(
-            lua.contains(&format!("local {key} = nil")),
-            "template must keep the {key} binding point"
-        );
-    }
+    assert!(
+        lua.contains("local PACKAGED_WS_BIN = nil"),
+        "template must keep the PACKAGED_WS_BIN binding point"
+    );
+    assert!(
+        !lua.contains("local PACKAGED_STORE_BIN = nil"),
+        "template must not carry a store-helper binding point"
+    );
 }
 
 #[test]
@@ -392,34 +395,13 @@ fn rex_install_binary_lifecycle_and_overwrite_protection() {
     let fx = Fixture::new();
     let data_home = fx.root.join("data-home");
     let config_home = fx.root.join("config-home");
-    let stub_log = fx.root.join("probe.log");
-    // Stub helper: logs every probe invocation and answers with a
-    // protocol-3 coordinator-capable probe response.
-    let stub = fx.root.join("ws-rex-helper-stub");
-    std::fs::write(
-        &stub,
-        format!(
-            "#!/bin/sh\necho probe >> {}\ncat >/dev/null\n\
-             printf '{{\"protocol\":3,\"capabilities\":\
-             [\"revision_bound_prepare\",\"generation_settlement\"]}}\\n'\n",
-            stub_log.display()
-        ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
-    // A second executable the binding edit can point at: if status
-    // wrongly probed the edited binding, this script's probe would
-    // land in the same log.
-    let other_stub = fx.root.join("other-helper");
-    std::fs::write(
-        &other_stub,
-        format!(
-            "#!/bin/sh\necho probe >> {}\ncat >/dev/null\n",
-            stub_log.display()
-        ),
-    )
-    .unwrap();
+    // A stand-in executable for binding edits: an edited binding is
+    // never executed (there is no helper left to probe), but legacy
+    // pre-metadata recognition requires bound paths to be executable.
+    let other_stub = fx.root.join("other-ws");
+    std::fs::write(&other_stub, "#!/bin/sh\nexit 0\n").unwrap();
     std::fs::set_permissions(&other_stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let exe = PathBuf::from(env!("CARGO_BIN_EXE_ws"));
     let module = data_home.join("ws").join("rex").join("ws.lua");
     let run_rex = |args: &[&str]| -> Output {
         Command::new(env!("CARGO_BIN_EXE_ws"))
@@ -430,7 +412,6 @@ fn rex_install_binary_lifecycle_and_overwrite_protection() {
             .env("PATH", std::env::var("PATH").unwrap_or_default())
             .env("XDG_DATA_HOME", &data_home)
             .env("XDG_CONFIG_HOME", &config_home)
-            .env("WS_REX_HELPER", &stub)
             .env_remove("REX_CONFIG")
             .env_remove("WS_REX_LUA")
             .env_remove("XDG_STATE_HOME")
@@ -439,8 +420,8 @@ fn rex_install_binary_lifecycle_and_overwrite_protection() {
     };
     let stderr = |out: &Output| String::from_utf8_lossy(&out.stderr).into_owned();
 
-    // Fresh setup installs a current artifact; status probes the
-    // bound helper (log line) and reports protocol + coordinator.
+    // Fresh setup installs a current (format v3) artifact; status
+    // reports the artifact and the single ws binding.
     let out = run_rex(&["rex", "setup"]);
     assert!(out.status.success(), "fresh setup: {}", stderr(&out));
     assert!(module.exists(), "module rendered at {}", module.display());
@@ -449,26 +430,26 @@ fn rex_install_binary_lifecycle_and_overwrite_protection() {
     let status = stdout_json(&out);
     assert_eq!(status["artifact"]["classification"], "current");
     assert_eq!(status["artifact"]["current"], true);
-    assert_eq!(status["helper_protocol"], 3);
-    assert_eq!(status["helper_coordinator"], true);
-    assert!(stub_log.exists(), "status must probe an intact artifact");
+    assert_eq!(status["artifact"]["format"], 3);
+    assert_eq!(status["ws_ok"], true);
+    let obj = status.as_object().unwrap();
+    assert!(!obj.contains_key("helper_protocol"), "{status}");
+    assert!(!obj.contains_key("helper_coordinator"), "{status}");
+    assert!(!obj.contains_key("store_bin"), "{status}");
+    assert!(!obj.contains_key("store_ok"), "{status}");
 
-    // Binding-only edit: detected as modified, the edited binding
-    // is never executed, and setup refuses without --force.
+    // Binding-only edit: detected as modified, and setup refuses
+    // without --force.
     let edited = std::fs::read_to_string(&module).unwrap().replace(
-        &stub.to_string_lossy().into_owned(),
+        &exe.to_string_lossy().into_owned(),
         &other_stub.to_string_lossy(),
     );
     std::fs::write(&module, &edited).unwrap();
-    let _ = std::fs::remove_file(&stub_log);
     let out = run_rex(&["rex", "status", "--json"]);
     assert!(out.status.success(), "edited status: {}", stderr(&out));
     let status = stdout_json(&out);
     assert_eq!(status["artifact"]["classification"], "modified");
     assert_eq!(status["artifact"]["intact"], false);
-    assert!(status["helper_protocol"].is_null(), "{status}");
-    assert!(status["helper_coordinator"].is_null(), "{status}");
-    assert!(!stub_log.exists(), "modified artifact must not be probed");
     let out = run_rex(&["rex", "setup"]);
     assert!(!out.status.success(), "setup must refuse a modified module");
     assert!(
@@ -480,13 +461,13 @@ fn rex_install_binary_lifecycle_and_overwrite_protection() {
     let out = run_rex(&["rex", "setup", "--force"]);
     assert!(out.status.success(), "forced setup: {}", stderr(&out));
 
-    // Downgrading the header to format=1/protocol=2 yields an
-    // intact v1 artifact (the v2 digest covers the same bytes the
-    // v1 rules cover): migratable without force. Editing its
-    // body makes it modified v1: refused without force.
+    // Downgrading the header to format=1 yields an intact v1
+    // artifact (the v3 digest covers the same bytes the v1 rules
+    // cover): migratable without force. Editing its body makes it
+    // modified v1: refused without force.
     let v1 = std::fs::read_to_string(&module)
         .unwrap()
-        .replace("format=2 protocol=3", "format=1 protocol=2");
+        .replace("format=3", "format=1");
     std::fs::write(&module, &v1).unwrap();
     let out = run_rex(&["rex", "status", "--json"]);
     assert!(out.status.success(), "v1 status: {}", stderr(&out));
@@ -498,7 +479,7 @@ fn rex_install_binary_lifecycle_and_overwrite_protection() {
     assert!(out.status.success(), "v1 migration: {}", stderr(&out));
     let v1_edited = std::fs::read_to_string(&module)
         .unwrap()
-        .replace("format=2 protocol=3", "format=1 protocol=2")
+        .replace("format=3", "format=1")
         .replace("local M = {}", "local M = { -- edited\n}");
     std::fs::write(&module, &v1_edited).unwrap();
     let out = run_rex(&["rex", "setup"]);
@@ -553,7 +534,6 @@ fn rex_install_binary_lifecycle_and_overwrite_protection() {
             .env("PATH", std::env::var("PATH").unwrap_or_default())
             .env("XDG_DATA_HOME", &data_home)
             .env("XDG_CONFIG_HOME", &config_home)
-            .env("WS_REX_HELPER", &stub)
             .env_remove("REX_CONFIG")
             .env_remove("WS_REX_LUA")
             .env_remove("XDG_STATE_HOME")
@@ -596,9 +576,27 @@ fn rex_install_binary_lifecycle_and_overwrite_protection() {
 
     // Doctor model: a successfully produced status report for a
     // broken installation is result data (stdout, exit 0, empty
-    // stderr) in both modes. Remove the bound stub helper after
-    // setup so the artifact stays intact while the binding breaks.
-    std::fs::remove_file(&stub).unwrap();
+    // stderr) in both modes. Install via a deletable copy of the
+    // ws binary, then remove the copy so the artifact stays intact
+    // while its ws binding breaks.
+    let ws_copy = fx.root.join("ws-copy");
+    std::fs::copy(&exe, &ws_copy).unwrap();
+    std::fs::set_permissions(&ws_copy, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let out = Command::new(&ws_copy)
+        .args(["rex", "setup", "--force"])
+        .current_dir(&fx.case)
+        .env("HOME", &fx.home)
+        .env("WS_CONFIG", fx.root.join("config.toml"))
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env("XDG_DATA_HOME", &data_home)
+        .env("XDG_CONFIG_HOME", &config_home)
+        .env_remove("REX_CONFIG")
+        .env_remove("WS_REX_LUA")
+        .env_remove("XDG_STATE_HOME")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "copy setup: {}", stderr(&out));
+    std::fs::remove_file(&ws_copy).unwrap();
     let out = run_rex(&["rex", "status"]);
     assert!(
         out.status.success(),
@@ -618,25 +616,7 @@ fn rex_install_binary_lifecycle_and_overwrite_protection() {
     assert!(stderr(&out).is_empty());
     let status = stdout_json(&out);
     assert_eq!(status["artifact"]["classification"], "current");
-    assert_eq!(status["ws_ok"], true);
-    assert_eq!(status["store_ok"], false);
-    let obj = status.as_object().unwrap();
-    assert!(obj.contains_key("helper_protocol"), "{status}");
-    assert!(obj.contains_key("helper_coordinator"), "{status}");
-    assert_eq!(status["helper_protocol"], serde_json::Value::Null);
-
-    // Restore the stub helper (same script as the fixture head).
-    std::fs::write(
-        &stub,
-        format!(
-            "#!/bin/sh\necho probe >> {}\ncat >/dev/null\n\
-             printf '{{\"protocol\":3,\"capabilities\":\
-             [\"revision_bound_prepare\",\"generation_settlement\"]}}\\n'\n",
-            stub_log.display()
-        ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(status["ws_ok"], false);
 
     // Failed inspections stay errors: module missing behind an
     // otherwise correct symlink, and invalid UTF-8 module bytes.

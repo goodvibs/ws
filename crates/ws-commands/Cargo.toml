@@ -7,13 +7,13 @@ description = "Transport command layer above ws-core: argument types, parsing, r
 
 [features]
 # CLI-only rex installation dispatch. The installer lives in
-# ws-rex behind its `install` feature (no SQLite/registry deps);
-# only the standalone CLI enables this. ws-nu/ws-gen never do.
+# ws-rex; only the standalone CLI enables this. ws-nu/ws-gen
+# never do.
 rex-install = ["dep:ws-rex"]
 
 [dependencies]
 ws-core = { path = "../ws-core" }
-ws-rex = { path = "../ws-rex", optional = true, default-features = false, features = ["install"] }
+ws-rex = { path = "../ws-rex", optional = true }
 nu-bridge = { path = "../nu-bridge", default-features = false }
 nu-bridge-derive = { path = "../nu-bridge-derive" }
 lexopt = "0.3"

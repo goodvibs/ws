@@ -227,10 +227,6 @@ fn execute_rex(cli: &CliContext, action: RexAction, p: &Parsed) -> WsResult<CliO
     validate_force(action, p.has("force"))?;
     p.exactly(0, "arguments")?;
     let paths = ws_rex::install::InstallPaths {
-        exe_dir: cli
-            .exe
-            .as_ref()
-            .and_then(|e| e.parent().map(|x| x.to_path_buf())),
         ws_bin: cli.exe.as_ref().map(|e| ws_rex::install::absolute(e)),
     };
     let config = p.get("config").map(|s| s.to_string());
@@ -256,12 +252,10 @@ fn execute_rex(_cli: &CliContext, _action: RexAction, _p: &Parsed) -> WsResult<C
 
 /// The single JSON projection for a successful `ws rex` outcome:
 /// one `"status":"ok"` envelope per variant, artifact details via
-/// the derived `Serialize` on `ArtifactInfo`. `NotAttempted` and
-/// `Unavailable` probes both project to nulls (the human renderer
-/// distinguishes them via the typed `ProbeOutcome`).
+/// the derived `Serialize` on `ArtifactInfo`.
 #[cfg(feature = "rex-install")]
 pub fn rex_json_value(outcome: &ws_rex::install::InstallOutcome) -> serde_json::Value {
-    use ws_rex::install::{InstallOutcome, ProbeOutcome};
+    use ws_rex::install::InstallOutcome;
     match outcome {
         InstallOutcome::Setup {
             already_linked,
@@ -282,31 +276,17 @@ pub fn rex_json_value(outcome: &ws_rex::install::InstallOutcome) -> serde_json::
             module,
             entry_file,
             ws_bin,
-            store_bin,
             ws_ok,
-            store_ok,
             artifact,
-            probe,
         } => {
-            let (helper_protocol, helper_coordinator) = match probe {
-                ProbeOutcome::Answered {
-                    protocol,
-                    coordinator,
-                } => (Some(*protocol), Some(*coordinator)),
-                _ => (None, None),
-            };
             serde_json::json!({
                 "status": "ok",
                 "link": link.to_string_lossy(),
                 "module": module.to_string_lossy(),
                 "entry_file": entry_file.to_string_lossy(),
                 "ws_bin": ws_bin,
-                "store_bin": store_bin,
                 "ws_ok": ws_ok,
-                "store_ok": store_ok,
                 "artifact": serde_json::to_value(artifact).unwrap_or(serde_json::Value::Null),
-                "helper_protocol": helper_protocol,
-                "helper_coordinator": helper_coordinator,
             })
         }
         InstallOutcome::Unlink {
