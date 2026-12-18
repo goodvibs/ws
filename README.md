@@ -4,24 +4,24 @@
 
 ## Install
 
-Requires Rust (to build) and Git. The CLI alone needs neither Nushell nor Rex.
+Requires Rust (to build) and Git. The CLI alone needs neither Nushell nor Rex. Install whichever components you want — from a checkout with `install.sh` (plain `sh`, no Nushell interpreter needed), or from the Homebrew tap, which tracks `main` until the first tagged release:
 
 ```sh
-nu install.nu            # full install (CLI + Nushell module/plugin)
-nu install.nu --no-nu    # standalone CLI only
-nu install.nu --no-autoload  # skip the Nushell autoload shim
+# From a clone:
+./install.sh               # CLI + Nushell plugin/module
+./install.sh --no-nu       # standalone CLI only
+./install.sh --no-cli      # Nushell plugin/module only
+./install.sh --no-autoload # skip the Nushell autoload shim
+
+# From Homebrew (separate formulae, install any combination):
+brew install goodvibs/tap/ws     # CLI only (no Nushell dependency)
+brew install goodvibs/tap/ws-nu  # Nushell plugin + module (pulls in ws)
 ```
 
-The installer builds release binaries with Cargo and installs into `~/.local/bin` (`ws`) and `~/.local/share/ws` (plugin binary). The Rex Lua module is not copied by the installer — `ws rex setup` renders it from the template embedded in the `ws` binary. It never seeds a config file. Two steps stay explicit:
+The installer builds release binaries with Cargo and installs into `~/.local/bin` (`ws`) and `~/.local/share/ws` (plugin binary), symlinking `nu/ws` into Nushell's scripts directory. The Rex Lua module is not copied by the installer — `ws rex setup` renders it from the template embedded in the `ws` binary. It never seeds a config file. Two steps stay explicit:
 
-- Nushell plugin registration (once): `plugin add ~/.local/share/ws/nu_plugin_ws`
+- Nushell plugin registration (once): `plugin add ~/.local/share/ws/nu_plugin_ws` (Homebrew: `plugin add $(brew --prefix ws-nu)/libexec/nu_plugin_ws`). The plugin binary is protocol-locked to Nushell **0.117.0**.
 - Rex linking: `ws rex setup` (see below)
-
-Homebrew installs the base CLI only (no Nushell dependency):
-
-```sh
-brew install goodvibs/tap/ws
-```
 
 Re-running the installer upgrades in place; your config and manifests are untouched.
 
