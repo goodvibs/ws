@@ -4,14 +4,12 @@
 //! data), and maps errors to labeled errors carrying the stable domain
 //! code plus a compact JSON details object in the help text.
 
-use nu_bridge::{CompletionArg, SigMeta};
 use nu_plugin::{serve_plugin, EngineInterface, MsgPackSerializer, Plugin};
-use nu_protocol::{DynamicSuggestion, LabeledError, Span, Value};
+use nu_protocol::{LabeledError, Span, Value};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use ws_commands::Outcome;
 use ws_core::context::{Context, ENV_KEYS};
-use ws_core::discovery;
 use ws_core::error::WsError;
 use ws_core::types::{ChildRmOutcome, RemovalOutcome};
 
@@ -100,64 +98,18 @@ fn to_value<T: serde::Serialize>(v: &T, span: Span) -> Result<Value, LabeledErro
         .map_err(|e| LabeledError::new(format!("could not serialize result: {e}")))
 }
 
-fn suggestions(items: Vec<String>, span: Span) -> Vec<DynamicSuggestion> {
-    items
-        .into_iter()
-        .map(|item| DynamicSuggestion {
-            value: item,
-            span: Some(span),
-            ..DynamicSuggestion::default()
-        })
-        .collect()
-}
-
 // ---------------------------------------------------------------------------
 // Commands
 
 /// The `ws` glue for the bridge's generic plugin command, supplied as
 /// explicit hooks: per-call context from the engine, domain errors as
-/// labeled errors, erased outcomes as native values, and discovery-
-/// driven completions keyed by the generated completion annotations.
+/// labeled errors, erased outcomes as native values.
 static HOOKS: nu_bridge::Hooks<Context, WsError, Outcome> = nu_bridge::Hooks {
     build_ctx: context,
     bridge_error: ws_commands::diagnostic::bridge_error,
     map_error: labeled,
     render: outcome_value,
-    complete: complete_args,
 };
-
-fn complete_args(
-    meta: &SigMeta,
-    ctx: &Context,
-    span: Span,
-    target: &CompletionArg,
-) -> Option<Vec<DynamicSuggestion>> {
-    // Per-argument dispatch: the completion key declared on the exact
-    // argument being completed selects the suggestion source.
-    let key = match target {
-        CompletionArg::Positional(i) => meta.positionals.get(*i).and_then(|p| p.completion),
-        CompletionArg::Flag(name) => meta
-            .flags
-            .iter()
-            .find(|f| f.long == name.as_str())
-            .and_then(|f| f.completion),
-    };
-    // The declared key parses into the core `CompletionKind`
-    // vocabulary (the same parse codegen resolves through
-    // `completion_tag`); unknown keys fail descriptor validation
-    // at generation time (see command_spec tests), never silently
-    // here. Kinds are completed by the shell wrappers via
-    // `ws complete kinds`.
-    match key.and_then(|k| k.parse::<ws_core::types::CompletionKind>().ok()) {
-        Some(ws_core::types::CompletionKind::Groups) => {
-            Some(suggestions(discovery::group_completions(ctx), span))
-        }
-        Some(ws_core::types::CompletionKind::Targets) => {
-            Some(suggestions(discovery::target_completions(ctx), span))
-        }
-        _ => None,
-    }
-}
 
 /// Render one erased handler outcome as native Nushell values.
 fn outcome_value(outcome: &Outcome, span: Span) -> Result<Value, LabeledError> {

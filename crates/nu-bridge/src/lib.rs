@@ -13,8 +13,8 @@
 //!   same generated metadata ([`SigMeta`]).
 //!
 //! Everything host-specific stays with the host: building the per-call
-//! context, mapping errors, rendering outcomes, and providing dynamic
-//! completions are explicit hooks ([`plugin::Hooks`]). The bridge's own
+//! context, mapping errors, and rendering outcomes are explicit hooks
+//! ([`plugin::Hooks`]). The bridge's own
 //! error type ([`Error`]) is a single usage variant; hosts convert it
 //! into their domain error at their front doors.
 //!
@@ -36,7 +36,7 @@ pub mod source;
 pub use args::{HandleArgs, NuArgs};
 pub use error::Error;
 #[cfg(feature = "plugin")]
-pub use plugin::{build_signature, cmd, CompletionArg, GenericCmd, Hooks};
+pub use plugin::{build_signature, cmd, GenericCmd, Hooks};
 pub use sigmeta::{
     CmdFlag, CmdPositional, CmdSpec, OutputKind, SigFlag, SigMeta, SigPositional, SigShape,
 };

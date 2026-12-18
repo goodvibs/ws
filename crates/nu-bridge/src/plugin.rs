@@ -1,7 +1,7 @@
 //! The generic Nushell plugin command: one `SimplePluginCommand`
 //! implementation serves every registered command, parameterized by its
 //! typed args struct. Everything host-specific — building the call
-//! context, mapping errors, rendering outcomes, providing completions —
+//! context, mapping errors, rendering outcomes —
 //! is supplied explicitly through [`Hooks`].
 
 use crate::args::{HandleArgs, NuArgs};
@@ -9,7 +9,7 @@ use crate::error::Error;
 use crate::sigmeta::{OutputKind, SigMeta, SigShape};
 use crate::source::{CallValue, CallValues};
 use nu_plugin::{EngineInterface, EvaluatedCall, Plugin, PluginCommand, SimplePluginCommand};
-use nu_protocol::{DynamicSuggestion, LabeledError, Signature, Span, SyntaxShape, Type, Value};
+use nu_protocol::{LabeledError, Signature, Span, SyntaxShape, Type, Value};
 use std::marker::PhantomData;
 
 /// Build a plugin `Signature` from generated metadata for one command.
@@ -46,24 +46,6 @@ pub fn build_signature(meta: &SigMeta, plugin_name: &str) -> Signature {
     sig
 }
 
-/// Which argument of a command a completion request is for, reduced
-/// from Nushell's `ArgType` so hosts (and tests) need not depend on
-/// `nu_protocol` types to reason about completion targets.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CompletionArg {
-    /// Index into `SigMeta::positionals`.
-    Positional(usize),
-    /// Flag long name (no leading dashes).
-    Flag(String),
-}
-
-fn completion_target(arg: &nu_protocol::engine::ArgType<'_>) -> CompletionArg {
-    match arg {
-        nu_protocol::engine::ArgType::Positional(i) => CompletionArg::Positional(*i),
-        nu_protocol::engine::ArgType::Flag(name) => CompletionArg::Flag(name.to_string()),
-    }
-}
-
 /// Host-supplied glue for the generic plugin command. All fields are
 /// plain function pointers so one `Hooks` value can be `static` and
 /// shared by every registered command.
@@ -78,10 +60,6 @@ pub struct Hooks<Ctx, E, Out> {
     pub map_error: fn(E) -> LabeledError,
     /// Render a handler outcome as a native Nushell value.
     pub render: fn(&Out, Span) -> Result<Value, LabeledError>,
-    /// Dynamic completions for the specific argument being completed
-    /// (`target`), if any. The host maps that argument's `SigMeta`
-    /// completion key to a suggestion source.
-    pub complete: fn(&SigMeta, &Ctx, Span, &CompletionArg) -> Option<Vec<DynamicSuggestion>>,
 }
 
 /// The one plugin command implementation: every registered command is
@@ -151,23 +129,6 @@ where
         let outcome = args.handle(&ctx).map_err(self.hooks.map_error)?;
         (self.hooks.render)(&outcome, call.head)
     }
-
-    #[allow(
-        deprecated,
-        reason = "nu 0.117 dynamic-completion hook forwards the deprecated ExperimentalMarker; no replacement API yet"
-    )]
-    fn get_dynamic_completion(
-        &self,
-        _plugin: &P,
-        engine: &EngineInterface,
-        call: nu_plugin::DynamicCompletionCall,
-        arg_type: nu_protocol::engine::ArgType<'_>,
-        _marker: nu_protocol::engine::ExperimentalMarker,
-    ) -> Option<Vec<DynamicSuggestion>> {
-        let ctx = (self.hooks.build_ctx)(engine);
-        let target = completion_target(&arg_type);
-        (self.hooks.complete)(&A::SIGMETA, &ctx, call.call.head, &target)
-    }
 }
 
 impl From<&EvaluatedCall> for CallValues {
@@ -190,24 +151,5 @@ impl From<&EvaluatedCall> for CallValues {
                 .map(|(n, v)| (n.item.clone(), v.as_ref().map(convert)))
                 .collect(),
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use nu_protocol::engine::ArgType;
-    use std::borrow::Cow;
-
-    #[test]
-    fn completion_target_maps_arg_type() {
-        assert_eq!(
-            completion_target(&ArgType::Positional(2)),
-            CompletionArg::Positional(2)
-        );
-        assert_eq!(
-            completion_target(&ArgType::Flag(Cow::Borrowed("group"))),
-            CompletionArg::Flag("group".to_string())
-        );
     }
 }

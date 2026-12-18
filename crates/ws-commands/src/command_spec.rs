@@ -83,8 +83,8 @@ pub const fn ws_spec(spec: &nu_bridge::CmdSpec) -> CommandSpec {
 /// declares completion sources as strings (bridge-opaque);
 /// application code parses them into the core [`CompletionKind`]
 /// vocabulary and projects back through this single mapping —
-/// codegen tags and the Nu completion hook both resolve through
-/// it, and descriptor validation fails regeneration on any
+/// codegen tags resolve through it, and descriptor validation
+/// fails regeneration on any
 /// declared key the core parse rejects.
 pub const fn completion_tag(kind: ws_core::types::CompletionKind) -> &'static str {
     kind.as_str()
