@@ -10,13 +10,17 @@ description = "Transport command layer above ws-core: argument types, parsing, r
 # ws-rex; only the standalone CLI enables this. ws-nu/ws-gen
 # never do.
 rex-install = ["dep:ws-rex"]
+# CLI-only clap parsing (leaf Args derives + cli_parse tree). Only
+# the standalone CLI enables this, mirroring rex-install above:
+# ws-nu/ws-gen build this crate without clap at all.
+cli = ["dep:clap"]
 
 [dependencies]
 ws-core = { path = "../ws-core" }
 ws-rex = { path = "../ws-rex", optional = true }
+clap = { version = "4", optional = true, default-features = false, features = ["std", "derive", "help", "usage", "error-context", "suggestions"] }
 nu-bridge = { path = "../nu-bridge", default-features = false }
 nu-bridge-derive = { path = "../nu-bridge-derive" }
-lexopt = "0.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 

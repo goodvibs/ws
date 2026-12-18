@@ -2,19 +2,22 @@
 //!
 //! This crate owns everything that differs per front door surface but
 //! must agree across them: typed transport argument structs (one
-//! declaration parsed identically by CLI and Nushell), the CLI
-//! tokenizer, the structural command inventory, heterogeneous
-//! dispatch, and the generated shell surfaces. Domain operations and
+//! declaration per command — parsed by clap for the standalone
+//! binary, by Nushell's host parser plus the plugin-side
+//! `from_source` extraction for the plugin), the structural command
+//! inventory, heterogeneous dispatch, and the generated shell
+//! surfaces. Domain operations and
 //! their concrete result types live in `ws-core`; handlers here
 //! convert transport arguments into core [`ws_core::requests`] and
 //! lift concrete results into the dispatch [`Outcome`].
 
 pub mod args;
+#[cfg(feature = "cli")]
+pub mod cli_parse;
 pub mod codegen;
 pub mod command_spec;
 pub mod diagnostic;
 pub mod handlers;
-pub mod parse;
 
 use ws_core::types::{Check, Child, ChildRmOutcome, RemovalOutcome, StatusRow, Workspace};
 

@@ -1,13 +1,15 @@
 //! Define a command's arguments once; generate its Nushell plugin
-//! signature, both front-door parsers, and the generic plugin command.
+//! signature, the plugin-side argument extraction, and the generic
+//! plugin command.
 //!
 //! The intended shape (see the `NuArgs` derive in `nu-bridge-derive`):
 //!
 //! - one typed args struct per command declares positionals and flags;
-//! - generated parsers read any [`ArgSource`] — a CLI tokenizer's output
-//!   or a Nushell `EvaluatedCall` reduced to [`CallValues`] — through the
-//!   shared extraction helpers in [`source`], so both surfaces enforce
-//!   identical arity, missing, and coercion policy;
+//! - the generated plugin extraction reads any [`ArgSource`] — a
+//!   Nushell `EvaluatedCall` reduced to [`CallValues`] — through the
+//!   shared extraction helpers in [`source`]; the standalone binary
+//!   parses the same structs with clap instead, sharing the
+//!   declaration, not the parser;
 //! - with the `plugin` feature, [`plugin::cmd`] registers each args
 //!   struct as a `SimplePluginCommand` whose signature is built from the
 //!   same generated metadata ([`SigMeta`]).
@@ -22,7 +24,7 @@
 //! surface. A field-level `nu = false` in the derive marks a CLI-only
 //! flag (hidden from the plugin signature); there is deliberately no
 //! field-level `cli = false` — a plugin-only flag has no use case, and
-//! hiding one from CLI usage while the shared parser still accepts it
+//! hiding one from CLI usage while the CLI parser still accepts it
 //! would be a lie. Command-level `cli`/`nu` toggles control which
 //! front doors register the command at all.
 

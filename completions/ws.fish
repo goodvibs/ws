@@ -3,7 +3,18 @@
 
 function _ws_tokens
     # `commandline -poc` already excludes the token being completed.
+    # The global `--json` flag may appear before the subcommand path
+    # (root, group, or leaf position); strip it once here — up to
+    # any `--` separator — so every predicate sees the bare path.
+    set -l seen_sep 0
     for t in (commandline -poc)
+        if test $seen_sep -eq 0
+            if test "$t" = "--"
+                set seen_sep 1
+            else if test "$t" = "--json"
+                continue
+            end
+        end
         echo $t
     end
 end
@@ -76,6 +87,7 @@ function _ws_first_positional
 end
 
 complete -c ws -s h -l help -d 'Show help' -f
+complete -c ws -l json -d 'Emit one JSON value on stdout' -f
 complete -c ws -n '__fish_use_subcommand' -s V -l version -d 'Print version' -f
 complete -c ws -n '__fish_use_subcommand' -a 'list info path create child worktree rm status doctor rex help' -f
 complete -c ws -n '_ws_exact_path child' -a 'add rm' -f
@@ -84,57 +96,44 @@ complete -c ws -n '_ws_exact_path rex' -a 'setup status unlink' -f
 complete -c ws -n '_ws_at_path list' -f
 complete -c ws -n '_ws_at_path list' -l group -s g -d 'Filter by configured group name' -r -f -a '(ws complete groups)'
 complete -c ws -n '_ws_at_path list' -l kind -s k -d 'Filter by kind (default, repo, worktree)' -r -f -a '(ws complete kinds)'
-complete -c ws -n '_ws_at_path list' -l json -d 'Output JSON' -f
 complete -c ws -n '_ws_first_positional info --' -a '(ws complete targets)' -f
 complete -c ws -n '_ws_at_path info' -f
-complete -c ws -n '_ws_at_path info' -l json -d 'Output JSON' -f
 complete -c ws -n '_ws_first_positional path --' -a '(ws complete targets)' -f
 complete -c ws -n '_ws_at_path path' -f
 complete -c ws -n '_ws_at_path path' -l pick -s p -d 'Interactively pick a workspace' -f
 complete -c ws -n '_ws_at_path path' -l lenient -d 'Resolve allowing a missing tail under a canonical prefix (for close-after-delete)' -f
 complete -c ws -n '_ws_at_path create' -l group -s g -d 'Create inside a configured group' -r -f -a '(ws complete groups)'
 complete -c ws -n '_ws_at_path create' -l git -d 'Initialize a git repository' -f
-complete -c ws -n '_ws_at_path create' -l json -d 'Output JSON' -f
 complete -c ws -n '_ws_first_positional child add -- --parent -p' -a '(ws complete targets)' -f
 complete -c ws -n '_ws_at_path child add' -f
 complete -c ws -n '_ws_at_path child add' -l parent -s p -d 'Parent workspace (defaults to PWD)' -r -f -a '(ws complete targets)'
 complete -c ws -n '_ws_at_path child add' -l owned -d 'Mark child as owned by parent workspace' -f
-complete -c ws -n '_ws_at_path child add' -l json -d 'Output JSON' -f
 complete -c ws -n '_ws_first_positional child rm -- --parent -p' -a '(ws complete targets)' -f
 complete -c ws -n '_ws_at_path child rm' -f
 complete -c ws -n '_ws_at_path child rm' -l parent -s p -d 'Parent workspace (defaults to PWD)' -r -f -a '(ws complete targets)'
 complete -c ws -n '_ws_at_path child rm' -l delete -d 'Also remove the child directory on disk (owned only)' -f
 complete -c ws -n '_ws_at_path child rm' -l force -s f -d 'Force removal of a dirty worktree or git repository' -f
 complete -c ws -n '_ws_at_path child rm' -l dry-run -d 'Preview the removal without mutating anything' -f
-complete -c ws -n '_ws_at_path child rm' -l json -d 'Output JSON' -f
 complete -c ws -n '_ws_at_path worktree add' -l repo -s r -d 'Source repository (defaults to PWD)' -r -f -a '(ws complete targets)'
 complete -c ws -n '_ws_at_path worktree add' -l base -s b -d 'Base ref for new branches' -r
 complete -c ws -n '_ws_at_path worktree add' -l dest -s d -d 'Explicit destination directory' -r
 complete -c ws -n '_ws_at_path worktree add' -l parent -s p -d 'Parent workspace to place worktree inside and register owned' -r -f -a '(ws complete targets)'
-complete -c ws -n '_ws_at_path worktree add' -l json -d 'Output JSON' -f
 complete -c ws -n '_ws_first_positional worktree rm --' -a '(ws complete targets)' -f
 complete -c ws -n '_ws_at_path worktree rm' -f
 complete -c ws -n '_ws_at_path worktree rm' -l force -s f -d 'Remove even with uncommitted changes' -f
 complete -c ws -n '_ws_at_path worktree rm' -l dry-run -d 'Preview the removal without mutating anything' -f
-complete -c ws -n '_ws_at_path worktree rm' -l json -d 'Output JSON' -f
 complete -c ws -n '_ws_first_positional rm --' -a '(ws complete targets)' -f
 complete -c ws -n '_ws_at_path rm' -f
 complete -c ws -n '_ws_at_path rm' -l recursive -s r -d 'Remove owned children before the workspace' -f
 complete -c ws -n '_ws_at_path rm' -l force -s f -d 'Force removal of dirty worktrees or git repositories' -f
 complete -c ws -n '_ws_at_path rm' -l dry-run -d 'Preview the removal without mutating anything' -f
-complete -c ws -n '_ws_at_path rm' -l json -d 'Output JSON' -f
 complete -c ws -n '_ws_first_positional status --' -a '(ws complete targets)' -f
 complete -c ws -n '_ws_at_path status' -f
-complete -c ws -n '_ws_at_path status' -l json -d 'Output JSON' -f
 complete -c ws -n '_ws_at_path doctor' -f
-complete -c ws -n '_ws_at_path doctor' -l json -d 'Output JSON' -f
 complete -c ws -n '_ws_at_path rex setup' -f
 complete -c ws -n '_ws_at_path rex setup' -l config -d 'Rex entry file path' -r
 complete -c ws -n '_ws_at_path rex setup' -l force -d 'Replace a foreign file or link (setup only)' -f
-complete -c ws -n '_ws_at_path rex setup' -l json -d 'Output JSON' -f
 complete -c ws -n '_ws_at_path rex status' -f
 complete -c ws -n '_ws_at_path rex status' -l config -d 'Rex entry file path' -r
-complete -c ws -n '_ws_at_path rex status' -l json -d 'Output JSON' -f
 complete -c ws -n '_ws_at_path rex unlink' -f
 complete -c ws -n '_ws_at_path rex unlink' -l config -d 'Rex entry file path' -r
-complete -c ws -n '_ws_at_path rex unlink' -l json -d 'Output JSON' -f

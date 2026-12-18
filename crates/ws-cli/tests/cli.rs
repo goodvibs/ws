@@ -188,8 +188,24 @@ fn cli_error_channel_and_exit_codes() {
     let out = fx.run(&["rm", "--json"]);
     assert_eq!(out.status.code(), Some(2), "rm requires an explicit target");
 
-    let out = fx.run(&["path", "work/x", "--json"]);
-    assert_eq!(out.status.code(), Some(2), "--json is not a path flag");
+    // `--json` is a global root flag: `path --json` parses and is
+    // ignored for output (`path` always renders plain text).
+    let out = fx.run(&["create", "proj", "--group", "work"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out = fx.run(&["path", "work/proj", "--json"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "path --json: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(text.ends_with('\n') && !text.trim().contains('\n'));
+    assert!(text.trim().ends_with("work/proj"));
 
     let out = fx.run(&["frobnicate"]);
     assert_eq!(out.status.code(), Some(2));
@@ -206,18 +222,24 @@ fn cli_parser_edge_cases() {
         assert_eq!(diag["code"], "usage", "args: {args:?}");
         diag["message"].as_str().unwrap().to_string()
     };
-    // Value attached to a boolean flag. (--json anywhere makes the
-    // diagnostic JSON; the pre-scan is argv-wide.)
-    assert!(usage(&["create", "x", "--git=true", "--json"]).contains("does not take a value"));
-    assert!(usage(&["rm", "x", "-f=true", "--json"]).contains("does not take a value"));
+    // Value attached to a boolean flag. (A `--json` token before
+    // `--` makes the clap failure a JSON diagnostic instead of the
+    // raw render.)
+    assert!(usage(&["create", "x", "--git=true", "--json"]).contains("unexpected value"));
+    assert!(usage(&["rm", "x", "-f=true", "--json"]).contains("unexpected argument"));
     // Missing option values (end of argv; --json first so it is not eaten
     // as the missing value).
-    assert!(usage(&["create", "--json", "x", "--group"]).contains("requires a value"));
-    assert!(usage(&["list", "--json", "-g"]).contains("requires a value"));
-    // Duplicate value options are refused; duplicate switches are not.
-    assert!(usage(&["list", "-g", "work", "--group", "work", "--json"]).contains("given twice"));
+    assert!(usage(&["create", "--json", "x", "--group"]).contains("a value is required"));
+    assert!(usage(&["list", "--json", "-g"]).contains("a value is required"));
+    // Duplicate occurrences are refused by clap — value options and
+    // switches alike (the former custom tokenizer silently accepted
+    // duplicate switches).
+    assert!(usage(&["list", "-g", "work", "--group", "work", "--json"])
+        .contains("cannot be used multiple times"));
+    assert!(usage(&["create", "x", "--git", "--git", "--json"])
+        .contains("cannot be used multiple times"));
     // Unknown short in a bundle.
-    assert!(usage(&["rm", "x", "-rz", "--json"]).contains("unknown option: -z"));
+    assert!(usage(&["rm", "x", "-rz", "--json"]).contains("unexpected argument '-z'"));
 
     // Attached short value and `=` long value both work.
     let out = fx.run(&["create", "proj", "-gwork", "--json"]);
@@ -248,9 +270,10 @@ fn cli_parser_edge_cases() {
 #[test]
 fn cli_help_surface() {
     let fx = Fixture::new();
-    // Help wiring smoke: every shape exits 0 with text on stdout. The
-    // text itself is pinned byte-for-byte by command_spec unit goldens;
-    // this only proves the binary routes argv there.
+    // Help wiring smoke: every shape exits 0 with text on stdout.
+    // The tree that generates the text is pinned structurally by
+    // the `cli_parse` agreement test; here we pin the binary-level
+    // routing and the shapes whose content is contractual.
     for args in [
         &["--help"][..],
         &["list", "--help"][..],
@@ -272,34 +295,65 @@ fn cli_help_surface() {
         assert!(!out.stdout.is_empty(), "{args:?}");
     }
 
-    // Bare groups are usage errors with one shared shape, exit 2
-    // (the Nushell module generates the same message, same code).
-    for (group, usage) in [
-        ("rex", "usage: ws rex setup|status|unlink ..."),
-        ("child", "usage: ws child add|rm ..."),
-        ("worktree", "usage: ws worktree add|rm ..."),
-    ] {
+    // `-h` (short) vs `--help` (long): rm's consumption note lives
+    // in the long help only (`after_long_help`).
+    let out = fx.run(&["rm", "--help"]);
+    assert!(out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("consumes its ordinary contents"),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let out = fx.run(&["rm", "-h"]);
+    assert!(out.status.success());
+    assert!(
+        !String::from_utf8_lossy(&out.stdout).contains("consumes its ordinary contents"),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+
+    // Per-action rex help agrees with the per-action payloads:
+    // `--force` shows only on setup.
+    let out = fx.run(&["rex", "setup", "--help"]);
+    assert!(String::from_utf8_lossy(&out.stdout).contains("--force"));
+    let out = fx.run(&["rex", "status", "--help"]);
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("--force"));
+
+    // Bare `ws` and bare groups are clap usage errors on stderr,
+    // exit 2. (Accepted divergence: the generated Nushell group
+    // stubs still emit their own `usage: ws <group> a|b ...`
+    // message with code `usage` — same exit posture, different
+    // text, because Nushell has no implicit group nodes.)
+    let out = fx.run(&[]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("Usage: ws"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    for group in ["rex", "child", "worktree"] {
         let out = fx.run(&[group]);
         assert_eq!(out.status.code(), Some(2), "{group}");
         assert!(
-            String::from_utf8_lossy(&out.stderr).contains(usage),
+            String::from_utf8_lossy(&out.stderr).contains(&format!("Usage: ws {group}")),
             "{group}: {}",
             String::from_utf8_lossy(&out.stderr)
         );
     }
 
-    // Unknown command suggests the closest match, exit 2.
+    // Unknown command suggests the closest match (clap's tip), exit 2.
     let out = fx.run(&["lst"]);
     assert_eq!(out.status.code(), Some(2));
     assert!(
-        String::from_utf8_lossy(&out.stderr).contains("did you mean 'list'?"),
+        String::from_utf8_lossy(&out.stderr).contains("a similar subcommand exists: 'list'"),
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
 
     // `complete` is a hidden CLI leaf: invocable by the generated
     // shell-completion scripts as a data source, but never listed
-    // in help and never suggested for typos.
+    // in help.
     let out = fx.run(&["complete", "groups"]);
     assert!(
         out.status.success(),
@@ -332,16 +386,35 @@ fn cli_help_surface() {
     assert_eq!(out.status.code(), Some(2));
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!stderr.contains("unknown command: complete"), "{stderr}");
-    // And it never suggests itself for typos.
+    assert!(stderr.contains("<KIND>"), "{stderr}");
+    // Accepted divergence: clap's suggestion engine does not
+    // exclude hidden subcommands, so a typo of `complete` gets a
+    // tip naming it (the former custom suggester never suggested
+    // hidden leaves). `complete` stays out of every listing.
     let out = fx.run(&["complet"]);
     assert_eq!(out.status.code(), Some(2));
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(!stderr.contains("did you mean 'complete'"), "{stderr}");
+    assert!(
+        stderr.contains("a similar subcommand exists: 'complete'"),
+        "{stderr}"
+    );
+    let out = fx.run(&["--help"]);
+    assert!(
+        !String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .any(|l| l.starts_with("  complete")),
+        "hidden leaf must not be listed: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
 
     // Unknown help topic is a usage error naming the topic.
     let out = fx.run(&["help", "frobnicate"]);
     assert_eq!(out.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("unknown help topic: frobnicate"));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("unrecognized subcommand 'frobnicate'"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 
     // --version / -V print the package version, exit 0.
     for flag in ["--version", "-V"] {
@@ -373,12 +446,10 @@ fn rex_template_keeps_installer_binding_points() {
 
 #[test]
 fn rex_force_is_setup_only() {
-    // `--force` parses everywhere (full RexArgs spec) but is only
-    // meaningful for setup: structured applicability validation
-    // rejects it for status/unlink before anything is read or
-    // written — a usage error (exit 2), JSON diagnostic on stderr.
-    // (Regression coverage for the former `validate_force` unit
-    // test, now pinned at the binary boundary.)
+    // `--force` exists only on setup's generated payload struct,
+    // so clap itself rejects it for status/unlink at parse time —
+    // a usage error (exit 2), JSON diagnostic on stderr, before
+    // anything is read or written.
     let fx = Fixture::new();
     for action in ["status", "unlink"] {
         let out = fx.run(&["rex", action, "--force", "--json"]);
@@ -395,7 +466,10 @@ fn rex_force_is_setup_only() {
         let diag: serde_json::Value =
             serde_json::from_slice(&out.stderr).expect("stderr diagnostic must be JSON");
         assert_eq!(diag["code"], "usage", "{action}: {diag}");
-        assert_eq!(diag["message"], "unexpected --force", "{action}: {diag}");
+        assert!(
+            diag["message"].as_str().unwrap().contains("--force"),
+            "{action}: {diag}"
+        );
     }
 }
 

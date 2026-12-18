@@ -118,13 +118,13 @@ _ws() {
     esac
     if [[ $cur == -* ]]; then
         case "$cmd" in
-            "") _ws_reply_words "-h" "--help" "-V" "--version" ;;
-            "child") _ws_reply_words "-h" "--help" ;;
-            "worktree") _ws_reply_words "-h" "--help" ;;
-            "rex") _ws_reply_words "-h" "--help" ;;
+            "") _ws_reply_words "-h" "--help" "-V" "--version" "--json" ;;
+            "child") _ws_reply_words "-h" "--help" "--json" ;;
+            "worktree") _ws_reply_words "-h" "--help" "--json" ;;
+            "rex") _ws_reply_words "-h" "--help" "--json" ;;
             "list") _ws_reply_words "-h" "--help" "--group" "-g" "--kind" "-k" "--json" ;;
             "info") _ws_reply_words "-h" "--help" "--json" ;;
-            "path") _ws_reply_words "-h" "--help" "--pick" "-p" "--lenient" ;;
+            "path") _ws_reply_words "-h" "--help" "--pick" "-p" "--lenient" "--json" ;;
             "create") _ws_reply_words "-h" "--help" "--group" "-g" "--git" "--json" ;;
             "child add") _ws_reply_words "-h" "--help" "--parent" "-p" "--owned" "--json" ;;
             "child rm") _ws_reply_words "-h" "--help" "--parent" "-p" "--delete" "--force" "-f" "--dry-run" "--json" ;;

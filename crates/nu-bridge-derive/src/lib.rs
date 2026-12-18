@@ -4,9 +4,13 @@
 //! positionals, and flags. The derive generates, from that single field
 //! list: the generic command-spec fragment (`BRIDGE_SPEC`), Nushell
 //! signature metadata (`SIGMETA`), the command-tree `PATH` segments,
-//! and the `from_source` parser both front doors share (via
-//! `nu_bridge::ArgSource`). Handler wiring is the host's business: it
-//! implements `nu_bridge::HandleArgs` however it likes.
+//! and the plugin-side `from_source` extraction (via
+//! `nu_bridge::ArgSource` over the host parser's call values). The
+//! standalone binary parses the same structs with clap instead
+//! (structs co-derive `clap::Args` there); shared keys stay in
+//! `#[arg(...)]`, Nu-only keys move to `#[nu_arg(...)]`. Handler
+//! wiring is the host's business: it implements
+//! `nu_bridge::HandleArgs` however it likes.
 //!
 //! Naming convention: `#[nu_command(name = "…")]` takes a canonical
 //! slug where `-` separates path segments (`child-add`); the spaced
@@ -32,7 +36,7 @@ use proc_macro2::TokenStream as TokenStream2;
 use quote::quote;
 use syn::{parse_macro_input, DeriveInput, Ident, LitBool, LitChar, LitStr, Type};
 
-#[proc_macro_derive(NuArgs, attributes(nu_command, arg))]
+#[proc_macro_derive(NuArgs, attributes(nu_command, arg, nu_arg))]
 pub fn derive_nu_args(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
     match expand(&input) {
@@ -71,7 +75,6 @@ struct CmdAttr {
     output: OutKind,
     note: Option<String>,
     shell_owned: bool,
-    arg_usage: Option<String>,
 }
 
 struct FieldAttr {
@@ -116,7 +119,6 @@ fn parse_cmd_attr(input: &DeriveInput) -> syn::Result<CmdAttr> {
         output: OutKind::Any,
         note: None,
         shell_owned: false,
-        arg_usage: None,
     };
     for attr in &input.attrs {
         if !attr.path().is_ident("nu_command") {
@@ -130,7 +132,6 @@ fn parse_cmd_attr(input: &DeriveInput) -> syn::Result<CmdAttr> {
                 Some("hidden") => a.hidden = meta.value()?.parse::<LitBool>()?.value(),
                 Some("description") => a.description = lit_str(&meta)?,
                 Some("note") => a.note = Some(lit_str(&meta)?),
-                Some("arg_usage") => a.arg_usage = Some(lit_str(&meta)?),
                 Some("shell_owned") => a.shell_owned = meta.value()?.parse::<LitBool>()?.value(),
                 Some("output") => {
                     let v: Ident = meta.value()?.parse()?;
@@ -155,26 +156,37 @@ fn parse_cmd_attr(input: &DeriveInput) -> syn::Result<CmdAttr> {
 fn parse_field_attr(field: &syn::Field) -> syn::Result<FieldAttr> {
     let mut a = FieldAttr::default();
     for attr in &field.attrs {
-        if !attr.path().is_ident("arg") {
-            continue;
-        }
-        attr.parse_nested_meta(|meta| {
-            match meta.path.get_ident().map(|i| i.to_string()).as_deref() {
-                Some("positional") => a.positional = true,
-                Some("long") => a.long = true,
-                Some("short") => {
-                    a.short = Some(meta.value()?.parse::<LitChar>()?.value());
+        // `#[arg(...)]` is the vocabulary shared with clap_derive
+        // (long/short/help/value_name, plus `group` when the field
+        // also declares clap group membership there);
+        // `#[nu_arg(...)]` carries the Nu-only keys clap rejects.
+        if attr.path().is_ident("arg") {
+            attr.parse_nested_meta(|meta| {
+                match meta.path.get_ident().map(|i| i.to_string()).as_deref() {
+                    Some("long") => a.long = true,
+                    Some("short") => {
+                        a.short = Some(meta.value()?.parse::<LitChar>()?.value());
+                    }
+                    Some("value_name") => a.value_name = Some(lit_str(&meta)?),
+                    Some("help") => a.help = lit_str(&meta)?,
+                    Some("group") => a.group = Some(lit_str(&meta)?),
+                    _ => return Err(meta.error("unknown arg key")),
                 }
-                Some("value_name") => a.value_name = Some(lit_str(&meta)?),
-                Some("help") => a.help = lit_str(&meta)?,
-                Some("completion") => a.completion = Some(lit_str(&meta)?),
-                Some("shape") => a.shape = Some(lit_str(&meta)?),
-                Some("group") => a.group = Some(lit_str(&meta)?),
-                Some("nu") => a.nu = meta.value()?.parse::<LitBool>()?.value(),
-                _ => return Err(meta.error("unknown arg key")),
-            }
-            Ok(())
-        })?;
+                Ok(())
+            })?;
+        } else if attr.path().is_ident("nu_arg") {
+            attr.parse_nested_meta(|meta| {
+                match meta.path.get_ident().map(|i| i.to_string()).as_deref() {
+                    Some("positional") => a.positional = true,
+                    Some("completion") => a.completion = Some(lit_str(&meta)?),
+                    Some("shape") => a.shape = Some(lit_str(&meta)?),
+                    Some("group") => a.group = Some(lit_str(&meta)?),
+                    Some("nu") => a.nu = meta.value()?.parse::<LitBool>()?.value(),
+                    _ => return Err(meta.error("unknown arg key")),
+                }
+                Ok(())
+            })?;
+        }
     }
     Ok(a)
 }
@@ -315,19 +327,6 @@ fn expand(input: &DeriveInput) -> syn::Result<TokenStream2> {
     );
 
     // ---- BRIDGE_SPEC: the generic command-spec fragment ----
-    let arg_usage = cmd.arg_usage.clone().unwrap_or_else(|| {
-        positionals
-            .iter()
-            .map(|p| {
-                if p.kind == FKind::Required {
-                    p.label.clone()
-                } else {
-                    format!("[{}]", p.label)
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(" ")
-    });
     let spec_pos: Vec<TokenStream2> = positionals
         .iter()
         .map(|p| {
@@ -359,7 +358,6 @@ fn expand(input: &DeriveInput) -> syn::Result<TokenStream2> {
             hidden: #is_hidden,
             description: #desc,
             output: #bp::OutputKind::#out_ident,
-            arg_usage: #arg_usage,
             note: #note_ts,
             shell_owned: #shell_owned,
             positionals: &[#(#spec_pos),*],
@@ -401,10 +399,11 @@ fn expand(input: &DeriveInput) -> syn::Result<TokenStream2> {
         };
     };
 
-    // ---- from_source: the one parser both front doors share ----
+    // ---- from_source: the plugin-side extraction ----
     // Arity policy is expressed once as PosArity data; field extraction
-    // goes through the bridge helpers. The CLI and Nushell sources reach
-    // this identical code via ArgSource.
+    // goes through the bridge helpers over the plugin's reduced call
+    // values (ArgSource). The CLI binary does not use this parser:
+    // clap parses the co-derived `Args` structs instead.
     let arity_ts = if positionals.is_empty() {
         quote!(#bp::check_arity(
             src.positional_count(),
@@ -594,21 +593,20 @@ mod tests {
     }
 
     #[test]
-    fn cmd_attr_parses_note_shell_owned_arg_usage() {
+    fn cmd_attr_parses_note_and_shell_owned() {
         let d = input(
-            "#[nu_command(name = \"rm\", description = \"d\", note = \"n\", shell_owned = true, arg_usage = \"TARGET\")] struct X {}",
+            "#[nu_command(name = \"rm\", description = \"d\", note = \"n\", shell_owned = true)] struct X {}",
         );
         let a = parse_cmd_attr(&d).expect("parses");
         assert_eq!(a.note.as_deref(), Some("n"));
         assert!(a.shell_owned);
-        assert_eq!(a.arg_usage.as_deref(), Some("TARGET"));
     }
 
     #[test]
     fn unknown_shape_is_a_derive_error() {
         let d = input(
             r#"#[nu_command(name = "x", description = "d")]
-               struct X { #[arg(positional, shape = "paths")] pub a: String }"#,
+               struct X { #[nu_arg(positional, shape = "paths")] pub a: String }"#,
         );
         let e = expand(&d).expect_err("bogus shape must fail");
         assert!(e.to_string().contains("unknown shape `paths`"), "{e}");
@@ -619,7 +617,7 @@ mod tests {
         for shape in ["path", "str"] {
             let d = input(&format!(
                 r#"#[nu_command(name = "x", description = "d")]
-                   struct X {{ #[arg(positional, shape = "{shape}")] pub a: String }}"#
+                   struct X {{ #[nu_arg(positional, shape = "{shape}")] pub a: String }}"#
             ));
             assert!(expand(&d).is_ok(), "shape {shape}");
         }
@@ -673,8 +671,8 @@ mod tests {
     #[test]
     fn field_attr_parses_all_keys() {
         let f = only_field(
-            "#[arg(long, short = 'g', value_name = \"GRP\", help = \"the group\", \
-             completion = \"groups\", nu = false)] \
+            "#[arg(long, short = 'g', value_name = \"GRP\", help = \"the group\")] \
+             #[nu_arg(completion = \"groups\", nu = false)] \
              pub group: Option<String>",
         );
         let a = parse_field_attr(&f).unwrap();
@@ -687,8 +685,34 @@ mod tests {
     }
 
     #[test]
+    fn nu_arg_parses_nu_only_keys_and_arg_rejects_them() {
+        let f = only_field(
+            "#[arg(help = \"the target\")] \
+             #[nu_arg(positional, completion = \"targets\", shape = \"path\")] \
+             pub target: Option<String>",
+        );
+        let a = parse_field_attr(&f).unwrap();
+        assert!(a.positional && !a.long && a.nu);
+        assert_eq!(a.completion.as_deref(), Some("targets"));
+        assert_eq!(a.shape.as_deref(), Some("path"));
+        // Nu-only keys in the shared #[arg] namespace are errors:
+        // clap_derive would turn them into nonexistent Arg methods.
+        let f = only_field("#[arg(completion = \"targets\")] pub target: Option<String>");
+        assert!(parse_field_attr(&f).is_err());
+    }
+
+    #[test]
     fn unknown_arg_key_is_an_error() {
         let f = only_field("#[arg(longg)] pub group: Option<String>");
+        let e = parse_field_attr(&f)
+            .err()
+            .expect("misspelled key must fail");
+        assert!(e.to_string().contains("unknown arg key"), "{e}");
+    }
+
+    #[test]
+    fn unknown_nu_arg_key_is_an_error() {
+        let f = only_field("#[nu_arg(completio = \"targets\")] pub target: Option<String>");
         let e = parse_field_attr(&f)
             .err()
             .expect("misspelled key must fail");

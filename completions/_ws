@@ -104,24 +104,24 @@ _ws() {
     esac
     if [[ $curword == -* ]]; then
         case "$cmd" in
-            "") _values 'flag' '-h' '--help[Show help]' '-V' '--version[Print version]' ;;
-            "child") _values 'flag' '-h' '--help[Show help]' ;;
-            "worktree") _values 'flag' '-h' '--help[Show help]' ;;
-            "rex") _values 'flag' '-h' '--help[Show help]' ;;
-            "list") _values 'flag' '-h' '--help[Show help]' '--group=[Filter by configured group name]' '-g' '--kind=[Filter by kind (default, repo, worktree)]' '-k' '--json[Output JSON]' ;;
-            "info") _values 'flag' '-h' '--help[Show help]' '--json[Output JSON]' ;;
-            "path") _values 'flag' '-h' '--help[Show help]' '--pick[Interactively pick a workspace]' '-p' '--lenient[Resolve allowing a missing tail under a canonical prefix (for close-after-delete)]' ;;
-            "create") _values 'flag' '-h' '--help[Show help]' '--group=[Create inside a configured group]' '-g' '--git[Initialize a git repository]' '--json[Output JSON]' ;;
-            "child add") _values 'flag' '-h' '--help[Show help]' '--parent=[Parent workspace (defaults to PWD)]' '-p' '--owned[Mark child as owned by parent workspace]' '--json[Output JSON]' ;;
-            "child rm") _values 'flag' '-h' '--help[Show help]' '--parent=[Parent workspace (defaults to PWD)]' '-p' '--delete[Also remove the child directory on disk (owned only)]' '--force[Force removal of a dirty worktree or git repository]' '-f' '--dry-run[Preview the removal without mutating anything]' '--json[Output JSON]' ;;
-            "worktree add") _values 'flag' '-h' '--help[Show help]' '--repo=[Source repository (defaults to PWD)]' '-r' '--base=[Base ref for new branches]' '-b' '--dest=[Explicit destination directory]' '-d' '--parent=[Parent workspace to place worktree inside and register owned]' '-p' '--json[Output JSON]' ;;
-            "worktree rm") _values 'flag' '-h' '--help[Show help]' '--force[Remove even with uncommitted changes]' '-f' '--dry-run[Preview the removal without mutating anything]' '--json[Output JSON]' ;;
-            "rm") _values 'flag' '-h' '--help[Show help]' '--recursive[Remove owned children before the workspace]' '-r' '--force[Force removal of dirty worktrees or git repositories]' '-f' '--dry-run[Preview the removal without mutating anything]' '--json[Output JSON]' ;;
-            "status") _values 'flag' '-h' '--help[Show help]' '--json[Output JSON]' ;;
-            "doctor") _values 'flag' '-h' '--help[Show help]' '--json[Output JSON]' ;;
-            "rex setup") _values 'flag' '-h' '--help[Show help]' '--config=[Rex entry file path]' '--force[Replace a foreign file or link (setup only)]' '--json[Output JSON]' ;;
-            "rex status") _values 'flag' '-h' '--help[Show help]' '--config=[Rex entry file path]' '--json[Output JSON]' ;;
-            "rex unlink") _values 'flag' '-h' '--help[Show help]' '--config=[Rex entry file path]' '--json[Output JSON]' ;;
+            "") _values 'flag' '-h' '--help[Show help]' '-V' '--version[Print version]' '--json[Emit one JSON value on stdout]' ;;
+            "child") _values 'flag' '-h' '--help[Show help]' '--json[Emit one JSON value on stdout]' ;;
+            "worktree") _values 'flag' '-h' '--help[Show help]' '--json[Emit one JSON value on stdout]' ;;
+            "rex") _values 'flag' '-h' '--help[Show help]' '--json[Emit one JSON value on stdout]' ;;
+            "list") _values 'flag' '-h' '--help[Show help]' '--group=[Filter by configured group name]' '-g' '--kind=[Filter by kind (default, repo, worktree)]' '-k' '--json[Emit one JSON value on stdout]' ;;
+            "info") _values 'flag' '-h' '--help[Show help]' '--json[Emit one JSON value on stdout]' ;;
+            "path") _values 'flag' '-h' '--help[Show help]' '--pick[Interactively pick a workspace]' '-p' '--lenient[Resolve allowing a missing tail under a canonical prefix (for close-after-delete)]' '--json[Emit one JSON value on stdout]' ;;
+            "create") _values 'flag' '-h' '--help[Show help]' '--group=[Create inside a configured group]' '-g' '--git[Initialize a git repository]' '--json[Emit one JSON value on stdout]' ;;
+            "child add") _values 'flag' '-h' '--help[Show help]' '--parent=[Parent workspace (defaults to PWD)]' '-p' '--owned[Mark child as owned by parent workspace]' '--json[Emit one JSON value on stdout]' ;;
+            "child rm") _values 'flag' '-h' '--help[Show help]' '--parent=[Parent workspace (defaults to PWD)]' '-p' '--delete[Also remove the child directory on disk (owned only)]' '--force[Force removal of a dirty worktree or git repository]' '-f' '--dry-run[Preview the removal without mutating anything]' '--json[Emit one JSON value on stdout]' ;;
+            "worktree add") _values 'flag' '-h' '--help[Show help]' '--repo=[Source repository (defaults to PWD)]' '-r' '--base=[Base ref for new branches]' '-b' '--dest=[Explicit destination directory]' '-d' '--parent=[Parent workspace to place worktree inside and register owned]' '-p' '--json[Emit one JSON value on stdout]' ;;
+            "worktree rm") _values 'flag' '-h' '--help[Show help]' '--force[Remove even with uncommitted changes]' '-f' '--dry-run[Preview the removal without mutating anything]' '--json[Emit one JSON value on stdout]' ;;
+            "rm") _values 'flag' '-h' '--help[Show help]' '--recursive[Remove owned children before the workspace]' '-r' '--force[Force removal of dirty worktrees or git repositories]' '-f' '--dry-run[Preview the removal without mutating anything]' '--json[Emit one JSON value on stdout]' ;;
+            "status") _values 'flag' '-h' '--help[Show help]' '--json[Emit one JSON value on stdout]' ;;
+            "doctor") _values 'flag' '-h' '--help[Show help]' '--json[Emit one JSON value on stdout]' ;;
+            "rex setup") _values 'flag' '-h' '--help[Show help]' '--config=[Rex entry file path]' '--force[Replace a foreign file or link (setup only)]' '--json[Emit one JSON value on stdout]' ;;
+            "rex status") _values 'flag' '-h' '--help[Show help]' '--config=[Rex entry file path]' '--json[Emit one JSON value on stdout]' ;;
+            "rex unlink") _values 'flag' '-h' '--help[Show help]' '--config=[Rex entry file path]' '--json[Emit one JSON value on stdout]' ;;
         esac
         return
     fi

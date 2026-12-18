@@ -54,7 +54,7 @@ fn regions() -> [(&'static str, &'static str, &'static str, String); 2] {
     ]
 }
 
-fn generated_files() -> [(&'static str, String); 3] {
+fn generated_files() -> [(&'static str, String); 4] {
     [
         (
             "completions/ws.bash",
@@ -64,6 +64,10 @@ fn generated_files() -> [(&'static str, String); 3] {
         (
             "completions/ws.fish",
             ws_commands::codegen::fish_completions(),
+        ),
+        (
+            "crates/ws-commands/src/cli_tree.gen.rs",
+            ws_commands::codegen::cli_tree_source(),
         ),
     ]
 }

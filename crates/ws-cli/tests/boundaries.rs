@@ -17,6 +17,10 @@
 //!                          edge to it is optional (behind
 //!                          `rex-install`, enabled by ws-cli alone)
 //!                          — never direct from a front door.
+//!                          Likewise clap: ws-commands' edge is
+//!                          optional (behind `cli`, enabled by
+//!                          ws-cli alone), so ws-nu/ws-gen never
+//!                          compile it.
 //! ```
 //!
 //! Dependency edges are read from `cargo metadata` JSON (package
@@ -25,7 +29,7 @@
 //! dependency graph, not test-only wiring. The source-level scan
 //! additionally
 //! pins that no transport machinery (`nu_bridge`, the bridge
-//! traits, the CLI tokenizer) appears in core sources at all:
+//! traits, argv parsing) appears in core sources at all:
 //! core owns strict `FromStr` spellings, and the bridge
 //! `FromText` wrappers delegating to them live in `ws-commands`.
 
@@ -40,7 +44,7 @@ fn root() -> PathBuf {
 /// One declared dependency edge's shape, from `cargo metadata`:
 /// the features it requests, whether default features are on, and
 /// whether it is optional. The graph test ignores these fields;
-/// the `rex-install` pin below asserts them exactly.
+/// the `rex-install`/`cli` pins below assert them exactly.
 #[derive(Debug, Clone, PartialEq)]
 struct DepEdge {
     features: Vec<String>,
@@ -223,6 +227,57 @@ fn commands_rex_edge_is_installer_only() {
 }
 
 #[test]
+fn commands_cli_edge_is_clap_only() {
+    // Clap parses the standalone binary's argv (leaf `Args`
+    // derives + the generated tree in `cli_parse`). ws-commands
+    // may depend on it only optionally, with default features off
+    // and exactly the headless feature set (no `color`, so
+    // rendered text is never styled). The `cli` feature that
+    // activates the edge is enabled by ws-cli alone — ws-nu and
+    // ws-gen must not carry it, so neither compiles clap (and
+    // `ws-gen` can regenerate the tree without compiling it).
+    let edges = dep_edges();
+    let edge = edges
+        .get(&("ws-commands".to_string(), "clap".to_string()))
+        .expect("ws-commands must declare its clap edge");
+    assert!(
+        edge.optional,
+        "ws-commands -> clap must be optional (cli feature): {edge:?}"
+    );
+    assert!(
+        !edge.uses_default_features,
+        "ws-commands -> clap must disable default features: {edge:?}"
+    );
+    let mut features = edge.features.clone();
+    features.sort();
+    assert_eq!(
+        features,
+        vec![
+            "derive",
+            "error-context",
+            "help",
+            "std",
+            "suggestions",
+            "usage"
+        ],
+        "ws-commands -> clap must request exactly the headless feature set: {edge:?}"
+    );
+    // Exclusive activation: only ws-cli turns the edge on (via
+    // `ws-commands/cli`), mirroring `rex-install` above.
+    for (front_door, enabled) in [("ws-cli", true), ("ws-nu", false), ("ws-gen", false)] {
+        let edge = edges
+            .get(&(front_door.to_string(), "ws-commands".to_string()))
+            .unwrap_or_else(|| panic!("{front_door} -> ws-commands edge must exist"));
+        assert_eq!(
+            edge.features.iter().any(|f| f == "cli"),
+            enabled,
+            "{front_door} -> ws-commands must {}cli: {edge:?}",
+            if enabled { "enable " } else { "not enable " }
+        );
+    }
+}
+
+#[test]
 fn rex_depends_on_core_only() {
     let graph = normal_dep_names();
     let deps = deps_of(&graph, "ws-rex");
@@ -260,6 +315,11 @@ fn front_doors_do_not_depend_on_each_other() {
         ("ws-cli", "ws-rex"),
         ("ws-nu", "ws-rex"),
         ("ws-gen", "ws-rex"),
+        // Likewise clap: only ws-commands declares it (optionally,
+        // behind `cli`); front doors never depend on it directly.
+        ("ws-cli", "clap"),
+        ("ws-nu", "clap"),
+        ("ws-gen", "clap"),
     ] {
         let deps = deps_of(&graph, krate);
         assert!(
@@ -306,6 +366,7 @@ fn core_sources_carry_no_transport_machinery() {
                 "ws_commands",
                 "nu_bridge",
                 "lexopt",
+                "clap",
             ] {
                 assert!(
                     !line.contains(banned),

@@ -2,11 +2,14 @@
 //! command's arguments.
 //!
 //! Each struct derives `NuArgs` (from `nu-bridge-derive`), generating
-//! its bridge spec fragment, Nushell signature metadata, and the one
-//! parser both front doors share, from this one field list. Handlers
-//! take `&XArgs` (wired by `ws_handlers!` below; `SPEC` rows are
-//! assembled by `ws_specs!` through `command_spec::ws_spec`) so neither
-//! front door extracts arguments by string any more.
+//! its bridge spec fragment and Nushell signature metadata from this
+//! one field list; under the `cli` feature each also co-derives
+//! `clap::Args`, so the standalone binary parses the same fields
+//! with clap while the plugin goes through `from_source` — one
+//! declaration, host-specific parsers. Handlers take `&XArgs`
+//! (wired by `ws_handlers!` below; `SPEC` rows are assembled by
+//! `ws_specs!` through `command_spec::ws_spec`) so neither front
+//! door extracts arguments by string any more.
 //!
 //! Field declaration order is the spec order (usage rendering follows it).
 
@@ -26,6 +29,13 @@ impl nu_bridge::FromText for KindArg {
     }
 }
 
+impl std::str::FromStr for KindArg {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        <Self as nu_bridge::FromText>::from_text(s)
+    }
+}
+
 /// Transport wrapper for the core [`CompletionKind`] selector,
 /// delegating to its strict `FromStr` (see [`KindArg`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,109 +47,95 @@ impl nu_bridge::FromText for CompletionKindArg {
     }
 }
 
+impl std::str::FromStr for CompletionKindArg {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        <Self as nu_bridge::FromText>::from_text(s)
+    }
+}
+
 #[derive(NuArgs, Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "cli", derive(clap::Args))]
 #[nu_command(name = "list", description = "List discovered workspaces")]
 pub struct ListArgs {
-    #[arg(
-        long,
-        short = 'g',
-        help = "Filter by configured group name",
-        completion = "groups"
-    )]
+    #[arg(long, short = 'g', help = "Filter by configured group name")]
+    #[nu_arg(completion = "groups")]
     pub group: Option<String>,
-    #[arg(
-        long,
-        short = 'k',
-        help = "Filter by kind (default, repo, worktree)",
-        completion = "kinds"
-    )]
+    #[arg(long, short = 'k', help = "Filter by kind (default, repo, worktree)")]
+    #[nu_arg(completion = "kinds")]
     pub kind: Option<KindArg>,
 }
 
 #[derive(NuArgs, Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "cli", derive(clap::Args))]
 #[nu_command(name = "info", description = "Inspect a workspace and its children")]
 pub struct InfoArgs {
-    #[arg(
-        positional,
-        help = "Workspace target (defaults to PWD)",
-        completion = "targets"
-    )]
+    #[arg(help = "Workspace target (defaults to PWD)")]
+    #[nu_arg(positional, completion = "targets")]
     pub target: Option<String>,
 }
 
 #[derive(NuArgs, Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "cli", derive(clap::Args))]
 #[nu_command(name = "path", description = "Resolve a workspace target to its canonical path", output = Text, shell_owned = true)]
 pub struct PathArgs {
-    #[arg(
-        positional,
-        help = "Workspace target (defaults to PWD)",
-        completion = "targets"
-    )]
+    #[arg(help = "Workspace target (defaults to PWD)")]
+    #[nu_arg(positional, completion = "targets")]
     pub target: Option<String>,
-    #[arg(long, short = 'p', help = "Interactively pick a workspace", nu = false)]
+    #[arg(long, short = 'p', help = "Interactively pick a workspace")]
+    #[nu_arg(nu = false)]
     pub pick: bool,
     #[arg(
         long,
-        help = "Resolve allowing a missing tail under a canonical prefix (for close-after-delete)",
-        nu = false
+        help = "Resolve allowing a missing tail under a canonical prefix (for close-after-delete)"
     )]
+    #[nu_arg(nu = false)]
     pub lenient: bool,
 }
 
 #[derive(NuArgs, Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "cli", derive(clap::Args))]
 #[nu_command(name = "create", description = "Create a new workspace directory")]
 pub struct CreateArgs {
-    #[arg(positional, help = "Directory name (with --group) or path")]
+    #[arg(help = "Directory name (with --group) or path")]
+    #[nu_arg(positional)]
     pub name_or_path: String,
-    #[arg(
-        long,
-        short = 'g',
-        help = "Create inside a configured group",
-        completion = "groups"
-    )]
+    #[arg(long, short = 'g', help = "Create inside a configured group")]
+    #[nu_arg(completion = "groups")]
     pub group: Option<String>,
     #[arg(long, help = "Initialize a git repository")]
     pub git: bool,
 }
 
 #[derive(NuArgs, Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "cli", derive(clap::Args))]
 #[nu_command(
     name = "child-add",
     description = "Attach an existing directory as a child"
 )]
 pub struct ChildAddArgs {
-    #[arg(positional, help = "Child workspace target", completion = "targets")]
+    #[arg(help = "Child workspace target")]
+    #[nu_arg(positional, completion = "targets")]
     pub target: String,
-    #[arg(
-        long,
-        short = 'p',
-        help = "Parent workspace (defaults to PWD)",
-        completion = "targets"
-    )]
+    #[arg(long, short = 'p', help = "Parent workspace (defaults to PWD)")]
+    #[nu_arg(completion = "targets")]
     pub parent: Option<String>,
     #[arg(long, help = "Mark child as owned by parent workspace")]
     pub owned: bool,
 }
 
 #[derive(NuArgs, Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "cli", derive(clap::Args))]
 #[nu_command(
     name = "child-rm",
     description = "Detach (and optionally delete) a child workspace"
 )]
 pub struct ChildRmArgs {
-    #[arg(
-        positional,
-        value_name = "CHILD",
-        help = "Child path, relative path, or name",
-        completion = "targets"
-    )]
+    #[arg(value_name = "CHILD", help = "Child path, relative path, or name")]
+    #[nu_arg(positional, completion = "targets")]
     pub target: String,
-    #[arg(
-        long,
-        short = 'p',
-        help = "Parent workspace (defaults to PWD)",
-        completion = "targets"
-    )]
+    #[arg(long, short = 'p', help = "Parent workspace (defaults to PWD)")]
+    #[nu_arg(completion = "targets")]
     pub parent: Option<String>,
     #[arg(long, help = "Also remove the child directory on disk (owned only)")]
     pub delete: bool,
@@ -154,16 +150,14 @@ pub struct ChildRmArgs {
 }
 
 #[derive(NuArgs, Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "cli", derive(clap::Args))]
 #[nu_command(name = "worktree-add", description = "Create a linked git worktree")]
 pub struct WorktreeAddArgs {
-    #[arg(positional, help = "Branch name to check out or create")]
+    #[arg(help = "Branch name to check out or create")]
+    #[nu_arg(positional)]
     pub branch: String,
-    #[arg(
-        long,
-        short = 'r',
-        help = "Source repository (defaults to PWD)",
-        completion = "targets"
-    )]
+    #[arg(long, short = 'r', help = "Source repository (defaults to PWD)")]
+    #[nu_arg(completion = "targets")]
     pub repo: Option<String>,
     #[arg(
         long,
@@ -177,31 +171,29 @@ pub struct WorktreeAddArgs {
         short = 'd',
         value_name = "PATH",
         help = "Explicit destination directory",
-        shape = "path",
-        group = "dest"
+        group = "destination"
     )]
+    #[nu_arg(shape = "path")]
     pub dest: Option<String>,
     #[arg(
         long,
         short = 'p',
         help = "Parent workspace to place worktree inside and register owned",
-        completion = "targets",
-        group = "dest"
+        group = "destination"
     )]
+    #[nu_arg(completion = "targets")]
     pub parent: Option<String>,
 }
 
 #[derive(NuArgs, Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "cli", derive(clap::Args))]
 #[nu_command(
     name = "worktree-rm",
     description = "Remove a linked git worktree (branch kept)"
 )]
 pub struct WorktreeRmArgs {
-    #[arg(
-        positional,
-        help = "Worktree target (defaults to PWD)",
-        completion = "targets"
-    )]
+    #[arg(help = "Worktree target (defaults to PWD)")]
+    #[nu_arg(positional, completion = "targets")]
     pub target: Option<String>,
     #[arg(long, short = 'f', help = "Remove even with uncommitted changes")]
     pub force: bool,
@@ -210,18 +202,15 @@ pub struct WorktreeRmArgs {
 }
 
 #[derive(NuArgs, Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "cli", derive(clap::Args))]
 #[nu_command(
     name = "rm",
     description = "Remove a workspace with child and repository guardrails",
-    note = "Removing a workspace consumes its ordinary contents, including\nunregistered directories inside it; registered children are checked.",
-    arg_usage = "TARGET"
+    note = "Removing a workspace consumes its ordinary contents, including\nunregistered directories inside it; registered children are checked."
 )]
 pub struct RmArgs {
-    #[arg(
-        positional,
-        help = "Workspace target (required; name it explicitly)",
-        completion = "targets"
-    )]
+    #[arg(help = "Workspace target (required; name it explicitly)")]
+    #[nu_arg(positional, completion = "targets")]
     pub target: Option<String>,
     #[arg(long, short = 'r', help = "Remove owned children before the workspace")]
     pub recursive: bool,
@@ -236,20 +225,19 @@ pub struct RmArgs {
 }
 
 #[derive(NuArgs, Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "cli", derive(clap::Args))]
 #[nu_command(
     name = "status",
     description = "Show structured git status for a workspace and children"
 )]
 pub struct StatusArgs {
-    #[arg(
-        positional,
-        help = "Workspace target (defaults to PWD)",
-        completion = "targets"
-    )]
+    #[arg(help = "Workspace target (defaults to PWD)")]
+    #[nu_arg(positional, completion = "targets")]
     pub target: Option<String>,
 }
 
 #[derive(NuArgs, Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "cli", derive(clap::Args))]
 #[nu_command(
     name = "doctor",
     description = "Run health checks on configuration and workspaces"
@@ -262,13 +250,15 @@ pub struct DoctorArgs {}
 /// never a silent fall-through.
 
 #[derive(NuArgs, Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "cli", derive(clap::Args))]
 #[nu_command(
     name = "complete",
     hidden = true,
     description = "Completion candidates for shells (hidden data source)"
 )]
 pub struct CompleteArgs {
-    #[arg(positional, help = "Completion kind: targets, groups, or kinds")]
+    #[arg(help = "Completion kind: targets, groups, or kinds")]
+    #[nu_arg(positional)]
     pub kind: CompletionKindArg,
 }
 
@@ -279,14 +269,14 @@ pub struct CompleteArgs {
 /// commands, and rex has no plugin surface (`nu = false`) — its
 /// handler needs the calling binary's executable location, which a
 /// `Context`-only handler cannot see. Instead its three tree
-/// leaves in `command_spec` carry typed
-/// `DispatchTarget::Rex(action)` targets, executed by the CLI
-/// boundary in `crate::handlers` (gated on `rex-install`) against
+/// leaves in `command_spec` carry per-action flag filters over
+/// this spec, and the generated clap tree builds one payload
+/// struct per action; execution goes through
+/// `crate::handlers::execute_rex` (gated on `rex-install`) against
 /// the installer in `ws-rex`. Its Nu wrappers are still generated
 /// — from the tree leaves in `command_spec` (per-action flag sets;
 /// `--force` is setup-only) over this spec — delegating to the
 /// binary through the shell-owned `rex-call` helper in `mod.nu`.
-/// `arg_usage` is empty: leaf names carry the subcommands.
 #[derive(NuArgs, Debug, Clone, PartialEq)]
 #[nu_command(
     name = "rex",
@@ -311,10 +301,11 @@ impl RexArgs {
 
 /// Generate every per-command projection from the one inventory
 /// (`command_inventory!`): the `SPEC` row, the bridge `HandleArgs`
-/// impl, the descriptor-carried CLI `dispatch` entry point, and the
-/// structural `DESCRIPTOR` binding them together — plus the
-/// `DESCRIPTORS` table itself. Handlers are the adapter functions
-/// in `crate::handlers`, converting transport args to core requests.
+/// impl, and the structural `DESCRIPTOR` binding them together —
+/// plus the `DESCRIPTORS` table itself. Handlers are the adapter
+/// functions in `crate::handlers`, converting transport args to
+/// core requests. CLI execution dispatches through the generated
+/// clap tree (`crate::cli_parse`), not through descriptors.
 macro_rules! ws_commands {
     ($($ty:path => $handler:path, $ret:expr),+ $(,)?) => {
         $(
@@ -322,21 +313,13 @@ macro_rules! ws_commands {
                 pub const SPEC: crate::command_spec::CommandSpec =
                     crate::command_spec::ws_spec(&Self::BRIDGE_SPEC);
 
-                pub fn dispatch(
-                    ctx: &ws_core::context::Context,
-                    p: &crate::parse::Parsed,
-                ) -> ws_core::error::WsResult<crate::Outcome> {
-                    let args = <Self as crate::parse::ParseExt>::from_parsed(p)?;
-                    <Self as nu_bridge::HandleArgs<ws_core::context::Context>>::handle(&args, ctx)
-                }
-
                 pub const DESCRIPTOR: crate::command_spec::CommandDescriptor =
                     crate::command_spec::CommandDescriptor {
                         spec: &Self::SPEC,
                         sigmeta: Some(&Self::SIGMETA),
                         path: Self::PATH,
                         nu_return: $ret,
-                        handler: Some(Self::dispatch),
+                        args_type: stringify!($ty),
                     };
             }
 
@@ -353,9 +336,7 @@ macro_rules! ws_commands {
         )*
 
         /// Structural descriptors for every registered command, in
-        /// inventory (display) order. CLI dispatch reads the handler
-        /// from the descriptor's tree leaf — there is no separate
-        /// name-keyed dispatch table to join against.
+        /// inventory (display) order.
         pub const DESCRIPTORS: &[crate::command_spec::CommandDescriptor] =
             &[$(<$ty>::DESCRIPTOR),*];
     };
@@ -366,21 +347,32 @@ crate::command_inventory!(ws_commands);
 mod tests {
     use super::*;
     use crate::command_spec::{COMMANDS, COMMAND_TREE};
-    use crate::parse::{parse_args, ParseExt, Parsed};
     use nu_bridge::{CallValue, CallValues, NuArgs};
     use std::collections::HashSet;
 
-    fn cli(name: &str, argv: &[&str]) -> Parsed {
-        // Keyed by slug, not CLI name: `complete` is Nu-only (no CLI
-        // name) but still belongs in the parser-agreement corpus.
-        let slug = name.replace(' ', "-");
-        let spec = COMMANDS
-            .iter()
-            .find(|c| c.slug == slug)
-            .unwrap()
-            .parse_spec();
-        let argv: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
-        parse_args(&argv, &spec).unwrap()
+    /// CLI side of the parser-agreement corpus: full `Cli` parse of
+    /// argv (including argv[0]) through the generated clap tree.
+    #[cfg(feature = "cli")]
+    fn clap_cmd(parts: &[&str]) -> crate::cli_parse::Cmd {
+        let argv: Vec<String> = std::iter::once("ws".to_string())
+            .chain(parts.iter().map(|s| s.to_string()))
+            .collect();
+        match crate::cli_parse::parse(&argv) {
+            Ok(crate::cli_parse::CliParse::Run { cmd, .. }) => cmd,
+            Ok(_) => panic!("{parts:?} must parse as a run"),
+            Err(failure) => panic!("{parts:?} must parse: {}", failure.diagnostic.message),
+        }
+    }
+
+    #[cfg(feature = "cli")]
+    fn clap_err(parts: &[&str]) -> crate::cli_parse::CliFailure {
+        let argv: Vec<String> = std::iter::once("ws".to_string())
+            .chain(parts.iter().map(|s| s.to_string()))
+            .collect();
+        match crate::cli_parse::parse(&argv) {
+            Err(failure) => failure,
+            Ok(_) => panic!("{parts:?} must be rejected"),
+        }
     }
 
     fn text(s: &str) -> Option<CallValue> {
@@ -404,61 +396,98 @@ mod tests {
         }
     }
 
-    /// The same corpus parses to the same typed struct through the CLI
-    /// tokenizer and through Nushell call values, for every command.
+    /// The same corpus parses to the same typed struct through clap
+    /// (the CLI side, cfg-gated) and through Nushell call values
+    /// (unconditional), for every command. Tokenization-only cases
+    /// (attached values, bundles, `--`) live in the `ws-cli`
+    /// integration tests, not here.
     #[test]
+    // Without the `cli` feature the clap assertions compile out and
+    // the Nu-side expected values would be unused.
+    #[allow(unused_variables)]
     fn both_parsers_agree() {
-        let a =
-            ListArgs::from_parsed(&cli("list", &["--group", "work", "--kind", "repo"])).unwrap();
+        #[cfg(feature = "cli")]
+        use crate::cli_parse::{ChildCmd, Cmd, WorktreeCmd};
         let b = ListArgs::from_values(&values(
             &[],
             &[("group", text("work")), ("kind", text("repo"))],
         ))
         .unwrap();
-        assert_eq!(a, b);
+        #[cfg(feature = "cli")]
+        assert_eq!(
+            match clap_cmd(&["list", "--group", "work", "--kind", "repo"]) {
+                Cmd::List(a) => a,
+                _ => panic!("list variant"),
+            },
+            b
+        );
 
-        let a = InfoArgs::from_parsed(&cli("info", &["work/w1"])).unwrap();
         let b = InfoArgs::from_values(&values(&["work/w1"], &[])).unwrap();
-        assert_eq!(a, b);
+        #[cfg(feature = "cli")]
+        assert_eq!(
+            match clap_cmd(&["info", "work/w1"]) {
+                Cmd::Info(a) => a,
+                _ => panic!("info variant"),
+            },
+            b
+        );
 
-        let a = PathArgs::from_parsed(&cli("path", &[])).unwrap();
         let b = PathArgs::from_values(&values(&[], &[])).unwrap();
-        assert_eq!(a, b);
+        #[cfg(feature = "cli")]
+        assert_eq!(
+            match clap_cmd(&["path"]) {
+                Cmd::Path(a) => a,
+                _ => panic!("path variant"),
+            },
+            b
+        );
 
-        let a = CreateArgs::from_parsed(&cli("create", &["new-ws", "--group", "work", "--git"]))
-            .unwrap();
         let b = CreateArgs::from_values(&values(
             &["new-ws"],
             &[("group", text("work")), ("git", switch())],
         ))
         .unwrap();
-        assert_eq!(a, b);
+        #[cfg(feature = "cli")]
+        assert_eq!(
+            match clap_cmd(&["create", "new-ws", "--group", "work", "--git"]) {
+                Cmd::Create(a) => a,
+                _ => panic!("create variant"),
+            },
+            b
+        );
 
-        let a = ChildAddArgs::from_parsed(&cli("child add", &["kid", "--parent", "p1", "--owned"]))
-            .unwrap();
         let b = ChildAddArgs::from_values(&values(
             &["kid"],
             &[("parent", text("p1")), ("owned", switch())],
         ))
         .unwrap();
-        assert_eq!(a, b);
+        #[cfg(feature = "cli")]
+        assert_eq!(
+            match clap_cmd(&["child", "add", "kid", "--parent", "p1", "--owned"]) {
+                Cmd::Child {
+                    cmd: ChildCmd::Add(a),
+                } => a,
+                _ => panic!("child add variant"),
+            },
+            b
+        );
 
-        let a =
-            ChildRmArgs::from_parsed(&cli("child rm", &["kid", "--force", "--dry-run"])).unwrap();
         let b = ChildRmArgs::from_values(&values(
             &["kid"],
             &[("force", switch()), ("dry-run", switch())],
         ))
         .unwrap();
-        assert_eq!(a, b);
+        #[cfg(feature = "cli")]
+        assert_eq!(
+            match clap_cmd(&["child", "rm", "kid", "--force", "--dry-run"]) {
+                Cmd::Child {
+                    cmd: ChildCmd::Rm(a),
+                } => a,
+                _ => panic!("child rm variant"),
+            },
+            b
+        );
 
-        let a = WorktreeAddArgs::from_parsed(&cli(
-            "worktree add",
-            &[
-                "feat", "--repo", "r1", "--base", "main", "--dest", "/tmp/wt",
-            ],
-        ))
-        .unwrap();
         let b = WorktreeAddArgs::from_values(&values(
             &["feat"],
             &[
@@ -468,31 +497,74 @@ mod tests {
             ],
         ))
         .unwrap();
-        assert_eq!(a, b);
+        #[cfg(feature = "cli")]
+        assert_eq!(
+            match clap_cmd(&[
+                "worktree", "add", "feat", "--repo", "r1", "--base", "main", "--dest", "/tmp/wt",
+            ]) {
+                Cmd::Worktree {
+                    cmd: WorktreeCmd::Add(a),
+                } => a,
+                _ => panic!("worktree add variant"),
+            },
+            b
+        );
 
-        let a = WorktreeRmArgs::from_parsed(&cli("worktree rm", &["wt1", "-f"])).unwrap();
         let b = WorktreeRmArgs::from_values(&values(&["wt1"], &[("force", switch())])).unwrap();
-        assert_eq!(a, b);
+        #[cfg(feature = "cli")]
+        assert_eq!(
+            match clap_cmd(&["worktree", "rm", "wt1", "-f"]) {
+                Cmd::Worktree {
+                    cmd: WorktreeCmd::Rm(a),
+                } => a,
+                _ => panic!("worktree rm variant"),
+            },
+            b
+        );
 
-        let a = RmArgs::from_parsed(&cli("rm", &["ws1", "--recursive", "--dry-run"])).unwrap();
         let b = RmArgs::from_values(&values(
             &["ws1"],
             &[("recursive", switch()), ("dry-run", switch())],
         ))
         .unwrap();
-        assert_eq!(a, b);
+        #[cfg(feature = "cli")]
+        assert_eq!(
+            match clap_cmd(&["rm", "ws1", "--recursive", "--dry-run"]) {
+                Cmd::Rm(a) => a,
+                _ => panic!("rm variant"),
+            },
+            b
+        );
 
-        let a = StatusArgs::from_parsed(&cli("status", &[])).unwrap();
         let b = StatusArgs::from_values(&values(&[], &[])).unwrap();
-        assert_eq!(a, b);
+        #[cfg(feature = "cli")]
+        assert_eq!(
+            match clap_cmd(&["status"]) {
+                Cmd::Status(a) => a,
+                _ => panic!("status variant"),
+            },
+            b
+        );
 
-        let a = DoctorArgs::from_parsed(&cli("doctor", &[])).unwrap();
         let b = DoctorArgs::from_values(&values(&[], &[])).unwrap();
-        assert_eq!(a, b);
+        #[cfg(feature = "cli")]
+        assert_eq!(
+            match clap_cmd(&["doctor"]) {
+                Cmd::Doctor(a) => a,
+                _ => panic!("doctor variant"),
+            },
+            b
+        );
 
-        let a = CompleteArgs::from_parsed(&cli("complete", &["targets"])).unwrap();
         let b = CompleteArgs::from_values(&values(&["targets"], &[])).unwrap();
-        assert_eq!(a, b);
+        #[cfg(feature = "cli")]
+        assert_eq!(
+            match clap_cmd(&["complete", "targets"]) {
+                Cmd::Complete(a) => a,
+                _ => panic!("complete variant"),
+            },
+            b
+        );
     }
 
     /// `CompletionKind` is strict on both parsers: the three documented
@@ -507,17 +579,25 @@ mod tests {
         ] {
             assert_eq!(CompletionKind::parse(spelling), Some(expected));
             assert_eq!(expected.as_str(), spelling);
-            let a = CompleteArgs::from_parsed(&cli("complete", &[spelling])).unwrap();
             let b = CompleteArgs::from_values(&values(&[spelling], &[])).unwrap();
-            assert_eq!(a.kind.0, expected);
             assert_eq!(b.kind.0, expected);
+            #[cfg(feature = "cli")]
+            assert_eq!(
+                match clap_cmd(&["complete", spelling]) {
+                    crate::cli_parse::Cmd::Complete(a) => a.kind.0,
+                    _ => panic!("complete variant"),
+                },
+                expected
+            );
         }
         assert_eq!(CompletionKind::parse("bogus"), None);
-        let e = CompleteArgs::from_parsed(&cli("complete", &["bogus"])).unwrap_err();
+        #[cfg(feature = "cli")]
         assert!(
-            e.message
-                .contains("invalid completion kind 'bogus' (expected: targets, groups, kinds)"),
-            "{e:?}"
+            clap_err(&["complete", "bogus"])
+                .diagnostic
+                .message
+                .contains("bogus"),
+            "clap side must name the bad selector"
         );
         let e = CompleteArgs::from_values(&values(&["bogus"], &[])).unwrap_err();
         assert_eq!(
@@ -526,21 +606,11 @@ mod tests {
         );
     }
 
-    /// `group` is a generated mutual-exclusion constraint: the same
-    /// declaration that renders `[--dest/-d PATH | --parent/-p …]` in
-    /// usage rejects both flags on either front door.
+    /// `group` is a mutual-exclusion constraint on both parsers:
+    /// the Nushell side generates the check from the spec group;
+    /// the clap side declares the same group on the fields.
     #[test]
     fn group_members_are_mutually_exclusive() {
-        let e = WorktreeAddArgs::from_parsed(&cli(
-            "worktree add",
-            &["feat", "--dest", "/d", "--parent", "p"],
-        ))
-        .unwrap_err();
-        assert!(
-            e.message
-                .contains("cannot specify both --dest and --parent"),
-            "{e:?}"
-        );
         let e = WorktreeAddArgs::from_values(&values(
             &["feat"],
             &[("dest", text("/d")), ("parent", text("p"))],
@@ -551,23 +621,58 @@ mod tests {
                 .contains("cannot specify both --dest and --parent"),
             "{e:?}"
         );
+        #[cfg(feature = "cli")]
+        {
+            let failure = clap_err(&["worktree", "add", "feat", "--dest", "/d", "--parent", "p"]);
+            assert!(
+                failure.diagnostic.message.contains("--dest")
+                    && failure.diagnostic.message.contains("--parent"),
+                "{:?}",
+                failure.diagnostic.message
+            );
+            assert!(
+                matches!(
+                    clap_cmd(&["worktree", "add", "feat", "--dest", "/d"]),
+                    crate::cli_parse::Cmd::Worktree {
+                        cmd: crate::cli_parse::WorktreeCmd::Add(_)
+                    }
+                ),
+                "dest alone parses on the clap side"
+            );
+        }
+    }
+
+    /// Spike 2 gate: the clap-side `destination` group covers only
+    /// `dest`/`parent` — branch/repo/base alongside `dest` parses,
+    /// `dest`+`parent` together is rejected by clap itself.
+    #[cfg(feature = "cli")]
+    #[test]
+    fn clap_destination_group_is_exclusive_only() {
+        use clap::{Args, Command, FromArgMatches};
+        let cmd = <WorktreeAddArgs as Args>::augment_args(Command::new("worktree-add"));
+        cmd.clone().debug_assert();
+        let ok_matches = cmd
+            .clone()
+            .try_get_matches_from(["ws", "feat", "--repo", "r", "--base", "b", "--dest", "/d"])
+            .expect("branch+repo+base+dest parses");
+        let parsed = WorktreeAddArgs::from_arg_matches(&ok_matches).expect("extracts");
+        assert_eq!(parsed.branch, "feat");
+        assert_eq!(parsed.dest.as_deref(), Some("/d"));
         assert!(
-            WorktreeAddArgs::from_parsed(&cli("worktree add", &["feat", "--dest", "/d"])).is_ok()
+            cmd.try_get_matches_from(["ws", "feat", "--dest", "/d", "--parent", "p"])
+                .is_err(),
+            "dest+parent together must be rejected"
         );
     }
 
-    /// Inventory, descriptor-carried dispatch, tree leaves, and
-    /// Nushell metadata cover the same set of commands (the
-    /// table-level check behind the compile-enforced per-type
-    /// generation).
+    /// Inventory, tree leaves, and Nushell metadata cover the same
+    /// set of commands (the table-level check behind the
+    /// compile-enforced per-type generation).
     #[test]
     fn registry_surfaces_agree() {
-        // Every CLI spec has exactly one tree leaf carrying a
-        // typed dispatch target structurally — no name-keyed join.
-        // Inventory commands dispatch `Shared(handler)`; the three
-        // rex leaves (one COMMANDS row, three tree leaves) dispatch
-        // `Rex(action)`. Both are present unconditionally as data;
-        // only rex *execution* is feature-gated.
+        // Every visible CLI spec has exactly one visible tree leaf;
+        // the three rex leaves (one COMMANDS row, three tree
+        // leaves) carry their per-action flag filters structurally.
         let mut cli_names: HashSet<&str> = COMMANDS
             .iter()
             .filter(|c| c.cli && !c.hidden && c.slug != "rex")
@@ -578,31 +683,25 @@ mod tests {
         cli_names.insert("rex unlink");
         let handled: HashSet<String> = COMMAND_TREE
             .iter()
-            .filter(|n| !n.hidden && n.dispatch.is_some())
+            .filter(|n| !n.hidden)
             .map(|n| n.display_name())
             .collect();
         assert_eq!(
             cli_names,
             handled.iter().map(|s| s.as_str()).collect::<HashSet<_>>()
         );
-        // The rex targets are the typed actions, bound at leaf
-        // construction — not re-parsed from path strings.
-        for (path, action) in [
-            (&["rex", "setup"][..], crate::command_spec::RexAction::Setup),
-            (
-                &["rex", "status"][..],
-                crate::command_spec::RexAction::Status,
-            ),
-            (
-                &["rex", "unlink"][..],
-                crate::command_spec::RexAction::Unlink,
-            ),
+        // `--force` is setup-only, bound at leaf construction —
+        // not re-parsed from path strings at dispatch time.
+        for (path, force_ok) in [
+            (&["rex", "setup"][..], true),
+            (&["rex", "status"][..], false),
+            (&["rex", "unlink"][..], false),
         ] {
-            let node = crate::command_spec::tree_node(path).expect("rex leaf");
-            assert!(
-                matches!(node.dispatch, Some(crate::command_spec::DispatchTarget::Rex(a)) if a == action),
-                "{path:?} must dispatch Rex({action:?})"
-            );
+            let node = COMMAND_TREE
+                .iter()
+                .find(|n| n.path == path)
+                .unwrap_or_else(|| panic!("no rex leaf at {path:?}"));
+            assert_eq!(node.allows_flag("force"), force_ok, "{path:?} --force");
         }
 
         // Every registered command except rex (CLI-only lifecycle)
@@ -677,16 +776,22 @@ mod tests {
             "{}",
             e.message()
         );
-        // CLI parity: same diagnostics through the tokenizer.
-        let e = CreateArgs::from_parsed(&cli("create", &[])).unwrap_err();
-        assert_eq!(
-            e.message,
-            "expected NAME_OR_PATH, got 0 positional argument(s)"
-        );
-        let e = InfoArgs::from_parsed(&cli("info", &["a", "b"])).unwrap_err();
-        assert_eq!(e.message, "expected at most one target");
-        // `rm` with no target parses (`None`); the handler rejects it
+        // CLI parity (clap wording differs; rejection is the
+        // shared contract): a missing required positional and an
+        // extra positional are both refused, while `rm` with no
+        // target still parses (`None`) for the handler to reject
         // (see `removal::remove_workspace`).
-        assert_eq!(RmArgs::from_parsed(&cli("rm", &[])).unwrap().target, None);
+        #[cfg(feature = "cli")]
+        {
+            assert_eq!(clap_err(&["create"]).diagnostic.code.as_str(), "usage");
+            assert_eq!(
+                clap_err(&["info", "a", "b"]).diagnostic.code.as_str(),
+                "usage"
+            );
+            assert!(matches!(
+                clap_cmd(&["rm"]),
+                crate::cli_parse::Cmd::Rm(RmArgs { target: None, .. })
+            ));
+        }
     }
 }
