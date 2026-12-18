@@ -1,6 +1,6 @@
-# Rex adapter: stateless sessions, always create
+# Rex plugin: stateless sessions, always create
 
-Optional integration, no Nu runtime. The Lua adapter is **stateless**: it persists nothing, tracks no workspace→session associations, and every open creates a new session. Duplicates are accepted by design — opening the same workspace twice yields two sessions, and Rex's own UI owns switching between them.
+Optional integration, no Nu runtime. The Lua plugin is **stateless**: it persists nothing, tracks no workspace→session associations, and every open creates a new session. Duplicates are accepted by design — opening the same workspace twice yields two sessions, and Rex's own UI owns switching between them.
 
 ## Entrypoints and responsibilities
 
@@ -8,7 +8,7 @@ The palette (and `rex do`) dispatches registered Rex actions with structured arg
 
 The Rust surface is exactly three commands: `ws rex setup|status|unlink` (the installer, in `crates/ws-rex`). Everything session-shaped (`open`, worktree create, picker) is a Lua action invoked via `rex do`, not a CLI command.
 
-- `workspace_session_open` (`path`, `agent_model/mode/prompt`): resolve the canonical workspace path via `ws path`, build the layout payload, issue exactly one `session.create`, select the new session when interactive. Always creates. Sessions are not tracked by workspace, so there is no selecting by ID through this adapter — use Rex's native session UI to switch. Unknown action arguments and unknown `M.open` options are rejected before any `ws` call or RPC.
+- `workspace_session_open` (`path`, `agent_model/mode/prompt`): resolve the canonical workspace path via `ws path`, build the layout payload, issue exactly one `session.create`, select the new session when interactive. Always creates. Sessions are not tracked by workspace, so there is no selecting by ID through this plugin — use Rex's native session UI to switch. Unknown action arguments and unknown `M.open` options are rejected before any `ws` call or RPC.
 - `workspace_session_picker`: list workspaces via `ws list`, pick one (item IDs are entry paths, never labels), then open — which creates a new session. Picker cancellation creates nothing. Detail text is group/kind/children only; there is no "already open" indicator.
 - `workspace_session_create` / `worktree_session_create` / `worktree_session_new`: run core create/worktree-add once, then open the returned canonical path. Disk state is kept on session failure (see Failure guidance).
 

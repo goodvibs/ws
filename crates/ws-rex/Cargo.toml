@@ -3,7 +3,7 @@ name = "ws-rex"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Rex integration installer for ws (used by the Lua adapter setup)"
+description = "Rex integration installer for ws (used by the Lua plugin setup)"
 
 [dependencies]
 ws-core = { path = "../ws-core" }

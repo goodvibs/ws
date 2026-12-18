@@ -1,6 +1,6 @@
 # ws
 
-`ws` manages workspace directories, Git repositories, linked worktrees, and explicitly registered child workspaces. It is implemented in Rust: a standalone CLI (`ws`), a native Nushell plugin, and an optional Rex session adapter share one core (`crates/ws-core`).
+`ws` manages workspace directories, Git repositories, linked worktrees, and explicitly registered child workspaces. It is implemented in Rust as a standalone CLI (`ws`) with a native Nushell plugin; an optional Rex plugin drives the CLI.
 
 ## Install
 
@@ -97,7 +97,7 @@ Use `.worktreeinclude` in the source repo to copy local files such as ignored do
 
 ## Rex integration (optional)
 
-With Rex installed, `ws rex setup` links the adapter module beside your Rex entry file (it never edits the entry file itself; add `require("ws_rex").setup()` there). `ws rex status` and `ws rex unlink` manage the link. `ws rex status` always prints its report and exits 0 when inspection succeeds, even if the bound `ws` binary is missing — check health in the payload (`ws rex status --json | jq -e '.ws_ok'`), not the exit code. The adapter is stateless: picking a workspace starts one shell at the workspace root (custom layouts run at creation), and opening the same workspace again creates another session — use Rex's own UI to switch between sessions. There is no close/associate/remove action; plain `ws rm` never touches Rex sessions.
+With Rex installed, `ws rex setup` links the plugin module beside your Rex entry file (it never edits the entry file itself; add `require("ws_rex").setup()` there). `ws rex status` and `ws rex unlink` manage the link. `ws rex status` always prints its report and exits 0 when inspection succeeds, even if the bound `ws` binary is missing — check health in the payload (`ws rex status --json | jq -e '.ws_ok'`), not the exit code. The plugin is stateless: picking a workspace starts one shell at the workspace root (custom layouts run at creation), and opening the same workspace again creates another session — use Rex's own UI to switch between sessions. There is no close/associate/remove action; plain `ws rm` never touches Rex sessions.
 
 ## Architecture
 
@@ -121,7 +121,7 @@ ws-rex       sibling installer library: renders the Rex Lua module
              it through an optional edge that only ws-cli enables.
 ```
 
-Each command's arguments are declared once on a typed args struct; the `NuArgs` derive in `nu-bridge-derive` generates the inventory row, the Nushell signature metadata, and the single parser both front doors share (via `nu-bridge`'s `ArgSource`, implemented by the CLI tokenizer and by the plugin's reduced call values). The plugin is one generic command instantiation (`nu_bridge::cmd`) fed by `ws-nu` hooks (context, error mapping, outcome rendering, completions). Context and settings are built once at each composition root from a captured environment; core never reads process env itself. The Lua Rex adapter is stateless — Rex RPCs, the picker, the validated layout callback, exactly one `session.create` per open — and persists nothing; there is no helper binary or registry.
+Each command's arguments are declared once on a typed args struct; the `NuArgs` derive in `nu-bridge-derive` generates the inventory row, the Nushell signature metadata, and the single parser both front doors share (via `nu-bridge`'s `ArgSource`, implemented by the CLI tokenizer and by the plugin's reduced call values). The plugin is one generic command instantiation (`nu_bridge::cmd`) fed by `ws-nu` hooks (context, error mapping, outcome rendering, completions). Context and settings are built once at each composition root from a captured environment; core never reads process env itself. The Lua Rex plugin is stateless — Rex RPCs, the picker, the validated layout callback, exactly one `session.create` per open — and persists nothing; there is no helper binary or registry.
 
 The mechanical regions of `nu/ws/mod.nu` and `integrations/rex/ws.lua` are generated from the same descriptors — regenerate and verify with `cargo run -p ws-gen -- write` / `-- check`. `ws rex setup` renders the canonical template embedded in `ws-rex` deterministically (banner + quoted-literal `ws` path binding preamble), publishes it via a sibling temp file + rename, and links it beside the Rex entry file; it overwrites locally edited current-format modules freely (back them up by hand if you care), refuses a pre-existing module without the banner+binding preamble (raw or otherwise unrecognized) without a one-time `--force`, and refuses a foreign `ws_rex.lua` file/link — or any directory — at the link path without `--force`. `ws rex status` parses the bound `ws` path back out of the installed module and reports whether that binary is executable.
 

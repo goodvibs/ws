@@ -1,4 +1,4 @@
-//! Rex integration installation: render the embedded Lua adapter
+//! Rex integration installation: render the embedded Lua plugin
 //! with the absolute `ws` path bound in, place it under the data
 //! dir, and link it beside the Rex entry file as `ws_rex.lua`.
 //!
@@ -24,8 +24,8 @@ use ws_core::context::Context;
 use ws_core::error::{WsError, WsResult};
 use ws_core::paths;
 
-/// The canonical Lua adapter source, embedded at packaging time,
-/// so a standalone `ws` binary can install the adapter with no
+/// The canonical Lua plugin source, embedded at packaging time,
+/// so a standalone `ws` binary can install the plugin with no
 /// repo checkout on disk. This embedded copy is the only template
 /// setup renders.
 const CANONICAL_LUA: &str = include_str!("../../../integrations/rex/ws.lua");
@@ -234,7 +234,7 @@ fn strip_placeholder_lines(text: &str) -> WsResult<String> {
     Ok(out)
 }
 
-/// Render the embedded adapter template to an absolute ws path.
+/// Render the embedded plugin template to an absolute ws path.
 /// Production setup renders only the embedded template; arbitrary
 /// template text reaches `render_module_text` only from tests.
 fn render_module(ws_bin: &Path) -> WsResult<String> {

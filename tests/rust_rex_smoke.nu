@@ -1,9 +1,9 @@
 #!/usr/bin/env nu
-# Disposable Rex server smoke test for the stateless Lua adapter.
+# Disposable Rex server smoke test for the stateless Lua plugin.
 #   cargo build -p ws-cli
 #   nu --no-config-file tests/rust_rex_smoke.nu
 # Spins up a throwaway Rex server (temp HOME/XDG/socket), renders the
-# adapter via the real `ws rex setup` (embedded template, bound ws
+# plugin via the real `ws rex setup` (embedded template, bound ws
 # path — the exercise PATH deliberately excludes the build dir),
 # exercises always-create opens (duplicates accepted), unknown
 # session_id option rejection, and plain `ws rm` leaving sessions
@@ -75,7 +75,7 @@ def exercise [--restored] {
         assert ($listing | str contains "workspace_session_create")
         assert ($listing | str contains "worktree_session_create")
         assert ($listing | str contains "worktree_session_new")
-        # No registry anywhere: the adapter persists nothing.
+        # No registry anywhere: the plugin persists nothing.
         assert not (($env.XDG_STATE_HOME | path join workspace-sessions registry.sqlite3) | path exists)
         # Plain `ws rm` removes the directory and never touches
         # sessions: all three terminals stay open.

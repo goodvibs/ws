@@ -87,7 +87,7 @@ def main [
     # binary and links it beside your Rex entry file. There is nothing to
     # copy here; copying the raw (unbound) template over the managed module
     # path would clobber a working installation.
-    print "Rex integration: run `ws rex setup` to link the session adapter"
+    print "Rex integration: run `ws rex setup` to link the Rex plugin"
 
     # 4. Nushell module + plugin binary.
     if not $no_nu {

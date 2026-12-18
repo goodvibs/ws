@@ -1,4 +1,4 @@
-# Selene standard library for the Rex-embedded `ws` adapter.
+# Selene standard library for the Rex-embedded `ws` plugin.
 #
 # Selene comes with stock stds (lua51, lua54, ...), but the Rex host
 # injects a `rex` global that no stock std knows. This file layers

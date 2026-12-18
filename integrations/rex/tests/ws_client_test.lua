@@ -1,8 +1,8 @@
--- Stubbed-rex harness for the ws Lua client's stateless adapter.
+-- Stubbed-rex harness for the ws Lua client's stateless plugin.
 --
 -- Installs a fake `rex` global (scripted exec responses, scripted
 -- session.create outcomes, minimal JSON codec; no helper/store fake —
--- the adapter is stateless) and loads the real ws.lua module, then
+-- the plugin is stateless) and loads the real ws.lua module, then
 -- drives its public surface: diagnostic parsing, argv assembly, and
 -- always-create open semantics (duplicates accepted, no retries).
 -- No Rex server, no real ws binary.

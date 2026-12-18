@@ -4,9 +4,9 @@
 --   require("ws_rex").setup()
 --
 -- `ws` owns on-disk workspace discovery, creation, worktree lifecycle, and
--- removal guardrails. This adapter owns terminal lifecycle and layout.
+-- removal guardrails. This plugin owns terminal lifecycle and layout.
 -- It is stateless: every open creates a new session (duplicates are
--- allowed); nothing is persisted adapter-side.
+-- allowed); nothing is persisted plugin-side.
 
 local M = {}
 
@@ -161,7 +161,7 @@ end
 --   { ok = false, message = ..., diag = { code, message, details } | nil,
 --     transport = ..., code = <exit code> | nil }
 -- `diag` is the decoded `--json` error object when stderr carried one.
--- `exec` remains as the raising adapter for callers that want stdout.
+-- `exec` remains as the raising entry point for callers that want stdout.
 
 local function decode_diag(text)
   local decoded, dec_err = rex.json.decode(tostring(text))

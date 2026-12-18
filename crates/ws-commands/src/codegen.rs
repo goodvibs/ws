@@ -1,6 +1,6 @@
 //! Generated shell surfaces, derived from the structural descriptors.
 //!
-//! The mechanical `mod.nu` wrappers and the Rex Lua adapter's `ws` argv
+//! The mechanical `mod.nu` wrappers and the Rex Lua plugin's `ws` argv
 //! table are emitted from each descriptor's signature metadata (the
 //! same metadata the plugin builds signatures from) by these
 //! functions. `cargo run -p ws-gen` regenerates the checked-in marked

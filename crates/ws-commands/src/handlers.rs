@@ -188,7 +188,7 @@ pub enum CliOutcome {
 
 /// Parse `rest` for `node`. Shared leaves parse their
 /// node-filtered spec; rex leaves parse the FULL `RexArgs` spec
-/// (the adapter applies per-action applicability validation
+/// (the Rex handler applies per-action applicability validation
 /// afterwards — parsing the filtered leaf spec would change the
 /// `unexpected --force` diagnostic into `unknown option`).
 pub fn parse_for_node(node: &CommandNode, rest: &[String]) -> WsResult<Parsed> {
@@ -211,7 +211,7 @@ pub fn execute_cli(cli: &CliContext, node: &CommandNode, p: &Parsed) -> WsResult
     }
 }
 
-/// `--force` is meaningful only for setup. The adapter parses the
+/// `--force` is meaningful only for setup. The Rex dispatch parses the
 /// full RexArgs spec for every leaf, then applies this structured
 /// validation — no error-message string matching.
 #[cfg(feature = "rex-install")]
