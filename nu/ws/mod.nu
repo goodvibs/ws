@@ -51,7 +51,7 @@ def run-in-workspace [rec: record, action: closure] {
     $rec | do $action $rec
 }
 
-# GENERATED-BEGIN: mechanical wrappers from the ws-core registry (codegen.rs). Do not edit by hand; regenerate with: cargo run -p ws-gen -- mod-nu
+# GENERATED-BEGIN: mechanical wrappers from the ws clap tree (codegen.rs). Do not edit by hand; regenerate with: cargo run -p ws-gen -- write
 const WS_VERSION = "0.1.0-alpha.0"
 
 # List discovered workspaces
@@ -181,7 +181,7 @@ export def help [...topic: string] {
 # (`ws-core-path-value` above): --pick is shell-owned, so it lives only
 # here; every other flag/param comes from the generated helper's spec.
 export def path [
-    target?: string@complete-targets  # Path, group/name, or unique workspace name (defaults to PWD)
+    target?: string@complete-targets  # Path, group:name, or unique workspace name (defaults to PWD)
     --pick (-p)                       # Interactively fuzzy-pick a workspace
 ]: nothing -> string {
     if $pick {
@@ -195,7 +195,7 @@ export def path [
 
 # Change directory into a workspace (or fuzzy-pick when target is omitted).
 def --env ws-cd [
-    target?: string@complete-targets  # Path, group/name, or unique workspace name
+    target?: string@complete-targets  # Path, group:name, or unique workspace name
 ] {
     let dest = if $target == null {
         pick-workspace | get path

@@ -227,7 +227,7 @@ fn alias_record_and_unlink_preview_leave_target_alone() {
     let rec = info(
         &fx.ctx,
         &InfoArgs {
-            target: Some("work/editor".into()),
+            target: Some("work:editor".into()),
         },
     )
     .unwrap();
@@ -242,7 +242,7 @@ fn alias_record_and_unlink_preview_leave_target_alone() {
     let outcome = remove_workspace(
         &fx.ctx,
         &RmArgs {
-            target: Some("work/editor".into()),
+            target: Some("work:editor".into()),
             recursive: false,
             force: false,
             dry_run: true,
@@ -261,7 +261,7 @@ fn alias_record_and_unlink_preview_leave_target_alone() {
     let outcome = remove_workspace(
         &fx.ctx,
         &RmArgs {
-            target: Some("work/editor".into()),
+            target: Some("work:editor".into()),
             recursive: false,
             force: false,
             dry_run: false,
@@ -311,14 +311,14 @@ fn two_aliases_one_row_but_bare_name_is_ambiguous() {
         let a = resolve_path(
             &fx.ctx,
             &PathArgs {
-                target: Some("work/dup".into()),
+                target: Some("work:dup".into()),
             },
         )
         .unwrap();
         let b = resolve_path(
             &fx.ctx,
             &PathArgs {
-                target: Some("work/dup2".into()),
+                target: Some("work:dup2".into()),
             },
         )
         .unwrap();
@@ -327,7 +327,7 @@ fn two_aliases_one_row_but_bare_name_is_ambiguous() {
             info(
                 &fx.ctx,
                 &InfoArgs {
-                    target: Some("work/dup".into()),
+                    target: Some("work:dup".into()),
                 },
             )
             .unwrap()
@@ -513,7 +513,7 @@ fn malformed_manifest_list_keeps_row_info_fails() {
     let e = info(
         &fx.ctx,
         &InfoArgs {
-            target: Some("work/bad".into()),
+            target: Some("work:bad".into()),
         },
     )
     .unwrap_err();
@@ -734,7 +734,7 @@ fn removal_requires_recursive_and_preview_orders_children_first() {
     let e = remove_workspace(
         &fx.ctx,
         &RmArgs {
-            target: Some("work/task".into()),
+            target: Some("work:task".into()),
             recursive: false,
             force: false,
             dry_run: false,
@@ -747,7 +747,7 @@ fn removal_requires_recursive_and_preview_orders_children_first() {
     let outcome = remove_workspace(
         &fx.ctx,
         &RmArgs {
-            target: Some("work/task".into()),
+            target: Some("work:task".into()),
             recursive: true,
             force: false,
             dry_run: true,
@@ -768,7 +768,7 @@ fn removal_requires_recursive_and_preview_orders_children_first() {
     let outcome = remove_workspace(
         &fx.ctx,
         &RmArgs {
-            target: Some("work/task".into()),
+            target: Some("work:task".into()),
             recursive: true,
             force: false,
             dry_run: false,
@@ -818,7 +818,7 @@ fn removal_retry_replans_replacement_at_owned_path() {
     let outcome = remove_workspace(
         &fx.ctx,
         &RmArgs {
-            target: Some("work/task".into()),
+            target: Some("work:task".into()),
             recursive: true,
             force: false,
             dry_run: false,
@@ -836,7 +836,7 @@ fn removal_missing_root_is_not_found() {
     let e = remove_workspace(
         &fx.ctx,
         &RmArgs {
-            target: Some("work/ghost".into()),
+            target: Some("work:ghost".into()),
             recursive: false,
             force: false,
             dry_run: false,
@@ -855,7 +855,7 @@ fn removal_unregistered_clone_is_ordinary_content() {
     let outcome = remove_workspace(
         &fx.ctx,
         &RmArgs {
-            target: Some("work/task".into()),
+            target: Some("work:task".into()),
             recursive: true,
             force: false,
             dry_run: true,
@@ -873,7 +873,7 @@ fn removal_unregistered_clone_is_ordinary_content() {
     remove_workspace(
         &fx.ctx,
         &RmArgs {
-            target: Some("work/task".into()),
+            target: Some("work:task".into()),
             recursive: true,
             force: false,
             dry_run: false,
@@ -1515,7 +1515,7 @@ fn removal_refuses_pin_reaching_inside_footprint_through_alias() {
     let e = remove_workspace(
         &fx.ctx,
         &RmArgs {
-            target: Some("work/proj".into()),
+            target: Some("work:proj".into()),
             recursive: false,
             force: true,
             dry_run: false,
@@ -1550,7 +1550,7 @@ fn removal_allows_pinned_alias_inside_pointing_outside() {
     remove_workspace(
         &fx.ctx,
         &RmArgs {
-            target: Some("work/proj".into()),
+            target: Some("work:proj".into()),
             recursive: false,
             force: false,
             dry_run: false,
@@ -1576,7 +1576,7 @@ fn removal_refuses_when_a_pin_cannot_be_inspected() {
     let result = remove_workspace(
         &fx.ctx,
         &RmArgs {
-            target: Some("work/proj".into()),
+            target: Some("work:proj".into()),
             recursive: false,
             force: false,
             dry_run: false,
@@ -1601,7 +1601,7 @@ fn removal_still_consumes_unregistered_nested_clone() {
     remove_workspace(
         &fx.ctx,
         &RmArgs {
-            target: Some("work/proj".into()),
+            target: Some("work:proj".into()),
             recursive: false,
             force: false,
             dry_run: false,
@@ -1621,7 +1621,7 @@ fn pinned_owned_descendant_is_authorized_but_git_checks_still_apply() {
     remove_workspace(
         &fx.ctx,
         &RmArgs {
-            target: Some("work/task".into()),
+            target: Some("work:task".into()),
             recursive: true,
             force: false,
             dry_run: false,
@@ -1644,7 +1644,7 @@ fn pinned_owned_descendant_dirty_worktree_still_needs_force() {
     let e = remove_workspace(
         &fx.ctx,
         &RmArgs {
-            target: Some("work/task".into()),
+            target: Some("work:task".into()),
             recursive: true,
             force: false,
             dry_run: false,
@@ -1759,7 +1759,7 @@ fn err_code_helper_sanity() {
     let e = info(
         &fx.ctx,
         &InfoArgs {
-            target: Some("work/ghost".into()),
+            target: Some("work:ghost".into()),
         },
     );
     assert_eq!(err_code(&e), "not_found");

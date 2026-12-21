@@ -68,7 +68,7 @@ fn pick_interactive(ctx: &Context) -> WsResult<String> {
     }
     for r in &rows {
         let qualified = match &r.group {
-            Some(g) => format!("{g}/{}", r.name),
+            Some(g) => ws_core::discovery::format_group_qualified(g, &r.name),
             None => r.name.clone(),
         };
         if choice == r.name || choice == qualified || choice == r.path || choice == r.entry {

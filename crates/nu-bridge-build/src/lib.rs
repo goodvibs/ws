@@ -115,7 +115,6 @@ pub struct PosSpec {
     pub shape: IrShape,
     pub is_rest: bool,
     pub is_list: bool,
-    pub possible_values: Vec<String>,
     pub completion: Option<String>,
     /// `env` variable name, if the argument declares one.
     pub env: Option<String>,
@@ -131,18 +130,12 @@ pub struct FlagSpec {
     pub cli_short: Option<char>,
     pub nu_name: String,
     pub action: IrAction,
-    pub min_values: u32,
-    /// `None` = unbounded.
-    pub max_values: Option<u32>,
     pub sig_required: bool,
     pub description: String,
     pub shape: IrShape,
     pub is_list: bool,
-    pub possible_values: Vec<String>,
     pub completion: Option<String>,
-    pub has_default: bool,
     pub env: Option<String>,
-    pub allow_hyphen: bool,
     pub is_global: bool,
     /// `hide = true` on the clap argument (also sets nu_excluded).
     pub hidden: bool,
@@ -157,7 +150,6 @@ pub struct LeafSpec {
     pub cli_name: String,
     pub path: Vec<String>,
     pub description: String,
-    pub note: Option<String>,
     pub output: OutputKind,
     pub hidden: bool,
     pub positionals: Vec<PosSpec>,
@@ -166,7 +158,6 @@ pub struct LeafSpec {
 
 #[derive(Debug, Clone)]
 pub struct TreeSpec {
-    pub root_name: String,
     pub leaves: Vec<LeafSpec>,
 }
 
@@ -214,7 +205,6 @@ fn text_of(styled: Option<&clap::builder::StyledStr>) -> String {
 pub fn inspect(cmd: &mut Command, overlays: &Overlays) -> Result<TreeSpec, BuildError> {
     cmd.build();
     cmd.clone().debug_assert();
-    let root_name = cmd.get_name().to_string();
     let mut walk = Walk {
         overlays,
         leaves: Vec::new(),
@@ -226,7 +216,6 @@ pub fn inspect(cmd: &mut Command, overlays: &Overlays) -> Result<TreeSpec, Build
     walk.walk(cmd, &[])?;
     walk.validate_overlays()?;
     Ok(TreeSpec {
-        root_name,
         leaves: walk.leaves,
     })
 }
@@ -362,11 +351,6 @@ impl Walk<'_> {
                     long
                 }
             };
-            let possible_values: Vec<String> = arg
-                .get_possible_values()
-                .iter()
-                .map(|pv| pv.get_name().to_string())
-                .collect();
             // NOTE: `default_value_if` conditions are not exposed
             // by clap's public API (`get_default_values` is empty
             // for them), so a required argument with only a
@@ -435,7 +419,6 @@ impl Walk<'_> {
                     shape: shape_of(arg),
                     is_rest: multi,
                     is_list: multi,
-                    possible_values,
                     completion,
                     env,
                     hidden,
@@ -493,21 +476,12 @@ impl Walk<'_> {
                     cli_short: arg.get_short(),
                     nu_name,
                     action,
-                    min_values: min_v as u32,
-                    max_values: if max_v == usize::MAX {
-                        None
-                    } else {
-                        Some(max_v as u32)
-                    },
                     sig_required,
                     description,
                     shape,
                     is_list,
-                    possible_values,
                     completion,
-                    has_default,
                     env,
-                    allow_hyphen: arg.is_allow_hyphen_values_set(),
                     is_global,
                     hidden,
                     nu_excluded,
@@ -579,7 +553,6 @@ impl Walk<'_> {
             cli_name: cli_path,
             path: path.to_vec(),
             description,
-            note: cmd.get_after_long_help().map(|s| s.to_string()),
             output,
             hidden: cmd.is_hide_set(),
             positionals,
@@ -684,11 +657,6 @@ pub fn emit_rust(tree: &TreeSpec) -> String {
     out
 }
 
-fn lit_strs(values: &[String]) -> String {
-    let inner: Vec<String> = values.iter().map(|v| format!("{v:?}")).collect();
-    format!("&[{}]", inner.join(", "))
-}
-
 fn opt_str(v: &Option<String>) -> String {
     match v {
         Some(s) => format!("Some({s:?})"),
@@ -704,7 +672,6 @@ fn emit_leaf(out: &mut String, leaf: &LeafSpec) {
     let _ = writeln!(out, "    ::nu_bridge::ClapLeaf {{");
     let _ = writeln!(out, "        sig: ::nu_bridge::SigMeta {{");
     let _ = writeln!(out, "            name: {:?},", leaf.slug);
-    let _ = writeln!(out, "            cli_name: {:?},", leaf.cli_name);
     let _ = writeln!(out, "            description: {:?},", leaf.description);
     let _ = writeln!(
         out,
@@ -714,15 +681,13 @@ fn emit_leaf(out: &mut String, leaf: &LeafSpec) {
     for p in leaf.positionals.iter().filter(|p| !p.nu_excluded) {
         let _ = writeln!(
             out,
-            "::nu_bridge::SigPositional {{ name: {:?}, required: {}, description: {:?}, shape: ::nu_bridge::SigShape::{}, completion: {}, is_rest: {}, is_list: {}, possible_values: {} }},",
+            "::nu_bridge::SigPositional {{ name: {:?}, required: {}, description: {:?}, shape: ::nu_bridge::SigShape::{}, is_rest: {}, is_list: {} }},",
             p.id,
             p.sig_required,
             p.description,
             p.shape.emitted(),
-            opt_str(&p.completion),
             p.is_rest,
             p.is_list,
-            lit_strs(&p.possible_values),
         );
     }
     out.push_str("],\n            flags: &[");
@@ -738,16 +703,14 @@ fn emit_leaf(out: &mut String, leaf: &LeafSpec) {
         };
         let _ = writeln!(
             out,
-            "::nu_bridge::SigFlag {{ long: {:?}, short: {}, takes_value: {}, required: {}, description: {:?}, shape: ::nu_bridge::SigShape::{}, completion: {}, is_list: {}, possible_values: {} }},",
+            "::nu_bridge::SigFlag {{ long: {:?}, short: {}, takes_value: {}, required: {}, description: {:?}, shape: ::nu_bridge::SigShape::{}, is_list: {} }},",
             f.nu_name,
             short,
             takes,
             f.sig_required,
             f.description,
             f.shape.emitted(),
-            opt_str(&f.completion),
             f.is_list,
-            lit_strs(&f.possible_values),
         );
     }
     out.push_str("],\n        },\n");
@@ -764,7 +727,7 @@ fn emit_leaf(out: &mut String, leaf: &LeafSpec) {
     for f in leaf.flags.iter().filter(|f| !f.nu_excluded) {
         let _ = writeln!(
             out,
-            "::nu_bridge::PlanArg::Flag {{ id: {:?}, nu_name: {:?}, cli_long: {}, cli_short: {}, action: ::nu_bridge::PlanAction::{}, min_values: {}, max_values: {}, env: {}, allow_hyphen: {} }},",
+            "::nu_bridge::PlanArg::Flag {{ id: {:?}, nu_name: {:?}, cli_long: {}, cli_short: {}, action: ::nu_bridge::PlanAction::{}, env: {} }},",
             f.id,
             f.nu_name,
             opt_str(&f.cli_long),
@@ -773,13 +736,7 @@ fn emit_leaf(out: &mut String, leaf: &LeafSpec) {
                 None => "None".to_string(),
             },
             f.action.emitted(),
-            f.min_values,
-            match f.max_values {
-                Some(m) => format!("Some({m})"),
-                None => "None".to_string(),
-            },
             opt_str(&f.env),
-            f.allow_hyphen,
         );
     }
     out.push_str("] },\n");

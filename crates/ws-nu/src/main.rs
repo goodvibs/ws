@@ -291,7 +291,7 @@ mod parity_tests {
             &[("kind", s("repo"))],
             &["list", "work", "--kind", "repo"],
         );
-        agree("info", &[s("work/w1")], &[], &["info", "work/w1"]);
+        agree("info", &[s("work:w1")], &[], &["info", "work:w1"]);
         agree("path", &[], &[], &["path"]);
         agree(
             "create",

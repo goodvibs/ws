@@ -170,7 +170,7 @@ impl Discovery {
             .collect()
     }
 
-    /// All completable target spellings: `group/name` for every
+    /// All completable target spellings: `group:name` for every
     /// directory entry, plus the bare name when it is unique across
     /// the snapshot. Dangling links never complete — they do not
     /// resolve for ordinary selection either.
@@ -182,7 +182,7 @@ impl Discovery {
         let mut out: Vec<String> = Vec::new();
         for e in self.dirs() {
             if let Some(g) = &e.entry.group {
-                out.push(format!("{g}/{}", e.entry.name));
+                out.push(format_group_qualified(g, &e.entry.name));
             }
             if counts.get(&e.entry.name).cloned().unwrap_or(0) == 1 {
                 out.push(e.entry.name.clone());
@@ -263,12 +263,30 @@ fn selection(
     })
 }
 
+/// Separator between group and entry name in a qualified target
+/// (`group:name`). `/` stays reserved for filesystem paths and
+/// child components. Group names may not contain the separator
+/// (config validity enforces this), so formatting and splitting
+/// round-trip for every configured group.
+pub const GROUP_SEPARATOR: char = ':';
+
+/// Split a `group:name` qualified target at the first separator.
+/// Returns `None` when the string contains no separator.
+pub fn split_group_qualified(raw: &str) -> Option<(&str, &str)> {
+    raw.split_once(GROUP_SEPARATOR)
+}
+
+/// Format one qualified target spelling (`group:name`).
+pub fn format_group_qualified(group: &str, name: &str) -> String {
+    format!("{group}{GROUP_SEPARATOR}{name}")
+}
+
 fn has_parent_component(raw: &str) -> bool {
     raw.split('/').any(|p| p == "..")
 }
 
 /// Resolve a user target per the contract: explicit paths first, then
-/// `group/name`, then unique bare entry names, then a literal relative path.
+/// `group:name`, then unique bare entry names, then a literal relative path.
 pub fn select_target(
     ctx: &Context,
     cfg: &Config,
@@ -310,27 +328,26 @@ pub fn select_target(
         );
     }
 
-    let parts: Vec<&str> = raw.split('/').collect();
-    if parts.len() > 1 {
-        if cfg.group_root(parts[0]).is_some() {
-            if parts.len() != 2 || !paths::is_direct_name(parts[1]) {
+    if let Some((head, name)) = split_group_qualified(raw) {
+        if let Some(root) = cfg.group_root(head) {
+            if !paths::is_direct_name(name) {
                 return Err(WsError::invalid_path(format!(
-                    "group/name must name one direct directory entry: {raw}"
+                    "group:name must name one direct directory entry: {raw}"
                 )));
             }
-            let root = cfg.group_root(parts[0]).unwrap();
-            let lex = root.join(parts[1]);
+            let lex = root.join(name);
             return selection(
                 cfg,
                 lex,
                 raw,
-                Some(parts[0].to_string()),
+                Some(head.to_string()),
                 allow_dangling,
                 false,
                 raw,
             );
         }
-    } else {
+    }
+    if !raw.contains('/') {
         let disc = Discovery::from_config(cfg.clone(), None)?;
         let matches = disc.find_by_name(raw, allow_dangling);
         if matches.len() == 1 {
@@ -349,7 +366,7 @@ pub fn select_target(
             let options: Vec<String> = matches
                 .iter()
                 .map(|m| match &m.entry.group {
-                    Some(g) => format!("{g}/{}", m.entry.name),
+                    Some(g) => format_group_qualified(g, &m.entry.name),
                     None => m.entry.entry.to_string_lossy().into_owned(),
                 })
                 .collect();
@@ -631,17 +648,79 @@ mod tests {
     }
 
     #[test]
+    fn group_qualified_helpers_split_and_format() {
+        assert_eq!(split_group_qualified("ga:shared"), Some(("ga", "shared")));
+        assert_eq!(split_group_qualified("shared"), None);
+        assert_eq!(split_group_qualified(":shared"), Some(("", "shared")));
+        assert_eq!(split_group_qualified("ga:"), Some(("ga", "")));
+        assert_eq!(split_group_qualified("ga:a:b"), Some(("ga", "a:b")));
+        assert_eq!(format_group_qualified("ga", "shared"), "ga:shared");
+        assert_eq!(
+            split_group_qualified(&format_group_qualified("ga", "a:b")),
+            Some(("ga", "a:b"))
+        );
+    }
+
+    #[test]
+    fn qualified_empty_name_is_invalid_path() {
+        let f = fixture();
+        let err = resolve_target(&f.ctx, Some("ga:"), false).unwrap_err();
+        assert_eq!(err.code.as_str(), "invalid_path");
+        let _ = std::fs::remove_dir_all(&f.root);
+    }
+
+    #[test]
+    fn slash_form_is_not_group_qualified() {
+        let f = fixture();
+        // Hard switch: `ga/shared` is a literal relative path now, not
+        // a group-qualified target — it must not find the group entry.
+        let err = resolve_target(&f.ctx, Some("ga/shared"), false).unwrap_err();
+        assert_eq!(err.code.as_str(), "not_found");
+        // A literal ./ga/shared under the cwd still resolves as a path.
+        let literal = f.case.join("ga").join("shared");
+        std::fs::create_dir_all(&literal).unwrap();
+        let (_, sel) = resolve_target(&f.ctx, Some("ga/shared"), false).unwrap();
+        assert_eq!(sel.entry, literal);
+        let _ = std::fs::remove_dir_all(&f.root);
+    }
+
+    #[test]
+    fn qualified_name_with_colon_in_entry() {
+        let f = fixture();
+        let odd = f.ga.join("a:b");
+        std::fs::create_dir_all(&odd).unwrap();
+        let (_, sel) = resolve_target(&f.ctx, Some("ga:a:b"), false).unwrap();
+        assert_eq!(sel.entry, odd);
+        let _ = std::fs::remove_dir_all(&f.root);
+    }
+
+    #[test]
+    fn unknown_group_head_falls_through_to_literal() {
+        let f = fixture();
+        let literal = f.case.join("zz:thing");
+        std::fs::create_dir_all(&literal).unwrap();
+        let (_, sel) = resolve_target(&f.ctx, Some("zz:thing"), false).unwrap();
+        assert_eq!(sel.entry, literal);
+        let _ = std::fs::remove_dir_all(&f.root);
+    }
+
+    #[test]
     fn bare_name_ambiguous_across_groups() {
         let f = fixture();
         let err = resolve_target(&f.ctx, Some("shared"), false).unwrap_err();
         assert_eq!(err.code.as_str(), "ambiguous");
+        assert!(
+            err.message.contains("ga:shared") && err.message.contains("gb:shared"),
+            "ambiguity must list qualified spellings: {}",
+            err.message
+        );
         let _ = std::fs::remove_dir_all(&f.root);
     }
 
     #[test]
     fn qualified_group_name_resolves() {
         let f = fixture();
-        let (_, sel) = resolve_target(&f.ctx, Some("ga/shared"), false).unwrap();
+        let (_, sel) = resolve_target(&f.ctx, Some("ga:shared"), false).unwrap();
         assert_eq!(sel.entry, f.ga.join("shared"));
         assert_eq!(sel.group.as_deref(), Some("ga"));
         let _ = std::fs::remove_dir_all(&f.root);
@@ -661,7 +740,7 @@ mod tests {
     #[test]
     fn resolve_workspace_builds_record() {
         let f = fixture();
-        let rec = resolve_workspace(&f.ctx, Some("ga/shared")).unwrap();
+        let rec = resolve_workspace(&f.ctx, Some("ga:shared")).unwrap();
         assert_eq!(rec.name, "shared");
         assert_eq!(rec.kind.as_str(), "default");
         let _ = std::fs::remove_dir_all(&f.root);
@@ -672,9 +751,9 @@ mod tests {
     fn dangling_symlink_requires_allow_dangling() {
         let f = fixture();
         std::os::unix::fs::symlink(f.ga.join("absent-target"), f.ga.join("dangling")).unwrap();
-        let (_, sel) = resolve_target(&f.ctx, Some("ga/dangling"), true).unwrap();
+        let (_, sel) = resolve_target(&f.ctx, Some("ga:dangling"), true).unwrap();
         assert!(sel.canonical.is_none());
-        assert!(resolve_target(&f.ctx, Some("ga/dangling"), false).is_err());
+        assert!(resolve_target(&f.ctx, Some("ga:dangling"), false).is_err());
         let _ = std::fs::remove_dir_all(&f.root);
     }
     #[test]
@@ -683,7 +762,7 @@ mod tests {
         let disc = Discovery::build(&f.ctx, None).unwrap();
         let shared = disc
             .lookup(&f.ga.join("shared"))
-            .expect("ga/shared enumerated");
+            .expect("ga:shared enumerated");
         assert_eq!(
             shared.canonical,
             Some(paths::CanonicalPath::new(
@@ -692,7 +771,7 @@ mod tests {
         );
         assert!(shared.is_dir());
         assert!(!shared.is_dangling());
-        // ga/shared and gb/shared are the only directory entries.
+        // ga:shared and gb:shared are the only directory entries.
         assert_eq!(disc.dirs().count(), 2);
         let _ = std::fs::remove_dir_all(&f.root);
     }
@@ -713,7 +792,7 @@ mod tests {
             !spellings.iter().any(|x| x.contains("dangling")),
             "{spellings:?}"
         );
-        assert!(spellings.contains(&"ga/shared".to_string()));
+        assert!(spellings.contains(&"ga:shared".to_string()));
         assert!(!target_completions(&f.ctx)
             .iter()
             .any(|x| x.contains("dangling")));
@@ -749,7 +828,7 @@ mod tests {
         let f = fixture();
         // Existing targets resolve strictly.
         assert_eq!(
-            resolve_absent_workspace_path(&f.ctx, Some("ga/shared")).unwrap(),
+            resolve_absent_workspace_path(&f.ctx, Some("ga:shared")).unwrap(),
             std::fs::canonicalize(f.ga.join("shared")).unwrap()
         );
         // A missing tail re-appends lexically under the canonical prefix.
@@ -766,7 +845,7 @@ mod tests {
             f.ga.join("shared").join("nope")
         );
         // Non-absolute missing targets keep the strict error.
-        assert!(resolve_absent_workspace_path(&f.ctx, Some("ga/nope")).is_err());
+        assert!(resolve_absent_workspace_path(&f.ctx, Some("ga:nope")).is_err());
         // Root resolves to itself.
         assert_eq!(
             resolve_absent_workspace_path(&f.ctx, Some("/")).unwrap(),

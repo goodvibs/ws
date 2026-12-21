@@ -50,8 +50,8 @@ def main [] {
         assert equal $task.name task
         assert equal $task.group g
         assert equal ($task.modified | describe) datetime
-        assert equal (ws info 'g/task' | get path) $task.path
-        assert equal (ws path 'g/task') $task.path
+        assert equal (ws info 'g:task' | get path) $task.path
+        assert equal (ws path 'g:task') $task.path
         assert (($task.path | str ends-with 'group/task'))
 
         # git repo + contained worktree registered as owned child
@@ -64,22 +64,22 @@ def main [] {
         ^git -C $repo add . | complete | ignore
         ^git -C $repo commit -qm init | complete | ignore
 
-        let wt = (ws worktree add feat/x --repo $repo --parent 'g/task')
+        let wt = (ws worktree add feat/x --repo $repo --parent 'g:task')
         assert equal $wt.kind worktree
         assert equal (open --raw ($wt.path | path join .env) | str trim) secret
-        let children = (ws info 'g/task' | get children)
+        let children = (ws info 'g:task' | get children)
         assert equal ($children | length) 1
         assert equal ($children | first | get owned) true
         assert equal ($children | first | get kind) worktree
 
         # cd / exec see the per-call cwd; children expansion works
-        ws cd 'g/task'
+        ws cd 'g:task'
         assert equal (ws exec {|w| $w.name }) task
         assert equal (ws exec --children {|w| $w.name } | first) src
         assert equal ($env.PWD) $task.path
 
         # status rows are structured, with git data for the worktree child
-        let rows = (ws status 'g/task')
+        let rows = (ws status 'g:task')
         assert equal ($rows | length) 2
         assert equal ($rows | first | get role) self
         assert equal ($rows | skip 1 | first | get branch) feat/x
@@ -88,7 +88,7 @@ def main [] {
         cd ($root | path join case)
 
         # removal preview is a record of ordered effects, mutating nothing
-        let preview = (ws rm 'g/task' --recursive --dry-run)
+        let preview = (ws rm 'g:task' --recursive --dry-run)
         assert equal ($preview.actions | get kind) ['remove_worktree' 'remove_dir']
         assert equal $preview.consumes_contents true
         assert ($task.path | path exists)
@@ -101,13 +101,13 @@ def main [] {
         mkdir $p2
         let c2 = ($p2 | path join c2)
         mkdir $c2
-        ws child add $c2 --parent 'g/p2' --owned | ignore
+        ws child add $c2 --parent 'g:p2' --owned | ignore
         let locks = ($env.XDG_STATE_HOME | path join ws locks)
         if ($locks | path exists) { rm -rf $locks }
         touch $locks
         let partial_err = (
             try {
-                ws child rm c2 --parent 'g/p2' --delete | ignore
+                ws child rm c2 --parent 'g:p2' --delete | ignore
                 null
             } catch {|e| $e }
         )
@@ -125,10 +125,10 @@ def main [] {
         mkdir ($other | path join task)
         assert equal (error-code { ws info task }) ambiguous
         rejects 'ambiguous workspace' { ws info task }
-        assert equal (error-code { ws info 'g/ghost' }) not_found
+        assert equal (error-code { ws info 'g:ghost' }) not_found
 
         # recursive removal: worktree then task; repo and branch survive
-        let removed = (ws rm 'g/task' --recursive)
+        let removed = (ws rm 'g:task' --recursive)
         assert equal $removed.removed true
         assert equal ($removed.removed_children | length) 1
         assert (($task.path | path exists) == false)

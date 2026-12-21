@@ -19,7 +19,9 @@ use std::sync::{Arc, OnceLock};
 
 /// One-line message from a rendered clap error: the first line with
 /// any `error: ` prefix stripped. Mirrors the CLI front door's
-/// normalization so both parsers report the same sentence.
+/// normalization (`failure_message` in `ws-commands::cli_parse`) so
+/// both parsers report the same sentence; the copies stay separate
+/// because the dependency direction forbids sharing.
 pub fn failure_message(rendered: &str) -> String {
     fn strip_ansi(s: &str) -> String {
         let mut out = String::with_capacity(s.len());
@@ -205,7 +207,7 @@ fn is_nothing(v: &Value) -> bool {
 /// `[root, path…, flags…, "--", positionals…]`.
 ///
 /// The `--` separator makes positional values immune to
-/// hyphen-leading content regardless of `allow_hyphen` spellings;
+/// hyphen-leading content regardless of clap's hyphen settings;
 /// flag values always ride the `--long=value` form so they never
 /// need one. Trailing `nothing` positionals (the wrapper forwards
 /// every declared positional unconditionally) are stripped; a
@@ -556,10 +558,7 @@ mod tests {
                 cli_long: Some("kind"),
                 cli_short: Some('k'),
                 action: PlanAction::Set,
-                min_values: 1,
-                max_values: Some(1),
                 env: Some("WS_KIND"),
-                allow_hyphen: false,
             },
             PlanArg::Flag {
                 id: "git",
@@ -567,10 +566,7 @@ mod tests {
                 cli_long: Some("git"),
                 cli_short: None,
                 action: PlanAction::SetTrue,
-                min_values: 0,
-                max_values: Some(0),
                 env: None,
-                allow_hyphen: false,
             },
             PlanArg::Flag {
                 id: "tag",
@@ -578,10 +574,7 @@ mod tests {
                 cli_long: Some("tag"),
                 cli_short: None,
                 action: PlanAction::Append,
-                min_values: 1,
-                max_values: None,
                 env: None,
-                allow_hyphen: false,
             },
             PlanArg::Flag {
                 id: "verbose",
@@ -589,10 +582,7 @@ mod tests {
                 cli_long: Some("verbose"),
                 cli_short: Some('v'),
                 action: PlanAction::Count,
-                min_values: 0,
-                max_values: None,
                 env: None,
-                allow_hyphen: false,
             },
         ],
     };
@@ -682,10 +672,7 @@ mod tests {
                 cli_long: None,
                 cli_short: Some('o'),
                 action: PlanAction::Set,
-                min_values: 1,
-                max_values: Some(1),
                 env: None,
-                allow_hyphen: false,
             }],
         };
         let a = argv(&plan, &[], &[("out", s("x"))]);
@@ -752,10 +739,7 @@ mod tests {
                 cli_long: Some("no-cache"),
                 cli_short: None,
                 action: PlanAction::SetFalse,
-                min_values: 0,
-                max_values: Some(0),
                 env: None,
-                allow_hyphen: false,
             }],
         };
         let on = argv_opt(&plan, &[("no-cache", Some(b(true)))]);

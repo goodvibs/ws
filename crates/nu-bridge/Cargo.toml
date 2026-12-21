@@ -8,7 +8,7 @@ description = "Compile-time clap to Nushell bridge: signature building, argv rec
 [features]
 default = ["plugin"]
 plugin = ["dep:nu-plugin", "dep:nu-protocol"]
-clap = ["dep:clap"]
+clap = ["dep:clap", "plugin"]
 
 [dependencies]
 clap = { version = "4", optional = true, default-features = false, features = ["std", "derive", "help", "usage", "error-context", "suggestions"] }

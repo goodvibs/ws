@@ -1,5 +1,4 @@
 use super::*;
-use clap::builder::PossibleValuesParser;
 use clap::{Arg, ArgAction, Command};
 
 fn root(sub: Command) -> Command {
@@ -24,7 +23,6 @@ fn simple_leaf_shapes_and_plan() {
             .arg(Arg::new("git").long("git").action(ArgAction::SetTrue)),
     );
     let tree = inspect_ok(cmd);
-    assert_eq!(tree.root_name, "tool");
     assert_eq!(tree.leaves.len(), 1);
     let leaf = &tree.leaves[0];
     assert_eq!(leaf.slug, "list");
@@ -33,8 +31,6 @@ fn simple_leaf_shapes_and_plan() {
     assert!(!leaf.positionals[0].sig_required);
     let kind = leaf.flags.iter().find(|f| f.id == "kind").unwrap();
     assert_eq!(kind.action, IrAction::Set);
-    assert_eq!(kind.min_values, 1);
-    assert_eq!(kind.max_values, Some(1));
     assert_eq!(kind.cli_short, Some('k'));
     let git = leaf.flags.iter().find(|f| f.id == "git").unwrap();
     assert_eq!(git.action, IrAction::SetTrue);
@@ -205,25 +201,6 @@ fn required_with_default_or_env_downgrades_signature() {
 }
 
 #[test]
-fn possible_values_are_captured() {
-    let cmd = root(
-        Command::new("run").arg(
-            Arg::new("kind")
-                .long("kind")
-                .value_parser(PossibleValuesParser::new(["repo", "worktree"]))
-                .action(ArgAction::Set),
-        ),
-    );
-    let tree = inspect_ok(cmd);
-    let kind = tree.leaves[0]
-        .flags
-        .iter()
-        .find(|f| f.id == "kind")
-        .unwrap();
-    assert_eq!(kind.possible_values, ["repo", "worktree"]);
-}
-
-#[test]
 fn emit_rust_escapes_and_declares_const() {
     let cmd = root(
         Command::new("run").about("Say \"hi\"\nthen go").arg(
@@ -274,7 +251,6 @@ fn derive_vec_positional_becomes_rest() {
     assert!(files.is_rest && files.is_list, "{files:?}");
     let opt = leaf.flags.iter().find(|f| f.id == "opt").unwrap();
     assert_eq!(opt.action, IrAction::Set);
-    assert_eq!(opt.max_values, Some(1));
     let tags = leaf.flags.iter().find(|f| f.id == "tags").unwrap();
     assert_eq!(tags.action, IrAction::Append);
     assert!(tags.is_list);

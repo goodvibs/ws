@@ -78,24 +78,24 @@ fn cli_json_flow_and_path_contract() {
     assert!(rec["modified"].as_str().unwrap().ends_with('Z'));
 
     // path always emits one plain path + newline, never JSON.
-    let out = fx.run(&["path", "work/proj"]);
+    let out = fx.run(&["path", "work:proj"]);
     assert!(out.status.success());
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
     assert!(text.ends_with('\n') && !text.trim().contains('\n'));
     assert!(text.trim().ends_with("work/proj"));
 
-    let out = fx.run(&["info", "work/proj", "--json"]);
+    let out = fx.run(&["info", "work:proj", "--json"]);
     assert_eq!(stdout_json(&out)["children"], serde_json::json!([]));
 
     // dry-run preview then real removal.
-    let out = fx.run(&["rm", "work/proj", "--dry-run", "--json"]);
+    let out = fx.run(&["rm", "work:proj", "--dry-run", "--json"]);
     assert!(out.status.success());
     let preview = stdout_json(&out);
     assert_eq!(preview["actions"][0]["kind"], "remove_dir");
     assert_eq!(preview["consumes_contents"], true);
     assert!(fx.work.join("proj").exists());
 
-    let out = fx.run(&["rm", "work/proj", "--json"]);
+    let out = fx.run(&["rm", "work:proj", "--json"]);
     assert!(out.status.success());
     assert_eq!(stdout_json(&out)["removed"], true);
     assert!(!fx.work.join("proj").exists());
@@ -134,7 +134,7 @@ fn cli_child_delete_partial_json_when_detach_is_refused() {
         "rm",
         "inner",
         "--parent",
-        "work/proj",
+        "work:proj",
         "--delete",
         "--json",
     ]);
@@ -171,7 +171,7 @@ fn cli_child_delete_partial_json_when_detach_is_refused() {
 fn cli_error_channel_and_exit_codes() {
     let fx = Fixture::new();
     // Domain failure: exit 1, empty stdout, one JSON diagnostic on stderr.
-    let out = fx.run(&["info", "work/ghost", "--json"]);
+    let out = fx.run(&["info", "work:ghost", "--json"]);
     assert_eq!(out.status.code(), Some(1));
     assert!(out.stdout.is_empty());
     let diag: serde_json::Value =
@@ -196,7 +196,7 @@ fn cli_error_channel_and_exit_codes() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let out = fx.run(&["path", "work/proj", "--json"]);
+    let out = fx.run(&["path", "work:proj", "--json"]);
     assert_eq!(
         out.status.code(),
         Some(0),
@@ -252,7 +252,7 @@ fn cli_parser_edge_cases() {
     assert_eq!(stdout_json(&out)["name"], "proj");
 
     // Combined boolean shorts: -r (recursive) is accepted alongside --dry-run.
-    let out = fx.run(&["rm", "work/proj", "-r", "--dry-run", "--json"]);
+    let out = fx.run(&["rm", "work:proj", "-r", "--dry-run", "--json"]);
     assert!(
         out.status.success(),
         "{}",

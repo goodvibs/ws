@@ -61,21 +61,21 @@ Use the standalone CLI (`--json` on data-returning commands) or `use ws` inside 
 ws list
 ws list personal --json
 ws create notes --group personal
-ws path personal/notes
-ws worktree add feat/search --repo work/backend
-ws child add work/shared --parent work/backend
-ws rm personal/notes
+ws path personal:notes
+ws worktree add feat/search --repo work:backend
+ws child add work:shared --parent work:backend
+ws rm personal:notes
 ```
 
 Inside Nushell (`use ws`):
 
 ```nu
 ws list personal
-ws cd personal/notes
-ws status work/backend | where role == 'self' | ws exec --children {|w| $w.name }
+ws cd personal:notes
+ws status work:backend | where role == 'self' | ws exec --children {|w| $w.name }
 ```
 
-`group/name` selects one direct entry in a configured group. Use an explicit path for nested directories. `ws path` prints the canonical directory; `ws info` and `ws list` retain the selected alias name. In Nushell, `ws exec` passes the workspace record as both `$in` and the closure argument. Piped status rows marked `missing` are skipped. `cd` and `exec` are module-only commands.
+`group:name` selects one direct entry in a configured group. Use an explicit path for nested directories. `ws path` prints the canonical directory; `ws info` and `ws list` retain the selected alias name. In Nushell, `ws exec` passes the workspace record as both `$in` and the closure argument. Piped status rows marked `missing` are skipped. `cd` and `exec` are module-only commands.
 
 A new worktree branch starts from the selected checkout's local HEAD unless `--base` is given (an existing local branch is reused; an existing same-name remote branch is the alternative source). There is no implicit fetch.
 

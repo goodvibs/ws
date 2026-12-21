@@ -42,11 +42,8 @@ pub enum PlanArg {
         cli_long: Option<&'static str>,
         cli_short: Option<char>,
         action: PlanAction,
-        min_values: u32,
-        max_values: Option<u32>,
         /// `env` variable name, if the argument declares one.
         env: Option<&'static str>,
-        allow_hyphen: bool,
     },
 }
 

@@ -1,4 +1,4 @@
-//! Deterministic projection of the command registry into the
+//! Deterministic projection of the ws clap tree into the
 //! checked-in generated regions:
 //!   ws-gen mod-nu    print the `nu/ws/mod.nu` wrapper region
 //!   ws-gen check     exit nonzero if any checked-in region/file is stale

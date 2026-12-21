@@ -50,7 +50,7 @@ path = "/src/shared"
 - A path replaced **between preflight and its action in one invocation** stops the run on identity mismatch; the replacement and parent survive and confirmed earlier actions are reported.
 - A wholly missing root is `not_found`, never a fabricated success.
 - `child rm --delete` failing at the manifest write after physical deletion: retry on the missing child detaches with `deleted:false` and only a `detach_child` effect.
-- `rm g/alias/` where the alias points at an external checkout unlinks only the alias; `worktree rm` through the same alias refuses.
+- `rm g:alias` where the alias points at an external checkout unlinks only the alias; `worktree rm` through the same alias refuses.
 - An unregistered nested clone is ordinary content consumed with its parent; the same directory as a pin or reference inside the footprint blocks removal; as an owned repo it requires recursion and `--force`; directly named, ordinary repo rules apply. External references survive.
 - A clean main repo with a linked worktree outside the plan, or a locked linked worktree inside it, refuses even with `--force`, before any deletion. Both checkouts in the plan: linked first, main last.
 - Root/home/group/cwd (or a containing directory), a symlink ancestor, a changed manifest, and a dirty worktree each refuse with the specific blocking path and a surviving sentinel — dangerous cases also under `--force`.

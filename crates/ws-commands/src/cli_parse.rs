@@ -55,18 +55,44 @@ fn argv_requests_json(argv: &[String]) -> bool {
 /// One-line message for the JSON diagnostic. Most clap errors render
 /// an `error: …` first line; missing-subcommand renders help text
 /// instead, so it gets the clean fixed message — never the help
-/// text's first line.
+/// text's first line. ANSI escapes are stripped before the first
+/// line is taken (clap may render styled output even to pipes when
+/// features unify). This mirrors `failure_message` in
+/// `nu-bridge::clap_cmd` (the Nushell front door); the copies stay
+/// separate because the dependency direction forbids sharing —
+/// keep their normalization behaviour identical.
 fn failure_message(err: &clap::Error) -> String {
     if err.kind() == ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand {
         return "missing required subcommand".to_string();
     }
     let rendered = err.render().to_string();
-    let first = rendered.lines().next().unwrap_or_default();
+    let plain = strip_ansi(&rendered);
+    let first = plain.lines().next().unwrap_or_default();
     first
         .strip_prefix("error: ")
         .unwrap_or(first)
         .trim()
         .to_string()
+}
+
+fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            // Skip CSI sequence: ESC [ params final-byte.
+            if chars.next() == Some('[') {
+                for c in chars.by_ref() {
+                    if ('\u{40}'..='\u{7e}').contains(&c) {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// Parse full argv (including argv[0]) against the clap tree.

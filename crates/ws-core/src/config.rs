@@ -54,6 +54,9 @@ fn valid_group_name(name: &str) -> bool {
         && !name.starts_with('~')
         && !name.contains('/')
         && !name.contains('\\')
+        // ':' separates group from entry in `group:name` targets;
+        // a group name containing it could not round-trip.
+        && !name.contains(crate::discovery::GROUP_SEPARATOR)
 }
 
 fn valid_include_file(value: &str) -> bool {
@@ -258,7 +261,7 @@ mod tests {
         for good in ["work", "a b", "a.b", ".hidden", "123"] {
             assert!(valid_group_name(good), "{good:?} should be valid");
         }
-        for bad in ["", "  ", ".", "..", "~x", "a/b", "a\\b", "a\0b"] {
+        for bad in ["", "  ", ".", "..", "~x", "a/b", "a\\b", "a\0b", "a:b"] {
             assert!(!valid_group_name(bad), "{bad:?} should be invalid");
         }
     }

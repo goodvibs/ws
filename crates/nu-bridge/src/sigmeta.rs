@@ -32,16 +32,11 @@ pub struct SigPositional {
     pub required: bool,
     pub description: &'static str,
     pub shape: SigShape,
-    /// Completion source key, opaque to the bridge: the host plugin maps
-    /// keys to suggestion providers in its `complete` hook.
-    pub completion: Option<&'static str>,
     /// Trailing variadic positional (Nushell `rest` parameter).
     pub is_rest: bool,
     /// Accepts repeated values (rendered as a list shape; `is_rest`
     /// positionals are implicitly lists).
     pub is_list: bool,
-    /// Enumerated value names when the argument restricts values.
-    pub possible_values: &'static [&'static str],
 }
 
 /// One flag in signature metadata. Flags the host excludes from its
@@ -57,11 +52,8 @@ pub struct SigFlag {
     pub required: bool,
     pub description: &'static str,
     pub shape: SigShape,
-    pub completion: Option<&'static str>,
     /// Accepts repeated occurrences (rendered as a list shape).
     pub is_list: bool,
-    /// Enumerated value names when the argument restricts values.
-    pub possible_values: &'static [&'static str],
 }
 
 /// Everything a plugin needs to build a `Signature` for one command.
@@ -71,7 +63,6 @@ pub struct SigFlag {
 #[derive(Debug, Clone, Copy)]
 pub struct SigMeta {
     pub name: &'static str,
-    pub cli_name: &'static str,
     pub description: &'static str,
     pub output: OutputKind,
     pub positionals: &'static [SigPositional],
