@@ -48,13 +48,13 @@ pub struct ListArgs {
 
 #[derive(Debug, Clone, PartialEq, clap::Args)]
 pub struct InfoArgs {
-    #[arg(help = "Workspace target (defaults to PWD)")]
-    pub target: Option<String>,
+    #[arg(help = "Workspace target (group:name or pins:name)")]
+    pub target: String,
 }
 
 #[derive(Debug, Clone, PartialEq, clap::Args)]
 pub struct PathArgs {
-    #[arg(help = "Workspace target (defaults to PWD)")]
+    #[arg(help = "Workspace target (group:name or pins:name)")]
     pub target: Option<String>,
     #[arg(
         long,
@@ -80,21 +80,24 @@ pub struct CreateArgs {
 
 #[derive(Debug, Clone, PartialEq, clap::Args)]
 pub struct ChildAddArgs {
-    #[arg(help = "Child workspace target")]
+    #[arg(
+        help = "Child directory inside the parent (path relative to parent, or group:name/pins:name)"
+    )]
     pub target: String,
-    #[arg(long, short = 'p', help = "Parent workspace (defaults to PWD)")]
-    pub parent: Option<String>,
-    #[arg(long, help = "Mark child as owned by parent workspace")]
-    pub owned: bool,
+    #[arg(long, short = 'p', help = "Parent workspace (group:name or pins:name)")]
+    pub parent: String,
 }
 
 #[derive(Debug, Clone, PartialEq, clap::Args)]
 pub struct ChildRmArgs {
-    #[arg(value_name = "CHILD", help = "Child path, relative path, or name")]
+    #[arg(
+        value_name = "CHILD",
+        help = "Child path relative to the parent (or its name)"
+    )]
     pub target: String,
-    #[arg(long, short = 'p', help = "Parent workspace (defaults to PWD)")]
-    pub parent: Option<String>,
-    #[arg(long, help = "Also remove the child directory on disk (owned only)")]
+    #[arg(long, short = 'p', help = "Parent workspace (group:name or pins:name)")]
+    pub parent: String,
+    #[arg(long, help = "Also remove the child directory on disk")]
     pub delete: bool,
     #[arg(
         long,
@@ -110,8 +113,12 @@ pub struct ChildRmArgs {
 pub struct WorktreeAddArgs {
     #[arg(help = "Branch name to check out or create")]
     pub branch: String,
-    #[arg(long, short = 'r', help = "Source repository (defaults to PWD)")]
-    pub repo: Option<String>,
+    #[arg(
+        long,
+        short = 'r',
+        help = "Source repository (group:name or pins:name)"
+    )]
+    pub repo: String,
     #[arg(
         long,
         short = 'b',
@@ -121,26 +128,16 @@ pub struct WorktreeAddArgs {
     pub base: Option<String>,
     #[arg(
         long,
-        short = 'd',
-        value_name = "PATH",
-        value_hint = clap::ValueHint::AnyPath,
-        help = "Explicit destination directory",
-        group = "destination"
-    )]
-    pub dest: Option<String>,
-    #[arg(
-        long,
         short = 'p',
-        help = "Parent workspace to place worktree inside and register owned",
-        group = "destination"
+        help = "Parent workspace (group:name or pins:name) to place the worktree inside as a contained child"
     )]
     pub parent: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, clap::Args)]
 pub struct WorktreeRmArgs {
-    #[arg(help = "Worktree target (defaults to PWD)")]
-    pub target: Option<String>,
+    #[arg(help = "Worktree target (group:name or pins:name)")]
+    pub target: String,
     #[arg(long, short = 'f', help = "Remove even with uncommitted changes")]
     pub force: bool,
     #[arg(long, help = "Preview the removal without mutating anything")]
@@ -151,7 +148,11 @@ pub struct WorktreeRmArgs {
 pub struct RmArgs {
     #[arg(help = "Workspace target (required; name it explicitly)")]
     pub target: Option<String>,
-    #[arg(long, short = 'r', help = "Remove owned children before the workspace")]
+    #[arg(
+        long,
+        short = 'r',
+        help = "Remove contained children before the workspace"
+    )]
     pub recursive: bool,
     #[arg(
         long,
@@ -165,8 +166,8 @@ pub struct RmArgs {
 
 #[derive(Debug, Clone, PartialEq, clap::Args)]
 pub struct StatusArgs {
-    #[arg(help = "Workspace target (defaults to PWD)")]
-    pub target: Option<String>,
+    #[arg(help = "Workspace target (group:name or pins:name)")]
+    pub target: String,
 }
 
 #[derive(Debug, Clone, PartialEq, clap::Args)]
@@ -185,7 +186,6 @@ pub struct CompleteArgs {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use ws_core::types::CompletionKind;
 
     /// CLI side: full `Cli` parse of argv (including argv[0]).
@@ -243,46 +243,31 @@ mod tests {
         );
     }
 
-    /// The clap `destination` group is mutually exclusive:
-    /// `dest` and `parent` together are rejected by clap itself,
-    /// while either alone parses (with the other fields alongside).
+    /// `worktree add` requires `--repo`: there is no cwd default,
+    /// so a bare `worktree add <branch>` is a parse failure naming
+    /// the missing flag on both front doors.
     #[test]
-    fn destination_group_is_exclusive() {
-        let failure = clap_err(&["worktree", "add", "feat", "--dest", "/d", "--parent", "p"]);
+    fn worktree_add_requires_repo() {
+        let failure = clap_err(&["worktree", "add", "feat"]);
         assert!(
-            failure.diagnostic.message.contains("--dest")
-                && failure.diagnostic.message.contains("--parent"),
+            failure.rendered.contains("--repo"),
             "{:?}",
-            failure.diagnostic.message
+            failure.rendered
         );
         assert!(matches!(
-            clap_cmd(&["worktree", "add", "feat", "--dest", "/d"]),
+            clap_cmd(&[
+                "worktree",
+                "add",
+                "feat",
+                "--repo",
+                "work:api",
+                "--parent",
+                "work:task"
+            ]),
             crate::cli_parse::Cmd::Worktree {
                 cmd: crate::cli_parse::WorktreeCmd::Add(_)
             }
         ));
-    }
-
-    /// Spike 2 gate: the clap-side `destination` group covers only
-    /// `dest`/`parent` — branch/repo/base alongside `dest` parses,
-    /// `dest`+`parent` together is rejected by clap itself.
-    #[test]
-    fn clap_destination_group_is_exclusive_only() {
-        use clap::{Args, Command, FromArgMatches};
-        let cmd = <WorktreeAddArgs as Args>::augment_args(Command::new("worktree-add"));
-        cmd.clone().debug_assert();
-        let ok_matches = cmd
-            .clone()
-            .try_get_matches_from(["ws", "feat", "--repo", "r", "--base", "b", "--dest", "/d"])
-            .expect("branch+repo+base+dest parses");
-        let parsed = WorktreeAddArgs::from_arg_matches(&ok_matches).expect("extracts");
-        assert_eq!(parsed.branch, "feat");
-        assert_eq!(parsed.dest.as_deref(), Some("/d"));
-        assert!(
-            cmd.try_get_matches_from(["ws", "feat", "--dest", "/d", "--parent", "p"])
-                .is_err(),
-            "dest+parent together must be rejected"
-        );
     }
 
     /// `rm`'s target is parser-optional by design: dispatch owns

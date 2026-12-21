@@ -20,7 +20,7 @@ Launch options for open/create/worktree: `agent_model`, `agent_mode` (`plan`|`as
 
 Each create carries a fresh, per-invocation `idempotency_key` (never derived from the workspace path) and is issued **exactly once — never replayed**. Outcomes are classified so wrappers can tailor guidance:
 
-- **pre-RPC failure** (path resolution, layout validation): nothing reached Rex. Retry is safe to recommend: `rex do workspace_session_open path=<quoted path>`.
+- **pre-RPC failure** (path resolution, layout validation): nothing reached Rex. Retry is safe to recommend: `rex do workspace_session_open path=<quoted qualified target>` (the argument is named `path` but carries a `group:name`/`pins:name` target).
 - **definite rejection** (structured `bad_request`/`not_found`/`conflict`): no session exists; surface the server error.
 - **uncertain acknowledgement** (thrown RPC, transport error, malformed or ID-less response): a session may have been created. The error says so, names the workspace, and points at `rex ls --short=false`. Never auto-retry.
 - **selection failure** (created, but queueing `session.select` failed): the error reports the created session ID; do not blindly re-create.

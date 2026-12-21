@@ -112,13 +112,16 @@ pub struct Workspace {
     pub manifest_error: Option<String>,
 }
 
-/// A child registration from a parent workspace's `.ws.toml`, resolved.
+/// A contained child registration from a parent workspace's
+/// `.ws.toml`, resolved. Children are always physically inside
+/// their parent (containment is validated, never asserted by a
+/// stored flag), so there is no ownership field to disagree with
+/// the filesystem.
 #[derive(Debug, Clone, Serialize)]
 pub struct Child {
     pub name: String,
     pub path: String,
     pub raw_path: String,
-    pub owned: bool,
     pub kind: Kind,
     pub missing: bool,
 }
@@ -161,7 +164,6 @@ pub struct StatusRow {
     pub name: String,
     pub path: String,
     pub kind: Kind,
-    pub owned: bool,
     pub missing: bool,
     pub branch: Option<String>,
     pub dirty: Option<bool>,
@@ -169,6 +171,10 @@ pub struct StatusRow {
     pub ahead: Option<i64>,
     pub behind: Option<i64>,
     pub error: Option<String>,
+    /// Namespace of the workspace the row describes (`group` name
+    /// or `pins`): lets shell pipelines re-derive the row's
+    /// qualified target (`group:name`) without a path spelling.
+    pub group: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -488,7 +494,6 @@ mod tests {
                 name: "kid".into(),
                 path: "/tmp/demo/kid".into(),
                 raw_path: "kid".into(),
-                owned: true,
                 kind: Kind::Default,
                 missing: false,
             }]),

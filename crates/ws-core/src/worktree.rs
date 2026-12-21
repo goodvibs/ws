@@ -13,7 +13,7 @@ use crate::git;
 use crate::includes;
 use crate::manifest;
 use crate::paths;
-use crate::requests::{WorktreeAddRequest, WorktreeDest};
+use crate::requests::{WorktreeAddRequest, WorktreePlacement};
 use crate::types::{Kind, Workspace};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -515,9 +515,7 @@ impl AcquisitionLedger {
         if self.registration_attempted {
             if let Some(reg) = registration {
                 let current = manifest::Snapshot::take(reg.parent.as_path())?;
-                if current.fingerprint(ctx.home(), target)
-                    != reg.prior.fingerprint(ctx.home(), target)
-                {
+                if current.fingerprint(target) != reg.prior.fingerprint(target) {
                     return Err(self.retained(target, branch, "parent registration changed"));
                 }
             }
@@ -621,8 +619,7 @@ fn missing_directories(dest_lexical: &Path) -> WsResult<Vec<PathBuf>> {
 }
 
 /// Pre-flight argument validation (pure): branch/base shape, before
-/// any resolution or Git. (`--dest`/`--parent` mutual exclusion is
-/// generated from their `group` declaration into the parser.)
+/// any resolution or Git.
 fn validate_add_args(args: &WorktreeAddRequest) -> WsResult<()> {
     let branch = &args.branch;
     if branch.trim().is_empty() {
@@ -677,29 +674,23 @@ fn start_point(
     })
 }
 
-/// Destination derivation (pure): explicit `--dest`, else inside the
-/// `--parent` workspace, else a sibling named `<main><sep><slug>`.
+/// Destination derivation (pure): inside the `--parent`
+/// workspace as `<parent>/<main>`, else a sibling of the main
+/// checkout named `<main><sep><slug>`. There is no free-form
+/// destination path: placement never depends on the caller's cwd.
 fn candidate_path(
     args: &WorktreeAddRequest,
     parent_canonical: Option<&Path>,
     main_name: &str,
     separator: &str,
-    home: &Path,
-    cwd: &Path,
     sibling_root: &Path,
 ) -> WsResult<PathBuf> {
-    match &args.dest {
-        WorktreeDest::Path(d) => {
-            return Ok(paths::absolutize_lexical(
-                &paths::expand_tilde(d, home),
-                cwd,
-            ));
-        }
-        WorktreeDest::Parent(_) => {
+    match &args.placement {
+        WorktreePlacement::Parent(_) => {
             let parent = parent_canonical.expect("parent destination resolves a parent");
             return Ok(parent.join(main_name));
         }
-        WorktreeDest::Default => {}
+        WorktreePlacement::Default => {}
     }
     let slug = slugify(&args.branch);
     if slug.is_empty() {
@@ -715,7 +706,7 @@ pub fn worktree_add(ctx: &Context, args: &WorktreeAddRequest) -> WsResult<Worksp
     let branch = args.branch.clone();
     validate_add_args(args)?;
 
-    let (cfg, repo_sel) = resolve_target(ctx, args.repo.as_deref(), false)?;
+    let (cfg, repo_sel) = resolve_target(ctx, &args.repo, false)?;
     let repo_selected = repo_sel.canonical_required()?;
     let main = git::resolve_main_repo(ctx, repo_selected.as_path())?;
 
@@ -758,9 +749,9 @@ pub fn worktree_add(ctx: &Context, args: &WorktreeAddRequest) -> WsResult<Worksp
     };
 
     let main_name = paths::base_name(&main)?;
-    let parent_canonical: Option<paths::CanonicalPath> = match &args.dest {
-        WorktreeDest::Parent(p) => {
-            let sel = select_target(ctx, &cfg, Some(p), false)?;
+    let parent_canonical: Option<paths::CanonicalPath> = match &args.placement {
+        WorktreePlacement::Parent(p) => {
+            let sel = select_target(ctx, &cfg, p, false)?;
             Some(sel.canonical_required()?)
         }
         _ => None,
@@ -770,8 +761,6 @@ pub fn worktree_add(ctx: &Context, args: &WorktreeAddRequest) -> WsResult<Worksp
         parent_canonical.as_ref().map(|c| c.as_path()),
         &main_name,
         &cfg.separator,
-        ctx.home(),
-        &ctx.cwd,
         main.parent().unwrap_or(Path::new("/")),
     )?;
     let dirs = missing_directories(&candidate_lexical)?;
@@ -797,22 +786,16 @@ pub fn worktree_add(ctx: &Context, args: &WorktreeAddRequest) -> WsResult<Worksp
         None => None,
     };
     if let Some(prior_snap) = &prior {
-        if prior_snap.matching(ctx.home(), &target).len() > 1 {
+        if prior_snap.matching(&target).len() > 1 {
             return Err(WsError::ambiguous(
                 format!("ambiguous existing child entry: {}", target.display()),
                 vec![Candidate::entry(target.to_string_lossy().into_owned())],
             ));
         }
         if let Some(parent) = &parent_canonical {
-            if let Some(prior_reg) = prior_snap.registration_for(ctx.home(), &target)? {
-                let rec = manifest::child_record(
-                    parent.as_path(),
-                    ctx.home(),
-                    &prior_reg.raw_path,
-                    true,
-                )?;
-                manifest::assert_owned(
-                    ctx.home(),
+            if let Some(prior_reg) = prior_snap.registration_for(&target)? {
+                let rec = manifest::child_record(parent.as_path(), &prior_reg.raw_path)?;
+                manifest::assert_contained(
                     &paths::EntryPath::new(parent.to_path_buf()),
                     parent,
                     &rec.child,
@@ -862,15 +845,13 @@ pub fn worktree_add(ctx: &Context, args: &WorktreeAddRequest) -> WsResult<Worksp
             // reference (see `compensate` step 1).
             ledger.begin_registration();
             let current = manifest::Snapshot::take(parent.as_path())?;
-            if current.fingerprint(ctx.home(), &target)
-                != prior_snap.fingerprint(ctx.home(), &target)
-            {
+            if current.fingerprint(&target) != prior_snap.fingerprint(&target) {
                 return Err(WsError::stale(format!(
                     "child registration changed during add: {}; retry",
                     target.display()
                 )));
             }
-            manifest::register_owned_child(ctx, &writer, &current, &target)?;
+            manifest::register_contained_child(ctx, &writer, &current, &target)?;
         }
         Ok(rec)
     })();
@@ -927,23 +908,14 @@ mod tests {
 
     static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-    fn add_args(
-        branch: &str,
-        base: Option<&str>,
-        dest: Option<&str>,
-        parent: Option<&str>,
-    ) -> WorktreeAddRequest {
+    fn add_args(branch: &str, base: Option<&str>, parent: Option<&str>) -> WorktreeAddRequest {
         WorktreeAddRequest {
             branch: branch.to_string(),
-            repo: None,
+            repo: "work:repo".to_string(),
             base: base.map(str::to_string),
-            dest: match (dest, parent) {
-                (Some(d), None) => WorktreeDest::Path(d.to_string()),
-                (None, Some(p)) => WorktreeDest::Parent(p.to_string()),
-                (None, None) => WorktreeDest::Default,
-                (Some(_), Some(_)) => {
-                    panic!("test helper: dest and parent are mutually exclusive")
-                }
+            placement: match parent {
+                Some(p) => WorktreePlacement::Parent(p.to_string()),
+                None => WorktreePlacement::Default,
             },
         }
     }
@@ -961,17 +933,14 @@ mod tests {
 
     #[test]
     fn validate_add_args_table() {
-        assert!(validate_add_args(&add_args("feat", None, None, None)).is_ok());
-        assert!(validate_add_args(&add_args("feat", Some("main"), Some("/d"), None)).is_ok());
+        assert!(validate_add_args(&add_args("feat", None, None)).is_ok());
+        assert!(validate_add_args(&add_args("feat", Some("main"), None)).is_ok());
         for (args, needle) in [
-            (add_args("", None, None, None), "cannot be empty"),
-            (add_args("  ", None, None, None), "cannot be empty"),
-            (add_args("-x", None, None, None), "invalid git branch name"),
-            (add_args("feat", Some(""), None, None), "invalid git base"),
-            (
-                add_args("feat", Some("-main"), None, None),
-                "invalid git base",
-            ),
+            (add_args("", None, None), "cannot be empty"),
+            (add_args("  ", None, None), "cannot be empty"),
+            (add_args("-x", None, None), "invalid git branch name"),
+            (add_args("feat", Some(""), None), "invalid git base"),
+            (add_args("feat", Some("-main"), None), "invalid git base"),
         ] {
             let err = validate_add_args(&args).unwrap_err();
             assert!(err.message.contains(needle), "{} -> {err:?}", err.message);
@@ -1009,43 +978,28 @@ mod tests {
 
     #[test]
     fn candidate_path_table() {
-        let home = Path::new("/home/u");
-        let cwd = Path::new("/work");
-        // Explicit dest: relative absolutized, tilde expanded.
-        let a = add_args("feat", None, Some("rel/path"), None);
-        assert_eq!(
-            candidate_path(&a, None, "repo", "--", home, cwd, Path::new("/srv")).unwrap(),
-            PathBuf::from("/work/rel/path")
-        );
-        let a = add_args("feat", None, Some("~/x"), None);
-        assert_eq!(
-            candidate_path(&a, None, "repo", "--", home, cwd, Path::new("/srv")).unwrap(),
-            PathBuf::from("/home/u/x")
-        );
         // Parent: inside the parent workspace under the main repo name.
-        let a = add_args("feat", None, None, Some("/parent/ws"));
+        let a = add_args("feat", None, Some("work:parent"));
         assert_eq!(
             candidate_path(
                 &a,
                 Some(Path::new("/parent/ws")),
                 "repo",
                 "--",
-                home,
-                cwd,
                 Path::new("/srv")
             )
             .unwrap(),
             PathBuf::from("/parent/ws/repo")
         );
         // Default: sibling `<main><sep><slug>`.
-        let a = add_args("feat/x", None, None, None);
+        let a = add_args("feat/x", None, None);
         assert_eq!(
-            candidate_path(&a, None, "repo", "--", home, cwd, Path::new("/srv")).unwrap(),
+            candidate_path(&a, None, "repo", "--", Path::new("/srv")).unwrap(),
             PathBuf::from("/srv/repo--feat-x")
         );
         // Unslugifiable branch is an error.
-        let a = add_args("///", None, None, None);
-        let err = candidate_path(&a, None, "repo", "--", home, cwd, Path::new("/srv")).unwrap_err();
+        let a = add_args("///", None, None);
+        let err = candidate_path(&a, None, "repo", "--", Path::new("/srv")).unwrap_err();
         assert!(err.message.contains("could not derive a directory name"));
     }
 

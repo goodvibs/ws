@@ -597,33 +597,39 @@ check(
 
 reset()
 state.ws_queue = {
-  { stdout = '{"path":"/wt1"}' },
-  { stdout = "/wt1\n" },
+  { stdout = '{"path":"/wt1","name":"api--feat-x","group":"g","kind":"worktree"}' },
 }
-local wt = M.create_worktree(nil, "/repo", "feat/x", nil, nil, nil, OPTS)
+local wt = M.create_worktree(nil, "g:api", "feat/x", nil, nil, nil, OPTS)
 check(wt.session_id == "s-auto-1" and wt.path == "/wt1", "create_worktree opens the new worktree")
 check(
-  argv_eq(state.ws_calls[1], { "/fake/ws", "worktree", "add", "feat/x", "--repo", "/repo", "--json" }),
+  argv_eq(state.ws_calls[1], { "/fake/ws", "worktree", "add", "feat/x", "--repo", "g:api", "--json" }),
   "worktree add argv assembled with --json last"
 )
 
 reset()
 state.ws_queue = {
-  { stdout = '{"path":"/wt1"}' },
-  { code = 1, stderr = '{"code":"io","message":"path exploded"}' },
+  { stdout = '{"path":"/wt1","name":"api--feat-x","group":"g","kind":"worktree"}' },
 }
-local pre_ok, pre_err = pcall(M.create_worktree, nil, "/repo", "feat/x", nil, nil, nil, OPTS)
-check(not pre_ok and contains(pre_err, "path exploded"), "pre-RPC failure surfaces the ws diagnostic")
+local exploding_layout_opts = {
+  ws_bin = "/fake/ws",
+  layout = function()
+    error("layout exploded", 0)
+  end,
+}
+local pre_ok, pre_err = pcall(M.create_worktree, nil, "g:api", "feat/x", nil, nil, nil, exploding_layout_opts)
+check(not pre_ok and contains(pre_err, "layout exploded"), "pre-RPC failure surfaces the layout diagnostic")
 check(contains(pre_err, "Worktree was created at: /wt1"), "pre-RPC failure reports the created worktree")
-check(contains(pre_err, "rex do workspace_session_open path=/wt1"), "pre-RPC failure recommends reopening the worktree")
+check(
+  contains(pre_err, "rex do workspace_session_open path=g:api--feat-x"),
+  "pre-RPC failure recommends reopening the worktree by qualified target"
+)
 
 reset()
 state.ws_queue = {
-  { stdout = '{"path":"/wt1"}' },
-  { stdout = "/wt1\n" },
+  { stdout = '{"path":"/wt1","name":"api--feat-x","group":"g","kind":"worktree"}' },
 }
 state.create_queue = { { throw = "connection lost" } }
-local uwt_ok, uwt_err = pcall(M.create_worktree, nil, "/repo", "feat/x", nil, nil, nil, OPTS)
+local uwt_ok, uwt_err = pcall(M.create_worktree, nil, "g:api", "feat/x", nil, nil, nil, OPTS)
 check(
   not uwt_ok and contains(uwt_err, "may have been created"),
   "uncertain create in worktree flow warns a session may exist"
@@ -640,13 +646,13 @@ state.ws_queue = {
   { stdout = '[{"name":"ws1","path":"/ws1","kind":"repo","group":"g","children":[{"name":"c"}]}]' },
   { stdout = "/ws1\n" },
 }
-state.pick_queue = { "/ws1" }
+state.pick_queue = { "g:ws1" }
 local picker_action = state.actions.workspace_session_picker
 check(picker_action ~= nil, "picker action registered by setup")
 local picked = picker_action.run(nil)
 check(picked.session_id == "s-auto-1", "picker pick creates a fresh session")
 local items = state.pick_history[1]
-check(items ~= nil and #items == 1 and items[1].id == "/ws1", "picker item id is the workspace path")
+check(items ~= nil and #items == 1 and items[1].id == "g:ws1", "picker item id is the qualified target")
 check(items ~= nil and contains(items[1].detail, "repo"), "picker detail describes the entry kind")
 check(not contains(items[1].detail, "session"), "picker detail carries no session mapping indicator")
 

@@ -13,7 +13,7 @@
 
 use crate::config::{load_config, Config};
 use crate::context::Context;
-use crate::discovery::select_target;
+use crate::discovery::{parse_qualified_target, qualified_namespace_known, select_target};
 use crate::error::{Candidate, WsError, WsResult};
 use crate::git;
 use crate::manifest::{self, ChildEntry};
@@ -74,18 +74,11 @@ fn removal_key(entry: &Path) -> WsResult<PathBuf> {
 }
 
 fn protect(ctx: &Context, cfg: &Config, entry: &Path) -> WsResult<()> {
+    // No cwd check: removal targets are always named explicitly, so
+    // the outcome must not depend on where the caller happens to
+    // stand. Protected roots (filesystem root, home, group roots)
+    // are refused as targets or ancestors regardless.
     let link = paths::is_symlink_entry(entry);
-    let cwd_check = if link {
-        paths::normalize_lexical(&ctx.cwd)
-    } else {
-        std::fs::canonicalize(&ctx.cwd).unwrap_or_else(|_| paths::normalize_lexical(&ctx.cwd))
-    };
-    if paths::contains(entry, &cwd_check) {
-        return Err(WsError::protected(format!(
-            "refusing to remove current directory or ancestor: ({}); retry from outside the workspace",
-            entry.display()
-        )));
-    }
     if !link {
         let mut roots: Vec<PathBuf> = vec![PathBuf::from("/"), ctx.home().to_path_buf()];
         for (_, root) in &cfg.groups {
@@ -239,7 +232,7 @@ fn collect_node(
         Some(manifest::Snapshot::take(key)?)
     };
     let edges = match &snapshot {
-        Some(s) => s.children(ctx)?,
+        Some(s) => s.children()?,
         None => Vec::new(),
     };
     let disposable = snapshot.as_ref().is_some_and(|s| s.disposable());
@@ -267,39 +260,19 @@ fn collect_node(
     };
     known.push(node);
     stack.push(key.to_path_buf());
-    let owned_edges: Vec<ChildEntry> = known
+    let contained_edges: Vec<ChildEntry> = known
         .iter()
         .find(|n| n.path == key)
-        .map(|n| n.edges.iter().filter(|e| e.child.owned).cloned().collect())
+        .map(|n| n.edges.clone())
         .unwrap_or_default();
-    for edge in &owned_edges {
-        assert_owned_at(ctx, key, &edge.child)?;
+    for edge in &contained_edges {
+        assert_contained_at(key, &edge.child)?;
         let ekey = removal_key(&edge.entry)?;
         if paths::entry_exists(&ekey)? {
             collect_node(ctx, cfg, &ekey, recursive, stack, known)?;
         }
     }
     stack.pop();
-    Ok(())
-}
-
-fn check_references(nodes: &[Node], edges: &[ChildEntry]) -> WsResult<()> {
-    for c in edges.iter().filter(|e| !e.child.owned) {
-        let dest = PathBuf::from(&c.child.path);
-        let dest_is_dir = std::fs::metadata(&dest)
-            .map(|m| m.is_dir())
-            .unwrap_or(false);
-        if dest_is_dir {
-            for n in nodes.iter().filter(|n| n.kind != Kind::Symlink) {
-                if paths::contains(&n.path, &dest) {
-                    return Err(WsError::ownership(format!(
-                        "non-owned child would be destroyed: ({}) ({}); move it outside the removal footprint first",
-                        c.child.raw_path, dest.display()
-                    )));
-                }
-            }
-        }
-    }
     Ok(())
 }
 
@@ -373,7 +346,7 @@ fn known_workspace_entries(cfg: &Config) -> WsResult<Vec<KnownEntry>> {
             }
         }
     }
-    for pin in &cfg.pins {
+    for (_pin_name, pin) in &cfg.pins {
         // Pins are explicit: a missing pin target is still a known
         // entry by spelling (the spelling containment check below
         // decides), never a skipped enumeration.
@@ -540,13 +513,7 @@ struct SelectedChild {
     snapshot: manifest::Snapshot,
 }
 
-fn find_child(
-    ctx: &Context,
-    parent_canonical: &Path,
-    reference: &str,
-    hint_entry: Option<&Path>,
-    hint_canonical: Option<&Path>,
-) -> WsResult<SelectedChild> {
+fn find_child(cfg: &Config, parent_canonical: &Path, reference: &str) -> WsResult<SelectedChild> {
     let snapshot = manifest::Snapshot::take(parent_canonical)?;
     if snapshot.entries().is_empty() {
         return Err(WsError::not_found(format!(
@@ -557,11 +524,26 @@ fn find_child(
     if reference.trim().is_empty() {
         return Err(WsError::invalid_path("child reference must not be empty"));
     }
-    let records: Vec<ChildEntry> = snapshot.children(ctx)?;
-    let ref_entry = manifest::child_entry_path(parent_canonical, ctx.home(), reference);
-    let ref_canonical = std::fs::canonicalize(&ref_entry)
-        .ok()
-        .or_else(|| hint_canonical.map(|p| p.to_path_buf()));
+    let records: Vec<ChildEntry> = snapshot.children()?;
+    // Parent-relative entry spelling (never cwd-relative).
+    let ref_entry = if manifest::valid_child_path(reference) {
+        Some(manifest::child_entry_path(parent_canonical, reference))
+    } else {
+        None
+    };
+    let ref_canonical = ref_entry
+        .as_ref()
+        .and_then(|e| std::fs::canonicalize(e).ok());
+    // A qualified spelling naming this child (e.g. `work:task/api`
+    // for parent `work:task`) matches by entry or canonical path.
+    let qualified_entry = if qualified_namespace_known(cfg, reference) {
+        parse_qualified_target(cfg, reference).ok().map(|q| q.entry)
+    } else {
+        None
+    };
+    let qualified_canonical = qualified_entry
+        .as_ref()
+        .and_then(|e| std::fs::canonicalize(e).ok());
     let tiers: Vec<Vec<usize>> = vec![
         records
             .iter()
@@ -573,11 +555,19 @@ fn find_child(
             .iter()
             .enumerate()
             .filter(|(_, r)| {
-                r.entry == ref_entry
-                    || hint_entry
-                        .map(|h| r.entry == paths::normalize_lexical(h))
-                        .unwrap_or(false)
+                (qualified_entry.is_some() && Some(r.entry.clone()) == qualified_entry)
+                    || (qualified_canonical.is_some()
+                        && Some(r.child.path.clone())
+                            == qualified_canonical
+                                .as_ref()
+                                .map(|c| c.to_string_lossy().into_owned()))
             })
+            .map(|(i, _)| i)
+            .collect(),
+        records
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| ref_entry.as_ref().is_some_and(|e| r.entry == *e))
             .map(|(i, _)| i)
             .collect(),
         records
@@ -634,7 +624,7 @@ fn find_child(
 fn build_child_plan(
     ctx: &Context,
     cfg: &Config,
-    parent_target: Option<&str>,
+    parent_target: &str,
     reference: &str,
     delete: bool,
     force: bool,
@@ -648,19 +638,7 @@ fn build_child_plan(
             parent_entry
         )));
     }
-    let hint = select_target(ctx, cfg, Some(reference), true).ok();
-    let hint_entry = hint.as_ref().map(|h| h.entry.to_path_buf());
-    let hint_canonical = hint
-        .as_ref()
-        .and_then(|h| h.canonical.clone())
-        .map(|c| c.into_path());
-    let selected = find_child(
-        ctx,
-        parent_canonical.as_path(),
-        reference,
-        hint_entry.as_deref(),
-        hint_canonical.as_deref(),
-    )?;
+    let selected = find_child(cfg, parent_canonical.as_path(), reference)?;
     let child_before = selected.entry.child.clone();
     // The authorizer anchor, computed once for every branch: the
     // real parent path. Delete plans anchor at the canonical parent
@@ -693,13 +671,7 @@ fn build_child_plan(
             Some(child_before),
         ));
     }
-    if !child_before.owned {
-        return Err(WsError::ownership(format!(
-            "refusing to delete non-owned child: ({})",
-            child_before.path
-        )));
-    }
-    manifest::assert_owned(ctx.home(), &parent_entry, &parent_canonical, &child_before)?;
+    manifest::assert_contained(&parent_entry, &parent_canonical, &child_before)?;
     let entry_key = removal_key(&selected.entry.entry)?;
     let present = paths::entry_exists(&entry_key)?;
     let (nodes, gated) = if present {
@@ -729,7 +701,7 @@ fn build_child_plan(
 fn build_rm_plan(
     ctx: &Context,
     cfg: &Config,
-    target: Option<&str>,
+    target: &str,
     recursive: bool,
     force: bool,
     worktree_only: bool,
@@ -772,14 +744,13 @@ fn build_rm_plan(
 // ---------------------------------------------------------------------------
 // Verification: the pre-action gate.
 
-/// Ownership assertion at a removal key. The key comes from
+/// Containment assertion at a removal key. The key comes from
 /// `removal_key`, which canonicalizes spellings that exist at plan
 /// time, so one path honestly plays both typed roles here; the
 /// canonical role remains a time-bound observation (revalidate
 /// re-checks identity and manifest currency before every action).
-fn assert_owned_at(ctx: &Context, key: &Path, child: &crate::types::Child) -> WsResult<()> {
-    manifest::assert_owned(
-        ctx.home(),
+fn assert_contained_at(key: &Path, child: &crate::types::Child) -> WsResult<()> {
+    manifest::assert_contained(
         &paths::EntryPath::new(key.to_path_buf()),
         &paths::CanonicalPath::new(key.to_path_buf()),
         child,
@@ -799,10 +770,8 @@ fn revalidate(ctx: &Context, plan: &Plan, done: &[PathBuf]) -> WsResult<()> {
             )));
         }
         if !plan.nodes.is_empty() {
-            assert_owned_at(ctx, &auth.parent_key, &auth.selected.child)?;
+            assert_contained_at(&auth.parent_key, &auth.selected.child)?;
         }
-        let fresh = auth.snapshot.children(ctx)?;
-        check_references(&plan.nodes, &fresh)?;
     }
     for node in &plan.nodes {
         paths::check_ancestors(&node.path)?;
@@ -834,9 +803,8 @@ fn revalidate(ctx: &Context, plan: &Plan, done: &[PathBuf]) -> WsResult<()> {
                 node.path.display()
             )));
         }
-        let fresh_edges = snapshot.children(ctx)?;
-        check_references(&plan.nodes, &fresh_edges)?;
-        for edge in fresh_edges.iter().filter(|e| e.child.owned) {
+        let fresh_edges = snapshot.children()?;
+        for edge in &fresh_edges {
             let ekey = removal_key(&edge.entry)?;
             if done.contains(&ekey) {
                 continue;
@@ -845,7 +813,7 @@ fn revalidate(ctx: &Context, plan: &Plan, done: &[PathBuf]) -> WsResult<()> {
                 && paths::is_symlink_entry(&ekey)
                 && std::fs::canonicalize(&ekey).is_err();
             if !spent_link {
-                assert_owned_at(ctx, &node.path, &edge.child)?;
+                assert_contained_at(&node.path, &edge.child)?;
             }
             if paths::entry_exists(&ekey)? && !plan.nodes.iter().any(|n| n.path == ekey) {
                 return Err(WsError::stale(format!(
@@ -1096,10 +1064,8 @@ fn detach_selected(
                 )));
             }
             let fresh = manifest::Snapshot::take(&parent_key)?;
-            let intact = fresh.children(ctx)?.iter().any(|e| {
-                e.child.raw_path == selected.child.raw_path
-                    && e.child.owned == selected.child.owned
-                    && e.child.path == selected.child.path
+            let intact = fresh.children()?.iter().any(|e| {
+                e.child.raw_path == selected.child.raw_path && e.child.path == selected.child.path
             });
             if !intact {
                 return Err(WsError::stale(format!(
@@ -1499,8 +1465,8 @@ pub fn remove_workspace(ctx: &Context, args: &RmRequest) -> WsResult<RemovalOutc
         return Err(WsError::usage("rm requires a target; name it explicitly"));
     };
     let cfg = load_config(ctx)?;
-    let target = Some(target);
-    let build = || build_rm_plan(ctx, &cfg, target, args.recursive, args.force, false);
+    let target = target.to_string();
+    let build = || build_rm_plan(ctx, &cfg, &target, args.recursive, args.force, false);
     match run_plan(ctx, args.dry_run, args.force, build)? {
         RanPlan::Preview(plan) => Ok(RemovalOutcome::Preview(preview_of(&plan))),
         RanPlan::Done(plan, effects) => {
@@ -1519,8 +1485,7 @@ pub fn remove_workspace(ctx: &Context, args: &RmRequest) -> WsResult<RemovalOutc
 
 pub fn worktree_remove(ctx: &Context, args: &WorktreeRmRequest) -> WsResult<RemovalOutcome> {
     let cfg = load_config(ctx)?;
-    let target = args.target.as_deref();
-    let build = || build_rm_plan(ctx, &cfg, target, false, args.force, true);
+    let build = || build_rm_plan(ctx, &cfg, &args.target, false, args.force, true);
     match run_plan(ctx, args.dry_run, args.force, build)? {
         RanPlan::Preview(plan) => Ok(RemovalOutcome::Preview(preview_of(&plan))),
         RanPlan::Done(plan, effects) => {
@@ -1539,9 +1504,16 @@ pub fn worktree_remove(ctx: &Context, args: &WorktreeRmRequest) -> WsResult<Remo
 
 pub fn child_remove(ctx: &Context, args: &ChildRmRequest) -> WsResult<ChildRmOutcome> {
     let cfg = load_config(ctx)?;
-    let parent_target = args.parent.as_deref();
-    let reference = args.target.as_str();
-    let build = || build_child_plan(ctx, &cfg, parent_target, reference, args.delete, args.force);
+    let build = || {
+        build_child_plan(
+            ctx,
+            &cfg,
+            &args.parent,
+            &args.target,
+            args.delete,
+            args.force,
+        )
+    };
     match run_plan(ctx, args.dry_run, args.force, build)? {
         RanPlan::Preview(plan) => Ok(ChildRmOutcome::Preview(preview_of(&plan))),
         // Detach-only plans have no nodes; execute_plan handles the authorizer.
@@ -1720,7 +1692,7 @@ mod tests {
         let mut node = node_at(&f.node_dir, Kind::Default, clean_snapshot(&f.node_dir));
         // An edge whose entry is not itself a plan node plans an
         // implicit detach action alongside the node's own removal.
-        node.edges = vec![manifest::child_record(&f.node_dir, f.ctx.home(), "kid", false).unwrap()];
+        node.edges = vec![manifest::child_record(&f.node_dir, "kid").unwrap()];
         let plan = plan_with(vec![node]);
         assert_eq!(plan.actions.len(), 2);
         let preview = preview_of(&plan);
@@ -1784,20 +1756,16 @@ mod tests {
         let parent = f.node_dir.clone();
         let child = parent.join("kid");
         std::fs::create_dir_all(&child).unwrap();
-        std::fs::write(
-            parent.join(".ws.toml"),
-            "[[children]]\npath = \"kid\"\nowned = true\n",
-        )
-        .unwrap();
+        std::fs::write(parent.join(".ws.toml"), "[[children]]\npath = \"kid\"\n").unwrap();
         (f, parent, child)
     }
 
-    fn detach_authorizer(f: &GateFixture, parent: &Path, expect_absent: bool) -> Authorizer {
+    fn detach_authorizer(_f: &GateFixture, parent: &Path, expect_absent: bool) -> Authorizer {
         Authorizer {
             parent_key: parent.to_path_buf(),
             parent_id: paths::identity_of(parent).unwrap(),
             snapshot: manifest::Snapshot::take(parent).unwrap(),
-            selected: manifest::child_record(parent, f.ctx.home(), "kid", true).unwrap(),
+            selected: manifest::child_record(parent, "kid").unwrap(),
             expect_child_absent: expect_absent,
         }
     }
@@ -1824,11 +1792,7 @@ mod tests {
         let moved = f.root.join("ws1-moved");
         std::fs::rename(&parent, &moved).unwrap();
         std::fs::create_dir_all(&parent).unwrap();
-        std::fs::write(
-            parent.join(".ws.toml"),
-            "[[children]]\npath = \"kid\"\nowned = true\n",
-        )
-        .unwrap();
+        std::fs::write(parent.join(".ws.toml"), "[[children]]\npath = \"kid\"\n").unwrap();
         let guard = crate::locking::acquire_writer(&f.ctx).unwrap();
         let failure = detach_selected(&f.ctx, &guard, &auth).unwrap_err();
         assert_eq!(failure.stage, manifest::MutationStage::Refused);
@@ -1876,11 +1840,7 @@ mod tests {
         // Rebuild, delete again, then recreate before detach.
         let (f, parent, child) = detach_setup();
         let _ = f.root.join("unused");
-        std::fs::write(
-            parent.join(".ws.toml"),
-            "[[children]]\npath = \"kid\"\nowned = true\n",
-        )
-        .unwrap();
+        std::fs::write(parent.join(".ws.toml"), "[[children]]\npath = \"kid\"\n").unwrap();
         let auth = detach_authorizer(&f, &parent, true);
         std::fs::remove_dir_all(&child).unwrap();
         std::fs::create_dir_all(&child).unwrap();
@@ -2053,75 +2013,34 @@ mod tests {
         );
     }
 
-    #[test]
-    fn check_references_refuses_nonowned_child_in_footprint() {
-        let f = fixture();
-        let inner = f.node_dir.join("inner");
-        std::fs::create_dir_all(&inner).unwrap();
-        std::fs::write(inner.join("file.txt"), "x").unwrap();
-        let outside = f.root.join("outside");
-        std::fs::create_dir_all(&outside).unwrap();
-        let node = snode(&f.node_dir.to_string_lossy(), Kind::Default, None);
-        let entry = |path: &Path, raw: &str| manifest::ChildEntry {
-            child: crate::types::Child {
-                name: "kid".to_string(),
-                path: path.to_string_lossy().into_owned(),
-                raw_path: raw.to_string(),
-                owned: false,
-                kind: Kind::Default,
-                missing: false,
-            },
-            entry: path.to_path_buf(),
-        };
-        // Non-owned child directory inside the footprint: refused.
-        let err =
-            check_references(std::slice::from_ref(&node), &[entry(&inner, "inner")]).unwrap_err();
-        assert!(
-            err.message.contains("non-owned child would be destroyed"),
-            "{}",
-            err.message
-        );
-        // Outside the footprint, or a plain file inside it: fine.
-        assert!(
-            check_references(std::slice::from_ref(&node), &[entry(&outside, "outside")]).is_ok()
-        );
-        assert!(check_references(&[node], &[entry(&inner.join("file.txt"), "file.txt")]).is_ok());
-        let _ = std::fs::remove_dir_all(&f.root);
-    }
-
     /// Pins the snapshot contract: manifest bytes are a snapshot, but
     /// resolved child filesystem state must stay live at revalidation.
-    /// A non-owned reference retargeted into the footprint after the
-    /// plan was built — with `.ws.toml` bytes untouched, so the
-    /// snapshot is still current — must still refuse removal.
+    /// A contained child retargeted outside its parent (symlink swap,
+    /// `.ws.toml` bytes untouched, snapshot still current) must refuse
+    /// removal at the containment re-check.
     #[test]
-    fn revalidation_refuses_retargeted_nonowned_reference() {
+    fn revalidation_refuses_child_retargeted_outside_parent() {
         let f = fixture();
         let outside = f.root.join("outside");
-        let inner = f.node_dir.join("inner");
         std::fs::create_dir_all(&outside).unwrap();
-        std::fs::create_dir_all(&inner).unwrap();
+        let ref_dir = f.node_dir.join("ref");
+        std::fs::create_dir_all(&ref_dir).unwrap();
         std::fs::write(
             f.node_dir.join(".ws.toml"),
             "[[children]]\npath = \"ref\"\n",
         )
         .unwrap();
-        std::os::unix::fs::symlink(&outside, f.node_dir.join("ref")).unwrap();
 
         let cfg = Config::default();
         let mut known: Vec<Node> = Vec::new();
         collect_node(&f.ctx, &cfg, &f.node_dir, true, &mut Vec::new(), &mut known).unwrap();
-        assert_eq!(known.len(), 1);
-        assert_eq!(
-            known[0].edges[0].child.path,
-            outside.to_string_lossy().into_owned()
-        );
+        assert_eq!(known.len(), 2);
         let plan = plan_with(known);
         revalidate(&f.ctx, &plan, &[]).unwrap();
 
-        // Retarget the reference into the footprint; bytes unchanged.
-        std::fs::remove_file(f.node_dir.join("ref")).unwrap();
-        std::os::unix::fs::symlink(&inner, f.node_dir.join("ref")).unwrap();
+        // Retarget the child outside the parent; bytes unchanged.
+        std::fs::remove_dir_all(&ref_dir).unwrap();
+        std::os::unix::fs::symlink(&outside, &ref_dir).unwrap();
         assert!(plan.nodes[0]
             .manifest
             .as_ref()
@@ -2129,13 +2048,13 @@ mod tests {
 
         let err = revalidate(&f.ctx, &plan, &[]).unwrap_err();
         assert!(
-            err.message.contains("non-owned child would be destroyed"),
+            err.message.contains("strictly inside parent"),
             "{}",
             err.message
         );
         let err = gate(&f.ctx, &plan, &[], false, GateOrder::RevalidateFirst, None).unwrap_err();
         assert!(
-            err.message.contains("non-owned child would be destroyed"),
+            err.message.contains("strictly inside parent"),
             "{}",
             err.message
         );

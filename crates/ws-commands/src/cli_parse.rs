@@ -13,11 +13,11 @@
 use clap::error::ErrorKind;
 use clap::Parser;
 use ws_core::context::Context;
-use ws_core::error::{ErrorCode, WsResult};
+use ws_core::error::{ErrorCode, WsError, WsResult};
 
 use ws_core::requests::{
     ChildAddRequest, ChildRmRequest, CompleteRequest, CreateRequest, ListRequest, RmRequest,
-    TargetRequest, WorktreeAddRequest, WorktreeDest, WorktreeRmRequest,
+    TargetRequest, WorktreeAddRequest, WorktreePlacement, WorktreeRmRequest,
 };
 
 use crate::diagnostic::Diagnostic;
@@ -149,9 +149,17 @@ pub fn execute(ctx: &Context, cmd: Cmd) -> WsResult<Outcome> {
             },
         )?)),
         Cmd::Path(args) => {
-            let request = TargetRequest {
-                target: args.target,
+            // `path` is the one target command whose target is
+            // parser-optional (it conflicts with `--pick`, which the
+            // front doors intercept before dispatch); reaching
+            // dispatch without a target is a usage error, never a
+            // cwd default.
+            let Some(target) = args.target else {
+                return Err(WsError::usage(
+                    "path requires a target (group:name or pins:name) or --pick",
+                ));
             };
+            let request = TargetRequest { target };
             // The transport `lenient` flag selects a differently-named
             // core operation (absent-workspace identity resolution);
             // it is not a mode of strict resolution and never enters
@@ -176,7 +184,6 @@ pub fn execute(ctx: &Context, cmd: Cmd) -> WsResult<Outcome> {
                 &ChildAddRequest {
                     target: args.target,
                     parent: args.parent,
-                    owned: args.owned,
                 },
             )?)),
             ChildCmd::Rm(args) => Ok(Outcome::ChildRm(ws_core::removal::child_remove(
@@ -197,10 +204,9 @@ pub fn execute(ctx: &Context, cmd: Cmd) -> WsResult<Outcome> {
                     branch: args.branch,
                     repo: args.repo,
                     base: args.base,
-                    dest: match (args.dest, args.parent) {
-                        (Some(d), _) => WorktreeDest::Path(d),
-                        (_, Some(p)) => WorktreeDest::Parent(p),
-                        _ => WorktreeDest::Default,
+                    placement: match args.parent {
+                        Some(p) => WorktreePlacement::Parent(p),
+                        None => WorktreePlacement::Default,
                     },
                 },
             )?)),
@@ -304,7 +310,7 @@ mod tests {
             &["--json", "list"] as &[&str],
             &["list", "--json"] as &[&str],
             &["path", "--json"] as &[&str],
-            &["child", "--json", "add", "kid"] as &[&str],
+            &["child", "--json", "add", "kid", "--parent", "work:task"] as &[&str],
         ] {
             match parse(&argv(parts)) {
                 Ok(CliParse::Run { json, .. }) => assert!(json, "{parts:?}"),

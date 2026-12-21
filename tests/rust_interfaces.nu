@@ -54,8 +54,8 @@ def main [] {
         assert equal (ws path 'g:task') $task.path
         assert (($task.path | str ends-with 'group/task'))
 
-        # git repo + contained worktree registered as owned child
-        let repo = ($root | path join src)
+        # git repo (a group entry, named by qualified target) + contained worktree
+        let repo = ($group | path join src)
         mkdir $repo
         ^git -C $repo init -q -b main | complete | ignore
         'content' | save ($repo | path join file.txt)
@@ -64,18 +64,18 @@ def main [] {
         ^git -C $repo add . | complete | ignore
         ^git -C $repo commit -qm init | complete | ignore
 
-        let wt = (ws worktree add feat/x --repo $repo --parent 'g:task')
+        let wt = (ws worktree add feat/x --repo 'g:src' --parent 'g:task')
         assert equal $wt.kind worktree
         assert equal (open --raw ($wt.path | path join .env) | str trim) secret
         let children = (ws info 'g:task' | get children)
         assert equal ($children | length) 1
-        assert equal ($children | first | get owned) true
+        assert equal ($children | first | get raw_path) src
         assert equal ($children | first | get kind) worktree
 
-        # cd / exec see the per-call cwd; children expansion works
+        # cd changes the shell; exec takes an explicit target; children expansion works
         ws cd 'g:task'
-        assert equal (ws exec {|w| $w.name }) task
-        assert equal (ws exec --children {|w| $w.name } | first) src
+        assert equal (ws exec {|w| $w.name } 'g:task') task
+        assert equal (ws exec --children {|w| $w.name } 'g:task' | first) src
         assert equal ($env.PWD) $task.path
 
         # status rows are structured, with git data for the worktree child
@@ -101,7 +101,7 @@ def main [] {
         mkdir $p2
         let c2 = ($p2 | path join c2)
         mkdir $c2
-        ws child add $c2 --parent 'g:p2' --owned | ignore
+        ws child add c2 --parent 'g:p2' | ignore
         let locks = ($env.XDG_STATE_HOME | path join ws locks)
         if ($locks | path exists) { rm -rf $locks }
         touch $locks
@@ -120,11 +120,12 @@ def main [] {
         assert (($p2 | path join .ws.toml | path exists))
         rm -rf $p2
 
-        # ambiguous bare names and stable error codes
+        # bare names are not targets (qualified spellings only), and
+        # stable error codes carry the distinction
         let other = ($root | path join other)
         mkdir ($other | path join task)
-        assert equal (error-code { ws info task }) ambiguous
-        rejects 'ambiguous workspace' { ws info task }
+        assert equal (error-code { ws info task }) invalid_path
+        rejects 'group:name or pins:name' { ws info task }
         assert equal (error-code { ws info 'g:ghost' }) not_found
 
         # recursive removal: worktree then task; repo and branch survive

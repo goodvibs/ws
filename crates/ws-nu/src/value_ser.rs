@@ -488,7 +488,6 @@ mod tests {
             name: "w".to_string(),
             path: "/p".to_string(),
             kind: Kind::Repo,
-            owned: false,
             missing: false,
             branch: Some("main".to_string()),
             dirty: Some(true),
@@ -496,13 +495,14 @@ mod tests {
             ahead: None,
             behind: None,
             error: None,
+            group: Some("g".to_string()),
         };
         let v = to_value(&row, span()).unwrap();
         assert_eq!(
             keys(&v),
             [
-                "role", "name", "path", "kind", "owned", "missing", "branch", "dirty", "changes",
-                "ahead", "behind", "error"
+                "role", "name", "path", "kind", "missing", "branch", "dirty", "changes", "ahead",
+                "behind", "error", "group"
             ]
         );
         // Unit variant serializes via its serde rename; None is present as nothing.
@@ -533,7 +533,6 @@ mod tests {
                 name: "kid".to_string(),
                 path: "/p/kid".to_string(),
                 raw_path: "kid".to_string(),
-                owned: true,
                 kind: Kind::Worktree,
                 missing: false,
             },
@@ -543,7 +542,7 @@ mod tests {
         let v = to_value(&result, span()).unwrap();
         assert_eq!(
             keys(&v),
-            ["name", "path", "raw_path", "owned", "kind", "missing", "deleted", "effects"]
+            ["name", "path", "raw_path", "kind", "missing", "deleted", "effects"]
         );
     }
 

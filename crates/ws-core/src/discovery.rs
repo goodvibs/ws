@@ -4,7 +4,7 @@
 
 use crate::config::{load_config, Config};
 use crate::context::Context;
-use crate::error::{Candidate, WsError, WsResult};
+use crate::error::{WsError, WsResult};
 use crate::manifest;
 use crate::paths;
 use crate::types::Workspace;
@@ -80,15 +80,17 @@ impl Discovery {
     }
 
     /// Snapshot an already-loaded config. `group` restricts enumeration
-    /// to that one configured group (pins excluded).
+    /// to that one configured group; the reserved `pins` namespace
+    /// restricts it to the named pins alone.
     pub fn from_config(cfg: Config, group: Option<&str>) -> WsResult<Self> {
         if let Some(g) = group {
-            if cfg.group_root(g).is_none() {
-                return Err(WsError::unknown_group(g, cfg.group_names()));
+            if g != crate::config::PINS_NAMESPACE && cfg.group_root(g).is_none() {
+                return Err(WsError::unknown_group(g, cfg.namespaces()));
             }
         }
         let mut out: Vec<Entry> = Vec::new();
         let group_rows: Vec<(String, PathBuf)> = match group {
+            Some(g) if g == crate::config::PINS_NAMESPACE => Vec::new(),
             Some(g) => vec![(g.to_string(), cfg.group_root(g).unwrap())],
             None => cfg.groups.clone(),
         };
@@ -115,22 +117,21 @@ impl Discovery {
                 }
             }
         }
-        if group.is_none() {
-            for pin in &cfg.pins {
-                let name = pin
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default();
+        if group.is_none() || group == Some(crate::config::PINS_NAMESPACE) {
+            for (pin_name, pin_path) in &cfg.pins {
                 out.push(Entry {
-                    entry: pin.clone(),
-                    name,
-                    group: infer_group(pin, &cfg),
+                    entry: pin_path.clone(),
+                    name: pin_name.clone(),
+                    group: Some(crate::config::PINS_NAMESPACE.to_string()),
                 });
             }
         }
-        // Deduplicate identical entry spellings, keeping the first.
+        // Deduplicate identical (spelling, namespace, name) rows,
+        // keeping the first: a pin may alias a group entry's path
+        // under its own `pins:name` spelling without duplicating the
+        // group row.
         let mut seen = std::collections::HashSet::new();
-        out.retain(|e| seen.insert(e.entry.clone()));
+        out.retain(|e| seen.insert((e.entry.clone(), e.group.clone(), e.name.clone())));
         // Canonicalize each surviving entry exactly once, here.
         let entries = out
             .into_iter()
@@ -160,32 +161,16 @@ impl Discovery {
         self.entries.iter().find(|e| e.entry.entry == entry)
     }
 
-    /// Bare-name matches: directories always; dangling links only when
-    /// the caller allows dangling targets.
-    pub fn find_by_name(&self, name: &str, allow_dangling: bool) -> Vec<DiscoveredEntry> {
-        self.entries
-            .iter()
-            .filter(|e| e.entry.name == name && (e.is_dir() || (allow_dangling && e.is_dangling())))
-            .cloned()
-            .collect()
-    }
-
-    /// All completable target spellings: `group:name` for every
-    /// directory entry, plus the bare name when it is unique across
-    /// the snapshot. Dangling links never complete — they do not
-    /// resolve for ordinary selection either.
+    /// All completable target spellings: the qualified
+    /// `group:name` / `pins:name` spelling of every directory entry.
+    /// Qualified names are the only target syntax, so completions
+    /// never offer a bare or path spelling. Dangling links never
+    /// complete — they do not resolve for ordinary selection either.
     pub fn target_spellings(&self) -> Vec<String> {
-        let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-        for e in self.dirs() {
-            *counts.entry(e.entry.name.clone()).or_default() += 1;
-        }
         let mut out: Vec<String> = Vec::new();
         for e in self.dirs() {
             if let Some(g) = &e.entry.group {
                 out.push(format_group_qualified(g, &e.entry.name));
-            }
-            if counts.get(&e.entry.name).cloned().unwrap_or(0) == 1 {
-                out.push(e.entry.name.clone());
             }
         }
         out.sort();
@@ -219,27 +204,16 @@ impl SelectedTarget {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn selection(
     cfg: &Config,
     candidate_lexical: PathBuf,
-    candidate_raw: &str,
     group_hint: Option<String>,
+    name_hint: Option<String>,
     allow_dangling: bool,
-    had_parent_ref: bool,
     display: &str,
 ) -> WsResult<SelectedTarget> {
     let entry = paths::normalize_lexical(&candidate_lexical);
     let canonical = paths::canonicalized(&entry).ok();
-    if had_parent_ref {
-        if let Some(c) = &canonical {
-            if c.as_path() != entry {
-                return Err(WsError::invalid_path(format!(
-                    "ambiguous path through a symlink and '..': {display}; use a direct path"
-                )));
-            }
-        }
-    }
     let is_final_link = paths::is_symlink_entry(&entry);
     let is_dir = canonical
         .as_ref()
@@ -247,12 +221,14 @@ fn selection(
         .unwrap_or(false);
     let dangling_ok = allow_dangling && is_final_link && canonical.is_none();
     if !is_dir && !dangling_ok {
-        let _ = candidate_raw;
         return Err(WsError::not_found(format!(
             "workspace not found or not a directory: {display}"
         )));
     }
-    let name = paths::base_name(&entry)?;
+    let name = match name_hint {
+        Some(n) => n,
+        None => paths::base_name(&entry)?,
+    };
     let group = group_hint.or_else(|| infer_group(&entry, cfg));
     Ok(SelectedTarget {
         entry: paths::EntryPath::new(entry),
@@ -281,124 +257,109 @@ pub fn format_group_qualified(group: &str, name: &str) -> String {
     format!("{group}{GROUP_SEPARATOR}{name}")
 }
 
-fn has_parent_component(raw: &str) -> bool {
-    raw.split('/').any(|p| p == "..")
+/// A parsed qualified target (`group:name` / `pins:name`, with an
+/// optional `/nested/path` suffix after the entry name).
+pub struct QualifiedTarget {
+    pub namespace: String,
+    /// Absolute entry path the spelling selects (group root + entry
+    /// path, or pin path + nested suffix).
+    pub entry: PathBuf,
+    /// Display name: the pin name for a direct pin, otherwise the
+    /// final path component.
+    pub display_name: String,
 }
 
-/// Resolve a user target per the contract: explicit paths first, then
-/// `group:name`, then unique bare entry names, then a literal relative path.
+/// Whether `raw` starts with a known namespace (`<group>:` or
+/// `pins:`) — the test that distinguishes a qualified spelling from
+/// a parent-relative child path (see `child add`).
+pub fn qualified_namespace_known(cfg: &Config, raw: &str) -> bool {
+    match split_group_qualified(raw) {
+        Some((ns, _)) => ns == crate::config::PINS_NAMESPACE || cfg.group_root(ns).is_some(),
+        None => false,
+    }
+}
+
+/// Parse a qualified target spelling. This is the *only* target
+/// syntax: `group:name` for a direct entry of a configured group,
+/// `pins:name` for a named pin, each optionally followed by
+/// `/nested/path` segments below that entry. Paths (absolute,
+/// `~`, or relative), bare names, and `..` segments are rejected —
+/// a target never depends on the caller's cwd.
+pub fn parse_qualified_target(cfg: &Config, raw: &str) -> WsResult<QualifiedTarget> {
+    let invalid = |msg: String| WsError::invalid_path(msg);
+    if raw.trim().is_empty() {
+        return Err(invalid(
+            "workspace target cannot be empty; expected group:name or pins:name".to_string(),
+        ));
+    }
+    let Some((ns, rest)) = split_group_qualified(raw) else {
+        return Err(invalid(format!(
+            "workspace target must be a qualified group:name or pins:name: {raw}"
+        )));
+    };
+    if ns.is_empty() || rest.is_empty() {
+        return Err(invalid(format!(
+            "malformed qualified target (expected group:name or pins:name): {raw}"
+        )));
+    }
+    let segments: Vec<&str> = rest.split('/').collect();
+    if segments.iter().any(|s| !paths::is_direct_name(s)) {
+        return Err(invalid(format!(
+            "qualified target name must be a direct entry or nested path without '..': {raw}"
+        )));
+    }
+    if ns == crate::config::PINS_NAMESPACE {
+        let pin_name = segments[0];
+        let Some(root) = cfg.pin_path(pin_name) else {
+            return Err(WsError::not_found(format!(
+                "pinned workspace not found: pins:{pin_name}"
+            )));
+        };
+        let mut entry = root;
+        for seg in &segments[1..] {
+            entry.push(seg);
+        }
+        let display_name = if segments.len() == 1 {
+            pin_name.to_string()
+        } else {
+            segments[segments.len() - 1].to_string()
+        };
+        return Ok(QualifiedTarget {
+            namespace: ns.to_string(),
+            entry,
+            display_name,
+        });
+    }
+    let Some(root) = cfg.group_root(ns) else {
+        return Err(WsError::unknown_group(ns, cfg.namespaces()));
+    };
+    let mut entry = root;
+    for seg in &segments {
+        entry.push(seg);
+    }
+    Ok(QualifiedTarget {
+        namespace: ns.to_string(),
+        display_name: segments[segments.len() - 1].to_string(),
+        entry,
+    })
+}
+
+/// Resolve a qualified workspace target (`group:name` /
+/// `pins:name`, optional nested suffix) to its selected entry.
 pub fn select_target(
-    ctx: &Context,
+    _ctx: &Context,
     cfg: &Config,
-    target: Option<&str>,
+    target: &str,
     allow_dangling: bool,
 ) -> WsResult<SelectedTarget> {
-    let Some(raw) = target else {
-        let cwd = ctx.cwd.clone();
-        return selection(
-            cfg,
-            cwd,
-            "",
-            None,
-            allow_dangling,
-            false,
-            &ctx.cwd.to_string_lossy(),
-        );
-    };
-    if raw.trim().is_empty() {
-        return Err(WsError::invalid_path("workspace target cannot be empty"));
-    }
-    let is_explicit = raw.starts_with('/')
-        || raw.starts_with('~')
-        || raw == "."
-        || raw == ".."
-        || raw.starts_with("./")
-        || raw.starts_with("../");
-    if is_explicit {
-        let p = paths::expand_tilde(raw, ctx.home());
-        let lex = paths::absolutize_lexical(&p, &ctx.cwd);
-        return selection(
-            cfg,
-            lex,
-            raw,
-            None,
-            allow_dangling,
-            has_parent_component(raw),
-            raw,
-        );
-    }
-
-    if let Some((head, name)) = split_group_qualified(raw) {
-        if let Some(root) = cfg.group_root(head) {
-            if !paths::is_direct_name(name) {
-                return Err(WsError::invalid_path(format!(
-                    "group:name must name one direct directory entry: {raw}"
-                )));
-            }
-            let lex = root.join(name);
-            return selection(
-                cfg,
-                lex,
-                raw,
-                Some(head.to_string()),
-                allow_dangling,
-                false,
-                raw,
-            );
-        }
-    }
-    if !raw.contains('/') {
-        let disc = Discovery::from_config(cfg.clone(), None)?;
-        let matches = disc.find_by_name(raw, allow_dangling);
-        if matches.len() == 1 {
-            let m = &matches[0];
-            return selection(
-                cfg,
-                m.entry.entry.clone(),
-                raw,
-                m.entry.group.clone(),
-                allow_dangling,
-                false,
-                raw,
-            );
-        }
-        if matches.len() > 1 {
-            let options: Vec<String> = matches
-                .iter()
-                .map(|m| match &m.entry.group {
-                    Some(g) => format_group_qualified(g, &m.entry.name),
-                    None => m.entry.entry.to_string_lossy().into_owned(),
-                })
-                .collect();
-            let candidates: Vec<Candidate> = matches
-                .iter()
-                .map(|m| {
-                    Candidate::workspace(
-                        m.entry.entry.to_string_lossy().into_owned(),
-                        m.entry.group.clone(),
-                        m.entry.name.clone(),
-                    )
-                })
-                .collect();
-            return Err(WsError::ambiguous(
-                format!(
-                    "ambiguous workspace '{raw}'; specify one of: {}",
-                    options.join(", ")
-                ),
-                candidates,
-            ));
-        }
-    }
-
-    let lex = paths::absolutize_lexical(Path::new(raw), &ctx.cwd);
+    let q = parse_qualified_target(cfg, target)?;
     selection(
         cfg,
-        lex,
-        raw,
-        None,
+        q.entry,
+        Some(q.namespace),
+        Some(q.display_name),
         allow_dangling,
-        has_parent_component(raw),
-        raw,
+        target,
     )
 }
 
@@ -407,7 +368,7 @@ pub fn select_target(
 /// at every call site.
 pub fn resolve_target(
     ctx: &Context,
-    target: Option<&str>,
+    target: &str,
     allow_dangling: bool,
 ) -> WsResult<(Config, SelectedTarget)> {
     let cfg = load_config(ctx)?;
@@ -416,16 +377,21 @@ pub fn resolve_target(
 }
 
 /// Resolve a target all the way to its workspace record.
-pub fn resolve_workspace(ctx: &Context, target: Option<&str>) -> WsResult<Workspace> {
+pub fn resolve_workspace(ctx: &Context, target: &str) -> WsResult<Workspace> {
     let (cfg, sel) = resolve_target(ctx, target, false)?;
-    make_record(
+    let mut rec = make_record(
         ctx,
         &cfg,
         sel.entry.as_path(),
         sel.canonical.as_ref().map(|c| c.as_path()),
         sel.group.clone(),
         true,
-    )
+    )?;
+    // The selection's display name wins over the entry basename:
+    // a direct pin's name is its configured alias, which may differ
+    // from the pinned directory's last component.
+    rec.name = sel.name.clone();
+    Ok(rec)
 }
 
 /// Lua `dirname` semantics (`^(.*)/[^/]+$`): everything before the
@@ -451,54 +417,54 @@ fn leaf_component(path: &str) -> String {
     }
 }
 
-/// Absent-workspace identity resolution: resolve a target to its
-/// canonical path even when the workspace directory itself is already
-/// gone. For an absolute target whose strict resolution fails,
-/// canonicalize the surviving parent prefix (recursively) and
-/// re-append the missing components lexically — `.` stays, `..`
-/// climbs one canonical level. Non-absolute targets keep the strict
-/// error untouched.
+/// Canonical identity of an entry path that may not exist:
+/// canonicalize the longest surviving ancestor and re-append the
+/// missing tail lexically.
+fn absent_entry_identity(entry: &Path) -> Option<PathBuf> {
+    if let Ok(c) = std::fs::canonicalize(entry) {
+        return Some(c);
+    }
+    let s = entry.to_string_lossy();
+    let parent = parent_prefix(&s)?;
+    let prefix = absent_entry_identity(Path::new(if parent.is_empty() { "/" } else { &parent }))?;
+    let leaf = leaf_component(&s);
+    if leaf == "." || leaf == "/" {
+        return Some(prefix);
+    }
+    if leaf == ".." {
+        let up = parent_prefix(&prefix.to_string_lossy());
+        return Some(match up {
+            Some(u) if !u.is_empty() => PathBuf::from(u),
+            _ => PathBuf::from("/"),
+        });
+    }
+    let base = prefix.to_string_lossy().into_owned();
+    let base = match base.strip_suffix('/') {
+        Some(stripped) => stripped.to_string(),
+        None => base,
+    };
+    Some(PathBuf::from(format!("{base}/{leaf}")))
+}
+
+/// Absent-workspace identity resolution: resolve a qualified target
+/// to its canonical path even when the workspace directory itself
+/// is already gone, by canonicalizing the surviving ancestor of the
+/// selected entry and re-appending the missing tail. A target that
+/// does not parse as a qualified spelling keeps the strict error.
 ///
 /// This is deliberately a separate operation from strict target
 /// resolution (not a permissive mode of it): `ws path --lenient`
 /// needs the identity a deleted workspace had, and adapters must
 /// not re-implement it.
-pub fn resolve_absent_workspace_path(ctx: &Context, target: Option<&str>) -> WsResult<PathBuf> {
-    let Some(target) = target else {
-        let (_, sel) = resolve_target(ctx, None, false)?;
-        return Ok(sel.canonical_required()?.into_path());
-    };
-    match resolve_target(ctx, Some(target), false) {
-        Ok((_, sel)) => Ok(sel.canonical_required()?.into_path()),
+pub fn resolve_absent_workspace_path(ctx: &Context, target: &str) -> WsResult<PathBuf> {
+    let cfg = load_config(ctx)?;
+    match select_target(ctx, &cfg, target, false) {
+        Ok(sel) => Ok(sel.canonical_required()?.into_path()),
         Err(strict_err) => {
-            if !target.starts_with('/') || target == "/" {
-                return Err(strict_err);
-            }
-            let missing = target.trim_end_matches('/');
-            let Some(parent) = parent_prefix(missing) else {
-                return Err(strict_err);
-            };
-            let prefix = resolve_absent_workspace_path(
-                ctx,
-                Some(if parent.is_empty() { "/" } else { &parent }),
-            )?;
-            let leaf = leaf_component(missing);
-            if leaf == "." {
-                return Ok(prefix);
-            }
-            if leaf == ".." {
-                let up = parent_prefix(&prefix.to_string_lossy());
-                return Ok(match up {
-                    Some(u) if !u.is_empty() => PathBuf::from(u),
-                    _ => PathBuf::from("/"),
-                });
-            }
-            let base = prefix.to_string_lossy().into_owned();
-            let base = match base.strip_suffix('/') {
-                Some(stripped) => stripped.to_string(),
-                None => base,
-            };
-            Ok(PathBuf::from(format!("{base}/{leaf}")))
+            let q = parse_qualified_target(&cfg, target).map_err(|_| strict_err)?;
+            absent_entry_identity(&q.entry).ok_or_else(|| {
+                WsError::not_found(format!("workspace not found or not a directory: {target}"))
+            })
         }
     }
 }
@@ -519,7 +485,7 @@ pub fn modified_of(dir: &Path) -> Option<crate::types::Timestamp> {
 /// `strict_manifest` turns a malformed `.ws.toml` into `invalid_manifest`;
 /// otherwise the record carries `children: null` plus the diagnostic.
 pub fn make_record(
-    ctx: &Context,
+    _ctx: &Context,
     cfg: &Config,
     entry: &Path,
     canonical: Option<&Path>,
@@ -543,7 +509,7 @@ pub fn make_record(
     let kind = crate::git::detect_kind(&canonical);
     let (children, manifest_error) = match manifest::Snapshot::take(&canonical) {
         Ok(snap) => {
-            let recs = snap.children(ctx)?.into_iter().map(|e| e.child).collect();
+            let recs = snap.children()?.into_iter().map(|e| e.child).collect();
             (Some(recs), None)
         }
         Err(e) => {
@@ -595,7 +561,6 @@ mod tests {
     struct Fixture {
         root: PathBuf,
         ga: PathBuf,
-        case: PathBuf,
         ctx: Context,
     }
 
@@ -640,12 +605,7 @@ mod tests {
             case.clone(),
             [("HOME".to_string(), home.to_string_lossy().into_owned())],
         );
-        Fixture {
-            root,
-            ga,
-            case,
-            ctx,
-        }
+        Fixture { root, ga, ctx }
     }
 
     #[test]
@@ -665,23 +625,31 @@ mod tests {
     #[test]
     fn qualified_empty_name_is_invalid_path() {
         let f = fixture();
-        let err = resolve_target(&f.ctx, Some("ga:"), false).unwrap_err();
+        let err = resolve_target(&f.ctx, "ga:", false).unwrap_err();
         assert_eq!(err.code.as_str(), "invalid_path");
         let _ = std::fs::remove_dir_all(&f.root);
     }
 
     #[test]
-    fn slash_form_is_not_group_qualified() {
+    fn unqualified_spellings_are_invalid() {
         let f = fixture();
-        // Hard switch: `ga/shared` is a literal relative path now, not
-        // a group-qualified target — it must not find the group entry.
-        let err = resolve_target(&f.ctx, Some("ga/shared"), false).unwrap_err();
-        assert_eq!(err.code.as_str(), "not_found");
-        // A literal ./ga/shared under the cwd still resolves as a path.
-        let literal = f.case.join("ga").join("shared");
-        std::fs::create_dir_all(&literal).unwrap();
-        let (_, sel) = resolve_target(&f.ctx, Some("ga/shared"), false).unwrap();
-        assert_eq!(sel.entry, literal);
+        // Bare names, slash forms, relative and absolute paths are
+        // all rejected: `group:name` / `pins:name` is the only
+        // target syntax, which keeps selection cwd-independent.
+        for raw in [
+            "shared",
+            "ga/shared",
+            "./rel",
+            "../rel",
+            "rel",
+            "/abs/path",
+            "~/x",
+            ".",
+            "..",
+        ] {
+            let err = resolve_target(&f.ctx, raw, false).unwrap_err();
+            assert_eq!(err.code.as_str(), "invalid_path", "{raw:?}: {err:?}");
+        }
         let _ = std::fs::remove_dir_all(&f.root);
     }
 
@@ -690,29 +658,19 @@ mod tests {
         let f = fixture();
         let odd = f.ga.join("a:b");
         std::fs::create_dir_all(&odd).unwrap();
-        let (_, sel) = resolve_target(&f.ctx, Some("ga:a:b"), false).unwrap();
+        let (_, sel) = resolve_target(&f.ctx, "ga:a:b", false).unwrap();
         assert_eq!(sel.entry, odd);
         let _ = std::fs::remove_dir_all(&f.root);
     }
 
     #[test]
-    fn unknown_group_head_falls_through_to_literal() {
+    fn unknown_namespace_names_available_namespaces() {
         let f = fixture();
-        let literal = f.case.join("zz:thing");
-        std::fs::create_dir_all(&literal).unwrap();
-        let (_, sel) = resolve_target(&f.ctx, Some("zz:thing"), false).unwrap();
-        assert_eq!(sel.entry, literal);
-        let _ = std::fs::remove_dir_all(&f.root);
-    }
-
-    #[test]
-    fn bare_name_ambiguous_across_groups() {
-        let f = fixture();
-        let err = resolve_target(&f.ctx, Some("shared"), false).unwrap_err();
-        assert_eq!(err.code.as_str(), "ambiguous");
+        let err = resolve_target(&f.ctx, "zz:thing", false).unwrap_err();
+        assert_eq!(err.code.as_str(), "not_found");
         assert!(
-            err.message.contains("ga:shared") && err.message.contains("gb:shared"),
-            "ambiguity must list qualified spellings: {}",
+            err.message.contains("unknown group 'zz'"),
+            "{}",
             err.message
         );
         let _ = std::fs::remove_dir_all(&f.root);
@@ -721,27 +679,86 @@ mod tests {
     #[test]
     fn qualified_group_name_resolves() {
         let f = fixture();
-        let (_, sel) = resolve_target(&f.ctx, Some("ga:shared"), false).unwrap();
+        let (_, sel) = resolve_target(&f.ctx, "ga:shared", false).unwrap();
         assert_eq!(sel.entry, f.ga.join("shared"));
         assert_eq!(sel.group.as_deref(), Some("ga"));
+        assert_eq!(sel.name, "shared");
         let _ = std::fs::remove_dir_all(&f.root);
     }
 
     #[test]
-    fn explicit_and_relative_paths_resolve() {
+    fn nested_qualified_suffix_resolves() {
         let f = fixture();
-        let abs = f.ga.join("shared");
-        let (_, sel) = resolve_target(&f.ctx, Some(abs.to_str().unwrap()), false).unwrap();
-        assert_eq!(sel.entry, abs);
-        let (_, sel) = resolve_target(&f.ctx, Some("./rel"), false).unwrap();
-        assert_eq!(sel.entry, f.case.join("rel"));
+        let deep = f.ga.join("shared").join("sub").join("deep");
+        std::fs::create_dir_all(&deep).unwrap();
+        let (_, sel) = resolve_target(&f.ctx, "ga:shared/sub/deep", false).unwrap();
+        assert_eq!(sel.entry, deep);
+        assert_eq!(sel.name, "deep");
+        assert_eq!(sel.group.as_deref(), Some("ga"));
+        // `..` segments cannot escape the entry.
+        let err = resolve_target(&f.ctx, "ga:shared/../x", false).unwrap_err();
+        assert_eq!(err.code.as_str(), "invalid_path");
+        let _ = std::fs::remove_dir_all(&f.root);
+    }
+
+    #[test]
+    fn qualified_targets_are_pwd_independent() {
+        let f = fixture();
+        let elsewhere = Context::from_env_pairs(
+            f.root.clone(),
+            [(
+                "HOME".to_string(),
+                f.ctx.home().to_string_lossy().into_owned(),
+            )],
+        );
+        let (_, a) = resolve_target(&f.ctx, "ga:shared", false).unwrap();
+        let (_, b) = resolve_target(&elsewhere, "ga:shared", false).unwrap();
+        assert_eq!(a.entry, b.entry);
+        assert_eq!(a.canonical, b.canonical);
+        let _ = std::fs::remove_dir_all(&f.root);
+    }
+
+    #[test]
+    fn pins_namespace_resolves_named_pin_by_alias() {
+        let f = fixture();
+        let sub = f.ga.join("shared").join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let cfg_path = f.ctx.home().join(".config").join("ws").join("config.toml");
+        let body = std::fs::read_to_string(&cfg_path).unwrap();
+        std::fs::write(
+            &cfg_path,
+            format!(
+                "{body}[pins]\nnotes = \"{}\"\n",
+                f.ga.join("shared").display()
+            ),
+        )
+        .unwrap();
+        // The alias name wins over the directory basename.
+        let (_, sel) = resolve_target(&f.ctx, "pins:notes", false).unwrap();
+        assert_eq!(sel.entry, f.ga.join("shared"));
+        assert_eq!(sel.name, "notes");
+        assert_eq!(sel.group.as_deref(), Some("pins"));
+        let (_, sel) = resolve_target(&f.ctx, "pins:notes/sub", false).unwrap();
+        assert_eq!(sel.entry, sub);
+        assert_eq!(sel.name, "sub");
+        let err = resolve_target(&f.ctx, "pins:ghost", false).unwrap_err();
+        assert_eq!(err.code.as_str(), "not_found");
+        let spellings = target_completions(&f.ctx);
+        assert!(
+            spellings.contains(&"pins:notes".to_string()),
+            "{spellings:?}"
+        );
+        assert!(
+            spellings.contains(&"ga:shared".to_string()),
+            "{spellings:?}"
+        );
         let _ = std::fs::remove_dir_all(&f.root);
     }
 
     #[test]
     fn resolve_workspace_builds_record() {
         let f = fixture();
-        let rec = resolve_workspace(&f.ctx, Some("ga:shared")).unwrap();
+        let rec = resolve_workspace(&f.ctx, "ga:shared").unwrap();
         assert_eq!(rec.name, "shared");
         assert_eq!(rec.kind.as_str(), "default");
         let _ = std::fs::remove_dir_all(&f.root);
@@ -752,9 +769,9 @@ mod tests {
     fn dangling_symlink_requires_allow_dangling() {
         let f = fixture();
         std::os::unix::fs::symlink(f.ga.join("absent-target"), f.ga.join("dangling")).unwrap();
-        let (_, sel) = resolve_target(&f.ctx, Some("ga:dangling"), true).unwrap();
+        let (_, sel) = resolve_target(&f.ctx, "ga:dangling", true).unwrap();
         assert!(sel.canonical.is_none());
-        assert!(resolve_target(&f.ctx, Some("ga:dangling"), false).is_err());
+        assert!(resolve_target(&f.ctx, "ga:dangling", false).is_err());
         let _ = std::fs::remove_dir_all(&f.root);
     }
     #[test]
@@ -778,8 +795,8 @@ mod tests {
     }
 
     /// Completions and resolution read the same snapshot, so they agree
-    /// on dangling links: never completed, and bare-name selection only
-    /// finds them when dangling targets are explicitly allowed.
+    /// on dangling links: never completed, and qualified selection
+    /// resolves them only when dangling targets are allowed.
     #[cfg(unix)]
     #[test]
     fn dangling_links_agree_between_completion_and_resolution() {
@@ -797,31 +814,41 @@ mod tests {
         assert!(!target_completions(&f.ctx)
             .iter()
             .any(|x| x.contains("dangling")));
-        assert!(disc.find_by_name("dangling", false).is_empty());
-        assert_eq!(disc.find_by_name("dangling", true).len(), 1);
-        let (_, sel) = resolve_target(&f.ctx, Some("dangling"), true).unwrap();
+        let (_, sel) = resolve_target(&f.ctx, "ga:dangling", true).unwrap();
         assert_eq!(sel.entry, f.ga.join("dangling"));
-        assert!(resolve_target(&f.ctx, Some("dangling"), false).is_err());
+        assert!(resolve_target(&f.ctx, "ga:dangling", false).is_err());
         let _ = std::fs::remove_dir_all(&f.root);
     }
 
     #[test]
-    fn pin_duplicating_group_entry_is_enumerated_once() {
+    fn pin_aliasing_group_entry_keeps_both_spellings() {
         let f = fixture();
         let cfg_path = f.ctx.home().join(".config").join("ws").join("config.toml");
         let body = std::fs::read_to_string(&cfg_path).unwrap();
         std::fs::write(
             &cfg_path,
-            format!("pins = [\"{}\"]\n{body}", f.ga.join("shared").display()),
+            format!(
+                "{body}[pins]\nalias = \"{}\"\n",
+                f.ga.join("shared").display()
+            ),
         )
         .unwrap();
         let disc = Discovery::build(&f.ctx, None).unwrap();
+        let spellings = disc.target_spellings();
+        assert!(
+            spellings.contains(&"ga:shared".to_string()),
+            "{spellings:?}"
+        );
+        assert!(
+            spellings.contains(&"pins:alias".to_string()),
+            "{spellings:?}"
+        );
         let hits = disc
             .entries()
             .iter()
             .filter(|e| e.entry.entry == f.ga.join("shared"))
             .count();
-        assert_eq!(hits, 1);
+        assert_eq!(hits, 2);
         let _ = std::fs::remove_dir_all(&f.root);
     }
     #[test]
@@ -829,29 +856,23 @@ mod tests {
         let f = fixture();
         // Existing targets resolve strictly.
         assert_eq!(
-            resolve_absent_workspace_path(&f.ctx, Some("ga:shared")).unwrap(),
+            resolve_absent_workspace_path(&f.ctx, "ga:shared").unwrap(),
             std::fs::canonicalize(f.ga.join("shared")).unwrap()
         );
         // A missing tail re-appends lexically under the canonical prefix.
-        let missing = format!("{}/shared/nope/deeper", f.ga.display());
         assert_eq!(
-            resolve_absent_workspace_path(&f.ctx, Some(&missing)).unwrap(),
+            resolve_absent_workspace_path(&f.ctx, "ga:shared/nope/deeper").unwrap(),
             f.ga.join("shared").join("nope").join("deeper")
         );
-        // `..` as the missing leaf climbs one level from the resolved
-        // prefix (the semantics the Lua recursion had).
-        let up = format!("{}/shared/nope/deeper/..", f.ga.display());
+        // A wholly missing entry still has an identity under its
+        // (existing) group root.
         assert_eq!(
-            resolve_absent_workspace_path(&f.ctx, Some(&up)).unwrap(),
-            f.ga.join("shared").join("nope")
+            resolve_absent_workspace_path(&f.ctx, "ga:ghost").unwrap(),
+            f.ga.join("ghost")
         );
-        // Non-absolute missing targets keep the strict error.
-        assert!(resolve_absent_workspace_path(&f.ctx, Some("ga:nope")).is_err());
-        // Root resolves to itself.
-        assert_eq!(
-            resolve_absent_workspace_path(&f.ctx, Some("/")).unwrap(),
-            PathBuf::from("/")
-        );
+        // Unqualified spellings keep the strict error.
+        assert!(resolve_absent_workspace_path(&f.ctx, "/abs/path").is_err());
+        assert!(resolve_absent_workspace_path(&f.ctx, "shared").is_err());
         let _ = std::fs::remove_dir_all(&f.root);
     }
 }

@@ -11,7 +11,7 @@ use ws_core::error::{WsError, WsResult};
 use ws_core::requests::{
     ChildAddRequest as ChildAddArgs, ChildRmRequest as ChildRmArgs, CreateRequest as CreateArgs,
     ListRequest as ListArgs, RmRequest as RmArgs, TargetRequest,
-    WorktreeAddRequest as WorktreeAddArgs, WorktreeDest, WorktreeRmRequest as WorktreeRmArgs,
+    WorktreeAddRequest as WorktreeAddArgs, WorktreePlacement, WorktreeRmRequest as WorktreeRmArgs,
 };
 
 /// The merged target request under the per-operation local names the
@@ -162,6 +162,19 @@ impl Fixture {
         dir
     }
 
+    /// Qualified `work:<relative>` spelling for a path under the
+    /// work group root — the only target syntax core accepts.
+    fn q(&self, path: &Path) -> String {
+        let rel = path.strip_prefix(&self.work).unwrap_or_else(|_| {
+            panic!(
+                "test path {} is not under work root {}",
+                path.display(),
+                self.work.display()
+            )
+        });
+        format!("work:{}", rel.to_string_lossy())
+    }
+
     fn manifest_text(&self, parent: &Path) -> String {
         std::fs::read_to_string(parent.join(".ws.toml")).unwrap_or_default()
     }
@@ -227,7 +240,7 @@ fn alias_record_and_unlink_preview_leave_target_alone() {
     let rec = info(
         &fx.ctx,
         &InfoArgs {
-            target: Some("work:editor".into()),
+            target: "work:editor".into(),
         },
     )
     .unwrap();
@@ -281,7 +294,7 @@ fn alias_record_and_unlink_preview_leave_target_alone() {
 }
 
 #[test]
-fn two_aliases_one_row_but_bare_name_is_ambiguous() {
+fn two_aliases_one_row_but_both_qualified_names_resolve() {
     let fx = Fixture::new();
     let src = fx.make_repo("real");
     #[cfg(unix)]
@@ -298,6 +311,7 @@ fn two_aliases_one_row_but_bare_name_is_ambiguous() {
     )
     .unwrap();
     // Both aliases and the real repo resolve to one canonical path: one row.
+    // (Bare names are not targets anymore; qualified names are.)
     let mine: Vec<_> = rows.iter().filter(|r| r.path.contains("real")).collect();
     assert_eq!(mine.len(), 1);
     // Bare name matches two entries -> ambiguous even though same directory.
@@ -306,19 +320,18 @@ fn two_aliases_one_row_but_bare_name_is_ambiguous() {
         let dup = fx.work.join("dup");
         std::os::unix::fs::symlink(&src, dup).unwrap();
         std::os::unix::fs::symlink(&src, fx.work.join("dup2")).unwrap();
-        // rename trick: make bare name 'dup' match two entries in two groups is
-        // covered by origin; here qualified names must resolve distinctly.
+        // Qualified aliases resolve distinctly (same canonical path).
         let a = resolve_path(
             &fx.ctx,
             &PathArgs {
-                target: Some("work:dup".into()),
+                target: "work:dup".into(),
             },
         )
         .unwrap();
         let b = resolve_path(
             &fx.ctx,
             &PathArgs {
-                target: Some("work:dup2".into()),
+                target: "work:dup2".into(),
             },
         )
         .unwrap();
@@ -327,7 +340,7 @@ fn two_aliases_one_row_but_bare_name_is_ambiguous() {
             info(
                 &fx.ctx,
                 &InfoArgs {
-                    target: Some("work:dup".into()),
+                    target: "work:dup".into(),
                 },
             )
             .unwrap()
@@ -512,7 +525,7 @@ fn malformed_manifest_list_keeps_row_info_fails() {
     let e = info(
         &fx.ctx,
         &InfoArgs {
-            target: Some("work:bad".into()),
+            target: "work:bad".into(),
         },
     )
     .unwrap_err();
@@ -521,7 +534,7 @@ fn malformed_manifest_list_keeps_row_info_fails() {
 }
 
 #[test]
-fn child_add_owned_reference_and_readd_updates() {
+fn child_add_contained_and_readd_is_idempotent() {
     let fx = Fixture::new();
     let parent = fx.work.join("task");
     std::fs::create_dir_all(&parent).unwrap();
@@ -529,31 +542,32 @@ fn child_add_owned_reference_and_readd_updates() {
     std::fs::create_dir_all(&inner).unwrap();
     let ext = fx.make_repo("shared");
 
+    // Parent-relative spelling registers a contained child.
     let c = child_add(
         &fx.ctx,
         &ChildAddArgs {
-            target: inner.to_string_lossy().into_owned(),
-            parent: Some(parent.to_string_lossy().into_owned()),
-            owned: true,
+            target: "api".to_string(),
+            parent: fx.q(&parent),
         },
     )
     .unwrap();
-    assert!(c.owned);
     assert_eq!(c.raw_path, "api");
     let text = fx.manifest_text(&parent);
-    assert!(text.contains("[[children]]"), "manifest:\n{text}");
+    assert!(
+        text.contains("[[children]]") && text.contains("path = \"api\""),
+        "manifest:\n{text}"
+    );
 
-    // Re-adding as a reference updates ownership without duplicating.
+    // Re-adding (by qualified spelling this time) does not duplicate.
     let c2 = child_add(
         &fx.ctx,
         &ChildAddArgs {
-            target: inner.to_string_lossy().into_owned(),
-            parent: Some(parent.to_string_lossy().into_owned()),
-            owned: false,
+            target: fx.q(&inner),
+            parent: fx.q(&parent),
         },
     )
     .unwrap();
-    assert!(!c2.owned);
+    assert_eq!(c2.raw_path, "api");
     let text2 = fx.manifest_text(&parent);
     assert_eq!(
         text2.matches("[[children]]").count(),
@@ -561,26 +575,26 @@ fn child_add_owned_reference_and_readd_updates() {
         "manifest:\n{text2}"
     );
 
-    // External reference stores the absolute spelling.
-    let c3 = child_add(
+    // External directories cannot be registered: children are
+    // contained-only, so there is no reference mode to fall back to.
+    let e = child_add(
         &fx.ctx,
         &ChildAddArgs {
-            target: ext.to_string_lossy().into_owned(),
-            parent: Some(parent.to_string_lossy().into_owned()),
-            owned: false,
+            target: fx.q(&ext),
+            parent: fx.q(&parent),
         },
     )
-    .unwrap();
-    assert_eq!(c3.raw_path, ext.to_string_lossy());
+    .unwrap_err();
+    assert_eq!(e.code.as_str(), "invalid_path", "{e:?}");
 
     let rec = info(
         &fx.ctx,
         &InfoArgs {
-            target: Some(parent.to_string_lossy().into_owned()),
+            target: fx.q(&parent),
         },
     )
     .unwrap();
-    assert_eq!(rec.children.unwrap().len(), 2);
+    assert_eq!(rec.children.unwrap().len(), 1);
 }
 
 #[test]
@@ -598,9 +612,8 @@ fn manifest_edits_preserve_unknown_fields() {
     child_add(
         &fx.ctx,
         &ChildAddArgs {
-            target: x.to_string_lossy().into_owned(),
-            parent: Some(parent.to_string_lossy().into_owned()),
-            owned: true,
+            target: "x".to_string(),
+            parent: fx.q(&parent),
         },
     )
     .unwrap();
@@ -608,14 +621,14 @@ fn manifest_edits_preserve_unknown_fields() {
     assert!(text.contains("# keep me"), "comment lost:\n{text}");
     assert!(text.contains("title = \"mine\""), "top-level lost:\n{text}");
     assert!(text.contains("note = \"hello\""), "per-child lost:\n{text}");
-    assert!(text.contains("owned = true"), "owned not set:\n{text}");
+    assert!(text.contains("path = \"x\""), "path lost:\n{text}");
 }
 
 // ---------------------------------------------------------------------------
 // Worktree add
 
 #[test]
-fn worktree_add_parent_registers_owned_and_copies_includes() {
+fn worktree_add_parent_registers_contained_and_copies_includes() {
     let fx = Fixture::new();
     let repo = fx.make_repo("api");
     std::fs::write(repo.join(".worktreeinclude"), ".env\n").unwrap();
@@ -629,9 +642,9 @@ fn worktree_add_parent_registers_owned_and_copies_includes() {
         &fx.ctx,
         &WorktreeAddArgs {
             branch: "feat/search".into(),
-            repo: Some(repo.to_string_lossy().into_owned()),
+            repo: fx.q(&repo),
             base: None,
-            dest: WorktreeDest::Parent(parent.to_string_lossy().into_owned()),
+            placement: WorktreePlacement::Parent(fx.q(&parent)),
         },
     )
     .unwrap();
@@ -647,10 +660,7 @@ fn worktree_add_parent_registers_owned_and_copies_includes() {
     );
     assert_eq!(fx.git(&wt, &["branch", "--show-current"]), "feat/search");
     let text = fx.manifest_text(&parent);
-    assert!(
-        text.contains("path = \"api\"") && text.contains("owned = true"),
-        "manifest:\n{text}"
-    );
+    assert!(text.contains("path = \"api\""), "manifest:\n{text}");
 }
 
 #[test]
@@ -672,9 +682,9 @@ fn worktree_add_new_branch_starts_at_selected_checkout_head() {
         &fx.ctx,
         &WorktreeAddArgs {
             branch: "feat/from-main".into(),
-            repo: Some(repo.to_string_lossy().into_owned()),
+            repo: fx.q(&repo),
             base: None,
-            dest: WorktreeDest::Path(fx.root.join("wt-main").to_string_lossy().into_owned()),
+            placement: WorktreePlacement::Default,
         },
     )
     .unwrap();
@@ -684,7 +694,7 @@ fn worktree_add_new_branch_starts_at_selected_checkout_head() {
     );
 
     // --repo points at a linked worktree on release: new branch from ITS HEAD.
-    let rel_wt = fx.root.join("wt-release-src");
+    let rel_wt = fx.work.join("wt-release-src");
     fx.git(
         &repo,
         &["worktree", "add", "-q", rel_wt.to_str().unwrap(), "release"],
@@ -693,9 +703,9 @@ fn worktree_add_new_branch_starts_at_selected_checkout_head() {
         &fx.ctx,
         &WorktreeAddArgs {
             branch: "feat/from-release".into(),
-            repo: Some(rel_wt.to_string_lossy().into_owned()),
+            repo: fx.q(&rel_wt),
             base: None,
-            dest: WorktreeDest::Path(fx.root.join("wt-rel").to_string_lossy().into_owned()),
+            placement: WorktreePlacement::Default,
         },
     )
     .unwrap();
@@ -708,7 +718,7 @@ fn worktree_add_new_branch_starts_at_selected_checkout_head() {
 // ---------------------------------------------------------------------------
 // Removal
 
-fn make_task_with_owned_worktree(fx: &Fixture) -> (PathBuf, PathBuf, PathBuf) {
+fn make_task_with_contained_worktree(fx: &Fixture) -> (PathBuf, PathBuf, PathBuf) {
     let repo = fx.make_repo("api");
     let parent = fx.work.join("task");
     std::fs::create_dir_all(&parent).unwrap();
@@ -716,9 +726,9 @@ fn make_task_with_owned_worktree(fx: &Fixture) -> (PathBuf, PathBuf, PathBuf) {
         &fx.ctx,
         &WorktreeAddArgs {
             branch: "feat/task".into(),
-            repo: Some(repo.to_string_lossy().into_owned()),
+            repo: fx.q(&repo),
             base: None,
-            dest: WorktreeDest::Parent(parent.to_string_lossy().into_owned()),
+            placement: WorktreePlacement::Parent(fx.q(&parent)),
         },
     )
     .unwrap();
@@ -729,7 +739,7 @@ fn make_task_with_owned_worktree(fx: &Fixture) -> (PathBuf, PathBuf, PathBuf) {
 #[test]
 fn removal_requires_recursive_and_preview_orders_children_first() {
     let fx = Fixture::new();
-    let (repo, parent, wt) = make_task_with_owned_worktree(&fx);
+    let (repo, parent, wt) = make_task_with_contained_worktree(&fx);
     let e = remove_workspace(
         &fx.ctx,
         &RmArgs {
@@ -796,15 +806,15 @@ fn removal_requires_recursive_and_preview_orders_children_first() {
 }
 
 #[test]
-fn removal_retry_replans_replacement_at_owned_path() {
+fn removal_retry_replans_replacement_at_contained_path() {
     let fx = Fixture::new();
-    let (repo, parent, wt) = make_task_with_owned_worktree(&fx);
+    let (repo, parent, wt) = make_task_with_contained_worktree(&fx);
     // Remove only the child worktree via worktree rm, then recreate a plain
-    // directory at the owned path (simulating a recreated replacement).
+    // directory at the contained path (simulating a recreated replacement).
     worktree_remove(
         &fx.ctx,
         &WorktreeRmArgs {
-            target: Some(wt.to_string_lossy().into_owned()),
+            target: fx.q(&wt),
             force: false,
             dry_run: false,
         },
@@ -813,7 +823,7 @@ fn removal_retry_replans_replacement_at_owned_path() {
     std::fs::create_dir_all(&wt).unwrap();
     std::fs::write(wt.join("new.txt"), "replacement\n").unwrap();
     // Fresh recursive removal plans from current disk state: the registered
-    // owned path is removed again, no receipt consulted.
+    // contained path is removed again, no receipt consulted.
     let outcome = remove_workspace(
         &fx.ctx,
         &RmArgs {
@@ -885,42 +895,53 @@ fn removal_unregistered_clone_is_ordinary_content() {
 #[test]
 fn removal_protected_roots_refused() {
     let fx = Fixture::new();
-    for target in ["/", &fx.home.to_string_lossy(), &fx.work.to_string_lossy()] {
+    // Each protected root is registered as a pin so it can be named
+    // by a qualified target; removal as target-or-ancestor of `/`,
+    // home, or a group root is refused regardless of spelling.
+    for (name, path) in [
+        ("fsroot", PathBuf::from("/")),
+        ("homepin", fx.home.clone()),
+        ("workroot", fx.work.clone()),
+        ("rootpin", fx.root.clone()),
+    ] {
+        let cfg_dir = fx.home.join(".config").join("ws");
+        std::fs::write(
+            cfg_dir.join("config.toml"),
+            format!(
+                "[pins]\n{name} = \"{}\"\n[groups]\nwork = \"{}\"\n",
+                path.display(),
+                fx.work.display()
+            ),
+        )
+        .unwrap();
         let e = remove_workspace(
             &fx.ctx,
             &RmArgs {
-                target: Some(target.into()),
+                target: Some(format!("pins:{name}")),
                 recursive: true,
                 force: true,
                 dry_run: false,
             },
         )
         .unwrap_err();
-        assert_eq!(e.code.as_str(), "protected", "target {target}");
+        assert_eq!(
+            e.code.as_str(),
+            "protected",
+            "pin {name} -> {}",
+            path.display()
+        );
     }
-    // cwd or its ancestor: ctx cwd is fx.case; removing fx.root contains it.
-    let e = remove_workspace(
-        &fx.ctx,
-        &RmArgs {
-            target: Some(fx.root.to_string_lossy().into_owned()),
-            recursive: true,
-            force: true,
-            dry_run: false,
-        },
-    )
-    .unwrap_err();
-    assert_eq!(e.code.as_str(), "protected");
 }
 
 #[test]
 fn dirty_worktree_needs_force_and_branch_survives() {
     let fx = Fixture::new();
-    let (repo, _parent, wt) = make_task_with_owned_worktree(&fx);
+    let (repo, _parent, wt) = make_task_with_contained_worktree(&fx);
     std::fs::write(wt.join("file.txt"), "dirty\n").unwrap();
     let e = worktree_remove(
         &fx.ctx,
         &WorktreeRmArgs {
-            target: Some(wt.to_string_lossy().into_owned()),
+            target: fx.q(&wt),
             force: false,
             dry_run: false,
         },
@@ -931,7 +952,7 @@ fn dirty_worktree_needs_force_and_branch_survives() {
     worktree_remove(
         &fx.ctx,
         &WorktreeRmArgs {
-            target: Some(wt.to_string_lossy().into_owned()),
+            target: fx.q(&wt),
             force: true,
             dry_run: false,
         },
@@ -952,7 +973,7 @@ fn main_repo_removal_rules() {
     let e = remove_workspace(
         &fx.ctx,
         &RmArgs {
-            target: Some(repo.to_string_lossy().into_owned()),
+            target: Some(fx.q(&repo)),
             recursive: false,
             force: false,
             dry_run: false,
@@ -976,7 +997,7 @@ fn main_repo_removal_rules() {
     let e = remove_workspace(
         &fx.ctx,
         &RmArgs {
-            target: Some(repo.to_string_lossy().into_owned()),
+            target: Some(fx.q(&repo)),
             recursive: false,
             force: true,
             dry_run: false,
@@ -988,15 +1009,15 @@ fn main_repo_removal_rules() {
 }
 
 #[test]
-fn child_rm_detach_then_delete_owned() {
+fn child_rm_detach_then_delete_contained() {
     let fx = Fixture::new();
-    let (_repo, parent, wt) = make_task_with_owned_worktree(&fx);
+    let (_repo, parent, wt) = make_task_with_contained_worktree(&fx);
     // Plain detach leaves the directory.
     let outcome = child_remove(
         &fx.ctx,
         &ChildRmArgs {
             target: "api".into(),
-            parent: Some(parent.to_string_lossy().into_owned()),
+            parent: fx.q(&parent),
             delete: false,
             force: false,
             dry_run: false,
@@ -1013,13 +1034,12 @@ fn child_rm_detach_then_delete_owned() {
     }
     assert!(wt.exists());
     assert!(!fx.manifest_text(&parent).contains("api"));
-    // Re-register owned, then delete.
+    // Re-register contained, then delete.
     child_add(
         &fx.ctx,
         &ChildAddArgs {
-            target: wt.to_string_lossy().into_owned(),
-            parent: Some(parent.to_string_lossy().into_owned()),
-            owned: true,
+            target: "api".to_string(),
+            parent: fx.q(&parent),
         },
     )
     .unwrap();
@@ -1027,7 +1047,7 @@ fn child_rm_detach_then_delete_owned() {
         &fx.ctx,
         &ChildRmArgs {
             target: "api".into(),
-            parent: Some(parent.to_string_lossy().into_owned()),
+            parent: fx.q(&parent),
             delete: true,
             force: false,
             dry_run: false,
@@ -1050,7 +1070,7 @@ fn child_rm_detach_then_delete_owned() {
 }
 
 #[test]
-fn child_rm_delete_missing_owned_detaches_without_delete() {
+fn child_rm_delete_missing_child_detaches_without_delete() {
     let fx = Fixture::new();
     let parent = fx.work.join("task");
     std::fs::create_dir_all(&parent).unwrap();
@@ -1059,9 +1079,8 @@ fn child_rm_delete_missing_owned_detaches_without_delete() {
     child_add(
         &fx.ctx,
         &ChildAddArgs {
-            target: inner.to_string_lossy().into_owned(),
-            parent: Some(parent.to_string_lossy().into_owned()),
-            owned: true,
+            target: "gone".to_string(),
+            parent: fx.q(&parent),
         },
     )
     .unwrap();
@@ -1070,7 +1089,7 @@ fn child_rm_delete_missing_owned_detaches_without_delete() {
         &fx.ctx,
         &ChildRmArgs {
             target: "gone".into(),
-            parent: Some(parent.to_string_lossy().into_owned()),
+            parent: fx.q(&parent),
             delete: true,
             force: false,
             dry_run: false,
@@ -1095,11 +1114,10 @@ fn symlink_ancestor_refused() {
     let target = holder.join("link");
     // Removing a path *through* the alias is refused...
     std::fs::create_dir_all(repo.join("sub")).unwrap();
-    let through = format!("{}/sub", target.display());
     let e2 = remove_workspace(
         &fx.ctx,
         &RmArgs {
-            target: Some(through),
+            target: Some("work:holder/link/sub".to_string()),
             recursive: false,
             force: false,
             dry_run: false,
@@ -1111,7 +1129,7 @@ fn symlink_ancestor_refused() {
     let outcome = remove_workspace(
         &fx.ctx,
         &RmArgs {
-            target: Some(target.to_string_lossy().into_owned()),
+            target: Some(fx.q(&target)),
             recursive: false,
             force: false,
             dry_run: false,
@@ -1134,7 +1152,7 @@ fn status_plain_dirty_and_git_failure() {
     let rows = workspace_status(
         &fx.ctx,
         &StatusArgs {
-            target: Some(plain.to_string_lossy().into_owned()),
+            target: fx.q(&plain),
         },
     )
     .unwrap();
@@ -1146,7 +1164,7 @@ fn status_plain_dirty_and_git_failure() {
     let rows = workspace_status(
         &fx.ctx,
         &StatusArgs {
-            target: Some(repo.to_string_lossy().into_owned()),
+            target: fx.q(&repo),
         },
     )
     .unwrap();
@@ -1161,7 +1179,7 @@ fn status_plain_dirty_and_git_failure() {
     let rows = workspace_status(
         &fx.ctx,
         &StatusArgs {
-            target: Some(broken.to_string_lossy().into_owned()),
+            target: fx.q(&broken),
         },
     )
     .unwrap();
@@ -1188,13 +1206,13 @@ fn doctor_reports_invalid_config_but_runs() {
 #[test]
 fn info_record_for_child_parent_links() {
     let fx = Fixture::new();
-    let (_repo, parent, _wt) = make_task_with_owned_worktree(&fx);
+    let (_repo, parent, _wt) = make_task_with_contained_worktree(&fx);
     let cfg = ws_core::config::load_config(&fx.ctx).unwrap();
     let rec = make_record(&fx.ctx, &cfg, &parent, None, None, true).unwrap();
     let children = rec.children.expect("children");
     assert_eq!(children.len(), 1);
     assert_eq!(children[0].kind, Kind::Worktree);
-    assert!(children[0].owned);
+    assert_eq!(children[0].raw_path, "api");
     assert!(!children[0].missing);
 }
 
@@ -1211,14 +1229,14 @@ fn worktree_add_hook_failure_cleans_up_branch_and_directory() {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
-    let dest = fx.root.join("api--feat-hook");
+    let dest = fx.work.join("api--feat-hook");
     let e = worktree_add(
         &fx.ctx,
         &WorktreeAddArgs {
             branch: "feat/hook".into(),
-            repo: Some(repo.to_string_lossy().into_owned()),
+            repo: fx.q(&repo),
             base: None,
-            dest: WorktreeDest::Path(dest.to_string_lossy().into_owned()),
+            placement: WorktreePlacement::Default,
         },
     )
     .unwrap_err();
@@ -1247,14 +1265,14 @@ fn worktree_add_attempted_dirty_checkout_is_retained_with_diagnostic() {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
-    let dest = fx.root.join("api--feat-dirty");
+    let dest = fx.work.join("api--feat-dirty");
     let e = worktree_add(
         &fx.ctx,
         &WorktreeAddArgs {
             branch: "feat/dirty".into(),
-            repo: Some(repo.to_string_lossy().into_owned()),
+            repo: fx.q(&repo),
             base: None,
-            dest: WorktreeDest::Path(dest.to_string_lossy().into_owned()),
+            placement: WorktreePlacement::Default,
         },
     )
     .unwrap_err();
@@ -1310,9 +1328,9 @@ fn worktree_add_confirmed_dirty_checkout_is_retained_with_diagnostic() {
         &fx.ctx,
         &WorktreeAddArgs {
             branch: "feat/task".into(),
-            repo: Some(repo.to_string_lossy().into_owned()),
+            repo: fx.q(&repo),
             base: None,
-            dest: WorktreeDest::Parent(parent.to_string_lossy().into_owned()),
+            placement: WorktreePlacement::Parent(fx.q(&parent)),
         },
     )
     .unwrap_err();
@@ -1349,9 +1367,9 @@ fn unsafe_include_symlink_is_skipped() {
         &fx.ctx,
         &WorktreeAddArgs {
             branch: "feat/inc".into(),
-            repo: Some(repo.to_string_lossy().into_owned()),
+            repo: fx.q(&repo),
             base: None,
-            dest: WorktreeDest::Path(fx.root.join("wt-inc").to_string_lossy().into_owned()),
+            placement: WorktreePlacement::Default,
         },
     )
     .unwrap();
@@ -1367,7 +1385,13 @@ fn unsafe_include_symlink_is_skipped() {
 }
 
 #[test]
-fn external_owned_detaches_but_never_deletes() {
+fn legacy_external_child_manifest_is_invalid() {
+    // Pre-containment manifests could store an absolute path with
+    // `owned = true`. The contained-only format cannot represent
+    // that state: parsing rejects it as an invalid manifest, strict
+    // reads surface the diagnostic, and doctor reports it — the fix
+    // is to hand-edit the registration out of `.ws.toml` (or
+    // re-register any genuinely contained children with `ws`).
     let fx = Fixture::new();
     let parent = fx.work.join("task");
     std::fs::create_dir_all(&parent).unwrap();
@@ -1377,58 +1401,40 @@ fn external_owned_detaches_but_never_deletes() {
         format!("[[children]]\npath = \"{}\"\nowned = true\n", ext.display()),
     )
     .unwrap();
-    // Delete is refused: ownership is invalid for an external path.
-    let e = child_remove(
+    let e = info(
         &fx.ctx,
-        &ChildRmArgs {
-            target: "ext".into(),
-            parent: Some(parent.to_string_lossy().into_owned()),
-            delete: true,
-            force: false,
-            dry_run: false,
+        &InfoArgs {
+            target: fx.q(&parent),
         },
     )
     .unwrap_err();
-    assert_eq!(e.code.as_str(), "ownership");
-    assert!(ext.exists());
-    // --force does not bypass invalid ownership either.
+    assert_eq!(e.code.as_str(), "invalid_manifest", "{e:?}");
     let e = child_remove(
         &fx.ctx,
         &ChildRmArgs {
             target: "ext".into(),
-            parent: Some(parent.to_string_lossy().into_owned()),
+            parent: fx.q(&parent),
             delete: true,
             force: true,
             dry_run: false,
         },
     )
     .unwrap_err();
-    assert_eq!(e.code.as_str(), "ownership");
+    assert_eq!(e.code.as_str(), "invalid_manifest", "{e:?}");
     assert!(ext.exists());
-    // Plain detach works without touching the directory.
-    let outcome = child_remove(
-        &fx.ctx,
-        &ChildRmArgs {
-            target: "ext".into(),
-            parent: Some(parent.to_string_lossy().into_owned()),
-            delete: false,
-            force: false,
-            dry_run: false,
-        },
-    )
-    .unwrap();
-    match outcome {
-        ChildRmOutcome::Done(r) => assert!(!r.deleted),
-        _ => panic!("expected done"),
-    }
-    assert!(ext.exists());
-    assert!(!fx.manifest_text(&parent).contains("ext"));
+    let checks = doctor(&fx.ctx);
+    assert!(
+        checks
+            .iter()
+            .any(|c| c.check == "manifest" && !c.ok && c.target.contains(".ws.toml")),
+        "{checks:?}"
+    );
 }
 
 #[test]
 fn child_delete_partial_when_detach_fails_then_retry_detaches() {
     let fx = Fixture::new();
-    let (_repo, parent, wt) = make_task_with_owned_worktree(&fx);
+    let (_repo, parent, wt) = make_task_with_contained_worktree(&fx);
     // Break manifest locking deterministically: state/locks is a file.
     let locks = fx.ctx.state_dir().join("locks");
     let _ = std::fs::remove_dir_all(&locks);
@@ -1438,7 +1444,7 @@ fn child_delete_partial_when_detach_fails_then_retry_detaches() {
         &fx.ctx,
         &ChildRmArgs {
             target: "api".into(),
-            parent: Some(parent.to_string_lossy().into_owned()),
+            parent: fx.q(&parent),
             delete: true,
             force: false,
             dry_run: false,
@@ -1471,7 +1477,7 @@ fn child_delete_partial_when_detach_fails_then_retry_detaches() {
         &fx.ctx,
         &ChildRmArgs {
             target: "api".into(),
-            parent: Some(parent.to_string_lossy().into_owned()),
+            parent: fx.q(&parent),
             delete: true,
             force: false,
             dry_run: false,
@@ -1487,10 +1493,14 @@ fn child_delete_partial_when_detach_fails_then_retry_detaches() {
 
 fn add_pin(fx: &Fixture, pin: &Path) {
     let cfg_dir = fx.home.join(".config").join("ws");
+    let name = pin
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "pin".to_string());
     std::fs::write(
         cfg_dir.join("config.toml"),
         format!(
-            "pins = [\"{}\"]\n[groups]\nwork = \"{}\"\n",
+            "[pins]\n{name} = \"{}\"\n[groups]\nwork = \"{}\"\n",
             pin.display(),
             fx.work.display()
         ),
@@ -1611,11 +1621,11 @@ fn removal_still_consumes_unregistered_nested_clone() {
 }
 
 #[test]
-fn pinned_owned_descendant_is_authorized_but_git_checks_still_apply() {
+fn pinned_contained_descendant_is_authorized_but_git_checks_still_apply() {
     let fx = Fixture::new();
-    let (_repo, parent, wt) = make_task_with_owned_worktree(&fx);
+    let (_repo, parent, wt) = make_task_with_contained_worktree(&fx);
     add_pin(&fx, &wt);
-    // Clean: the pinned owned descendant is an authorized node, so
+    // Clean: the pinned contained descendant is an authorized node, so
     // recursive removal proceeds.
     remove_workspace(
         &fx.ctx,
@@ -1631,9 +1641,9 @@ fn pinned_owned_descendant_is_authorized_but_git_checks_still_apply() {
 }
 
 #[test]
-fn pinned_owned_descendant_dirty_worktree_still_needs_force() {
+fn pinned_contained_descendant_dirty_worktree_still_needs_force() {
     let fx = Fixture::new();
-    let (_repo, parent, wt) = make_task_with_owned_worktree(&fx);
+    let (_repo, parent, wt) = make_task_with_contained_worktree(&fx);
     add_pin(&fx, &wt);
     // Dirty a tracked file: protection authorizes the node, but the
     // ordinary Git cleanliness gate must still refuse.
@@ -1664,9 +1674,8 @@ fn child_delete_refuses_pinned_nested_workspace_in_child_footprint() {
     child_add(
         &fx.ctx,
         &ChildAddArgs {
-            target: inner.to_string_lossy().into_owned(),
-            parent: Some(proj.to_string_lossy().into_owned()),
-            owned: true,
+            target: "inner".to_string(),
+            parent: fx.q(&proj),
         },
     )
     .unwrap();
@@ -1680,7 +1689,7 @@ fn child_delete_refuses_pinned_nested_workspace_in_child_footprint() {
         &fx.ctx,
         &ChildRmArgs {
             target: "inner".into(),
-            parent: Some(proj.to_string_lossy().into_owned()),
+            parent: fx.q(&proj),
             delete: true,
             force: true,
             dry_run: false,
@@ -1706,9 +1715,8 @@ fn status_missing_child_is_marked() {
     child_add(
         &fx.ctx,
         &ChildAddArgs {
-            target: inner.to_string_lossy().into_owned(),
-            parent: Some(parent.to_string_lossy().into_owned()),
-            owned: false,
+            target: "gone".to_string(),
+            parent: fx.q(&parent),
         },
     )
     .unwrap();
@@ -1716,7 +1724,7 @@ fn status_missing_child_is_marked() {
     let rows = workspace_status(
         &fx.ctx,
         &StatusArgs {
-            target: Some(parent.to_string_lossy().into_owned()),
+            target: fx.q(&parent),
         },
     )
     .unwrap();
@@ -1758,7 +1766,7 @@ fn err_code_helper_sanity() {
     let e = info(
         &fx.ctx,
         &InfoArgs {
-            target: Some("work:ghost".into()),
+            target: "work:ghost".into(),
         },
     );
     assert_eq!(err_code(&e), "not_found");

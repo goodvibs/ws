@@ -174,7 +174,6 @@ mod tests {
                 name: "c1".to_string(),
                 path: "/ws1/c1".to_string(),
                 raw_path: "c1".to_string(),
-                owned: true,
                 kind: Kind::Default,
                 missing: false,
             }]),
@@ -302,25 +301,33 @@ mod parity_tests {
         agree(
             "child-add",
             &[s("kid")],
-            &[("parent", s("p1")), ("owned", b(true))],
-            &["child", "add", "kid", "--parent", "p1", "--owned"],
+            &[("parent", s("p1"))],
+            &["child", "add", "kid", "--parent", "p1"],
         );
         agree(
             "child-rm",
             &[s("kid")],
-            &[("force", b(true)), ("dry-run", b(true))],
-            &["child", "rm", "kid", "--force", "--dry-run"],
+            &[
+                ("parent", s("p1")),
+                ("force", b(true)),
+                ("dry-run", b(true)),
+            ],
+            &[
+                "child",
+                "rm",
+                "kid",
+                "--parent",
+                "p1",
+                "--force",
+                "--dry-run",
+            ],
         );
         agree(
             "worktree-add",
             &[s("feat")],
+            &[("repo", s("r1")), ("base", s("main")), ("parent", s("p1"))],
             &[
-                ("repo", s("r1")),
-                ("base", s("main")),
-                ("dest", s("/tmp/wt")),
-            ],
-            &[
-                "worktree", "add", "feat", "--repo", "r1", "--base", "main", "--dest", "/tmp/wt",
+                "worktree", "add", "feat", "--repo", "r1", "--base", "main", "--parent", "p1",
             ],
         );
         agree(
@@ -335,7 +342,7 @@ mod parity_tests {
             &[("recursive", b(true)), ("dry-run", b(true))],
             &["rm", "ws1", "--recursive", "--dry-run"],
         );
-        agree("status", &[], &[], &["status"]);
+        agree("status", &[s("w1")], &[], &["status", "w1"]);
         agree("doctor", &[], &[], &["doctor"]);
         agree("complete", &[s("targets")], &[], &["complete", "targets"]);
     }
@@ -380,13 +387,9 @@ mod parity_tests {
         // Missing required positional (`create` target).
         let msg = expect_parse_err("create", &[], &[]);
         assert!(msg.contains("GROUP:NAME"), "{msg}");
-        // Mutual-exclusion group: `dest` + `parent` together.
-        let msg = expect_parse_err(
-            "worktree-add",
-            &[s("feat")],
-            &[("dest", s("/d")), ("parent", s("p"))],
-        );
-        assert!(msg.contains("--dest") && msg.contains("--parent"), "{msg}");
+        // `worktree add` requires `--repo` (no cwd default).
+        let msg = expect_parse_err("worktree-add", &[s("feat")], &[]);
+        assert!(msg.contains("--repo"), "{msg}");
         // Extra positionals cannot even be reconstructed.
         let err = reconstruct("info", &[s("a"), s("b")], &[]).unwrap_err();
         assert!(err.contains("too many"), "{err}");

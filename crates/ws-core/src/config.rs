@@ -4,11 +4,19 @@ use crate::paths;
 use std::path::PathBuf;
 use toml_edit::{DocumentMut, Item};
 
+/// The reserved target namespace for named pins (`pins:name`): a
+/// configured group may not use this name, so a qualified target's
+/// namespace is never ambiguous between a group and the pins.
+pub const PINS_NAMESPACE: &str = "pins";
+
 #[derive(Debug, Clone)]
 pub struct Config {
-    /// (name, root) in file order. Roots are absolutized lexically.
+    /// (name, root) in file order. Roots are absolute (`~` expanded).
     pub groups: Vec<(String, PathBuf)>,
-    pub pins: Vec<PathBuf>,
+    /// (name, path) in file order: named pins, addressed as
+    /// `pins:name`. Names are stable aliases — renaming the target
+    /// path in config does not rename the workspace.
+    pub pins: Vec<(String, PathBuf)>,
     pub separator: String,
     pub include_file: String,
 }
@@ -34,6 +42,24 @@ impl Config {
     pub fn group_names(&self) -> Vec<String> {
         self.groups.iter().map(|(n, _)| n.clone()).collect()
     }
+    pub fn pin_path(&self, name: &str) -> Option<PathBuf> {
+        self.pins
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, p)| p.clone())
+    }
+    pub fn pin_names(&self) -> Vec<String> {
+        self.pins.iter().map(|(n, _)| n.clone()).collect()
+    }
+    /// Every namespace a qualified target may start with: the
+    /// configured groups, plus `pins` when any pin is registered.
+    pub fn namespaces(&self) -> Vec<String> {
+        let mut names = self.group_names();
+        if !self.pins.is_empty() {
+            names.push(PINS_NAMESPACE.to_string());
+        }
+        names
+    }
 }
 
 /// Result of inspecting the selected config file. `config` carries the valid
@@ -51,6 +77,7 @@ fn valid_group_name(name: &str) -> bool {
         && !name.contains('\0')
         && name != "."
         && name != ".."
+        && name != PINS_NAMESPACE
         && !name.starts_with('~')
         && !name.contains('/')
         && !name.contains('\\')
@@ -86,8 +113,16 @@ fn valid_include_file(value: &str) -> bool {
     true
 }
 
-fn lexical(ctx: &Context, raw: &str) -> PathBuf {
-    paths::absolutize_lexical(&paths::expand_tilde(raw, ctx.home()), &ctx.cwd)
+/// Config roots and pin paths must be absolute (after `~`
+/// expansion): a relative value would resolve differently depending
+/// on the caller's cwd, and `ws` must behave the same from anywhere.
+fn absolute_path(ctx: &Context, raw: &str) -> Option<PathBuf> {
+    let expanded = paths::expand_tilde(raw, ctx.home());
+    if expanded.is_absolute() {
+        Some(paths::normalize_lexical(&expanded))
+    } else {
+        None
+    }
 }
 
 fn validate(ctx: &Context, doc: &DocumentMut) -> (Config, Vec<String>) {
@@ -105,8 +140,12 @@ fn validate(ctx: &Context, doc: &DocumentMut) -> (Config, Vec<String>) {
                 if !valid_group_name(name) {
                     errors.push(format!("invalid group name: '{name}'"));
                 } else if let Some(root) = root {
-                    let abs = lexical(ctx, &root);
-                    cfg.groups.push((name.to_string(), abs));
+                    match absolute_path(ctx, &root) {
+                        Some(abs) => cfg.groups.push((name.to_string(), abs)),
+                        None => errors.push(format!(
+                            "groups.{name} must be an absolute or ~ directory path"
+                        )),
+                    }
                 } else {
                     errors.push(format!(
                         "groups.{name} must be a nonempty directory path string"
@@ -119,19 +158,40 @@ fn validate(ctx: &Context, doc: &DocumentMut) -> (Config, Vec<String>) {
 
     match doc.get("pins") {
         None => {}
-        Some(Item::Value(toml_edit::Value::Array(arr))) => {
-            for (i, v) in arr.iter().enumerate() {
-                match v.as_str() {
+        Some(Item::Table(pins)) => {
+            for (name, item) in pins.iter() {
+                if !valid_group_name(name) {
+                    errors.push(format!("invalid pin name: '{name}'"));
+                    continue;
+                }
+                match item.as_str() {
                     Some(s) if !s.trim().is_empty() && !s.contains('\0') => {
-                        cfg.pins.push(lexical(ctx, s));
+                        match absolute_path(ctx, s) {
+                            Some(abs) => {
+                                if let Some((existing, _)) =
+                                    cfg.pins.iter().find(|(_, p)| *p == abs)
+                                {
+                                    errors.push(format!(
+                                        "pins.{name} duplicates the path of pins.{existing}"
+                                    ));
+                                } else {
+                                    cfg.pins.push((name.to_string(), abs));
+                                }
+                            }
+                            None => errors.push(format!(
+                                "pins.{name} must be an absolute or ~ directory path"
+                            )),
+                        }
                     }
                     _ => errors.push(format!(
-                        "pins[{i}] must be a nonempty directory path string"
+                        "pins.{name} must be a nonempty directory path string"
                     )),
                 }
             }
         }
-        Some(_) => errors.push("pins must be an array of directory paths".to_string()),
+        Some(_) => errors.push(
+            "pins must be a table of named directory paths (pins.<name> = \"<path>\")".to_string(),
+        ),
     }
 
     match doc.get("worktree") {
@@ -261,7 +321,10 @@ mod tests {
         for good in ["work", "a b", "a.b", ".hidden", "123"] {
             assert!(valid_group_name(good), "{good:?} should be valid");
         }
-        for bad in ["", "  ", ".", "..", "~x", "a/b", "a\\b", "a\0b", "a:b"] {
+        // "pins" is the reserved pin namespace, never a group/pin name.
+        for bad in [
+            "", "  ", ".", "..", "~x", "a/b", "a\\b", "a\0b", "a:b", "pins",
+        ] {
             assert!(!valid_group_name(bad), "{bad:?} should be invalid");
         }
     }
@@ -299,7 +362,9 @@ mod tests {
     #[test]
     fn validate_accepts_well_formed_doc() {
         let (cfg, errors) = validate_str(
-            "pins = [\"~/pin1\", \"/abs/pin2\"]\n\
+            "[pins]\n\
+             pin1 = \"~/pin1\"\n\
+             pin2 = \"/abs/pin2\"\n\
              [groups]\n\
              work = \"~/git\"\n\
              plain = \"/srv/ws\"\n\
@@ -317,7 +382,10 @@ mod tests {
         );
         assert_eq!(
             cfg.pins,
-            vec![PathBuf::from("/home/u/pin1"), PathBuf::from("/abs/pin2")]
+            vec![
+                ("pin1".to_string(), PathBuf::from("/home/u/pin1")),
+                ("pin2".to_string(), PathBuf::from("/abs/pin2")),
+            ]
         );
         assert_eq!(cfg.separator, "--wt--");
         assert_eq!(cfg.include_file, "sub/.env");
@@ -332,12 +400,27 @@ mod tests {
                 "[groups]\nwork = \"\"\n",
                 "groups.work must be a nonempty directory path string",
             ),
-            ("pins = {}\n", "pins must be an array"),
             (
-                "pins = [3]\n",
-                "pins[0] must be a nonempty directory path string",
+                "pins = [\"/x\"]\n",
+                "pins must be a table of named directory paths",
             ),
-            ("pins = [\"/ok\", \"\"]\n", "pins[1] must be a nonempty"),
+            (
+                "[pins]\nnotes = 3\n",
+                "pins.notes must be a nonempty directory path string",
+            ),
+            (
+                "[pins]\nnotes = \"relative/path\"\n",
+                "pins.notes must be an absolute or ~ directory path",
+            ),
+            (
+                "[groups]\nwork = \"relative/path\"\n",
+                "groups.work must be an absolute or ~ directory path",
+            ),
+            ("[groups]\npins = \"/srv\"\n", "invalid group name: 'pins'"),
+            (
+                "[pins]\na = \"/same\"\nb = \"/same\"\n",
+                "pins.b duplicates the path of pins.a",
+            ),
             (
                 "[worktree]\nseparator = \"a/b\"\n",
                 "worktree.separator must be a nonempty string without path separators",
@@ -359,10 +442,11 @@ mod tests {
 
     #[test]
     fn validate_keeps_valid_subset_alongside_errors() {
-        let (cfg, errors) =
-            validate_str("pins = [\"/good\", 3]\n[groups]\nwork = \"/srv\"\nbad = \"\"\n");
+        let (cfg, errors) = validate_str(
+            "[pins]\ngood = \"/good\"\nbad = 3\n[groups]\nwork = \"/srv\"\nbad = \"\"\n",
+        );
         assert_eq!(errors.len(), 2, "{errors:?}");
-        assert_eq!(cfg.pins, vec![PathBuf::from("/good")]);
+        assert_eq!(cfg.pins, vec![("good".to_string(), PathBuf::from("/good"))]);
         assert_eq!(cfg.groups.len(), 1);
         assert_eq!(cfg.groups[0].0, "work");
     }

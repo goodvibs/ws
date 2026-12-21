@@ -137,15 +137,7 @@ pub fn outcome(outcome: &Outcome) -> String {
                 Some(list) => {
                     let lines: Vec<String> = list
                         .iter()
-                        .map(|c| {
-                            format!(
-                                "- {} ({}{}) {}",
-                                c.name,
-                                c.kind,
-                                if c.owned { ", owned" } else { "" },
-                                c.path
-                            )
-                        })
+                        .map(|c| format!("- {} ({}) {}", c.name, c.kind, c.path))
                         .collect();
                     Some(section("children", &items(&lines)))
                 }
@@ -284,7 +276,6 @@ mod tests {
             name: "w".to_string(),
             path: "/gone".to_string(),
             kind: ws_core::types::Kind::Repo,
-            owned: false,
             missing: true,
             branch: None,
             dirty: None,
@@ -292,6 +283,7 @@ mod tests {
             ahead: None,
             behind: None,
             error: None,
+            group: Some("g".to_string()),
         };
         let text = super::outcome(&Outcome::Statuses(vec![row]));
         assert!(text.contains("/gone (missing)"), "{text}");
@@ -332,7 +324,6 @@ mod tests {
                 name: "kid".into(),
                 path: "/tmp/demo/kid".into(),
                 raw_path: "kid".into(),
-                owned: true,
                 kind: ws_core::types::Kind::Default,
                 missing: false,
             }]),
@@ -348,7 +339,7 @@ mod tests {
         let demo = demo_workspace();
         assert_eq!(
             super::outcome(&Outcome::Workspace(demo.clone())),
-            "name    : demo-name\nentry   : /entry/demo\npath    : /tmp/demo\ngroup   : work\nkind    : repo\nmodified: 1970-01-01T00:00:00Z\nchildren:\n  - kid (default, owned) /tmp/demo/kid"
+            "name    : demo-name\nentry   : /entry/demo\npath    : /tmp/demo\ngroup   : work\nkind    : repo\nmodified: 1970-01-01T00:00:00Z\nchildren:\n  - kid (default) /tmp/demo/kid"
         );
         let malformed = Workspace {
             children: None,

@@ -95,8 +95,6 @@ _ws() {
             "worktree add:-r") skip_next=1 ;;
             "worktree add:--base") skip_next=1 ;;
             "worktree add:-b") skip_next=1 ;;
-            "worktree add:--dest") skip_next=1 ;;
-            "worktree add:-d") skip_next=1 ;;
             "worktree add:--parent") skip_next=1 ;;
             "worktree add:-p") skip_next=1 ;;
             esac
@@ -146,7 +144,6 @@ _ws() {
         "child rm:--parent"|"child rm:-p" ) _ws_complete_dynamic targets "$lcur"; return ;;
         "worktree add:--repo"|"worktree add:-r" ) _ws_complete_dynamic targets "$lcur"; return ;;
         "worktree add:--base"|"worktree add:-b" ) return ;;
-        "worktree add:--dest"|"worktree add:-d" ) _ws_reply_file "$cur"; return ;;
         "worktree add:--parent"|"worktree add:-p" ) _ws_complete_dynamic targets "$lcur"; return ;;
     esac
     if [[ $cur == -* ]]; then
@@ -158,9 +155,9 @@ _ws() {
             "info") _ws_reply_words "-h" "--help" "--json" ;;
             "path") _ws_reply_words "-h" "--help" "--pick" "-p" "--lenient" "--json" ;;
             "create") _ws_reply_words "-h" "--help" "--git" "--json" ;;
-            "child add") _ws_reply_words "-h" "--help" "--parent" "-p" "--owned" "--json" ;;
+            "child add") _ws_reply_words "-h" "--help" "--parent" "-p" "--json" ;;
             "child rm") _ws_reply_words "-h" "--help" "--parent" "-p" "--delete" "--force" "-f" "--dry-run" "--json" ;;
-            "worktree add") _ws_reply_words "-h" "--help" "--repo" "-r" "--base" "-b" "--dest" "-d" "--parent" "-p" "--json" ;;
+            "worktree add") _ws_reply_words "-h" "--help" "--repo" "-r" "--base" "-b" "--parent" "-p" "--json" ;;
             "worktree rm") _ws_reply_words "-h" "--help" "--force" "-f" "--dry-run" "--json" ;;
             "rm") _ws_reply_words "-h" "--help" "--recursive" "-r" "--force" "-f" "--dry-run" "--json" ;;
             "status") _ws_reply_words "-h" "--help" "--json" ;;

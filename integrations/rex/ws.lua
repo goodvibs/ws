@@ -196,6 +196,15 @@ local function exec_json(cmd, stdin, opts)
   return decoded
 end
 
+-- The qualified `group:name` / `pins:name` spelling of a listed
+-- workspace row: the only target syntax the `ws` CLI accepts.
+local function qualified_target(entry)
+  if entry.group ~= nil and trim(entry.group) ~= "" and entry.name ~= nil and trim(entry.name) ~= "" then
+    return entry.group .. ":" .. entry.name
+  end
+  return entry.path or entry.name or ""
+end
+
 local function workspace_path(target, opts)
   if trim(target) == "" then
     error("Workspace path is required", 0)
@@ -372,7 +381,8 @@ function M.empty_picker_guidance()
     .. ", for example:\n\n"
     .. "[groups]\n"
     .. 'projects = "~/Projects"\n\n'
-    .. 'pins = ["~/dotfiles"]\n\n'
+    .. "[pins]\n"
+    .. 'dotfiles = "~/dotfiles"\n\n'
     .. "Then run `ws list` to verify."
 end
 
@@ -527,7 +537,7 @@ end
 --   rejected        Rex conclusively refused; no session exists
 --   uncertain       ack lost / malformed reply; a session may exist
 --   selection_failed session exists (ID attached); never re-create blindly
-local function attempt_open(ctx, target, open_opts, setup_opts)
+local function attempt_open(ctx, target, open_opts, setup_opts, resolved_path)
   open_opts = open_opts or {}
   for key in pairs(open_opts) do
     if key ~= "agent" then
@@ -535,13 +545,17 @@ local function attempt_open(ctx, target, open_opts, setup_opts)
     end
   end
   local agent = validate_launch(open_opts.agent, setup_opts)
-  local resolved, path = pcall(workspace_path, target, setup_opts)
-  if not resolved then
-    return nil, { kind = "pre_rpc", path = target, message = tostring(path) }
+  local path = resolved_path
+  if path == nil then
+    local resolved, resolved_value = pcall(workspace_path, target, setup_opts)
+    if not resolved then
+      return nil, { kind = "pre_rpc", path = target, target = target, message = tostring(resolved_value) }
+    end
+    path = resolved_value
   end
   local built, payload = pcall(build_create_payload, { path = path }, agent, setup_opts)
   if not built then
-    return nil, { kind = "pre_rpc", path = path, message = tostring(payload) }
+    return nil, { kind = "pre_rpc", path = path, target = target, message = tostring(payload) }
   end
   local called, created, err = pcall(rex.call, "session.create", payload)
   if not called then
@@ -610,13 +624,22 @@ function M.create_worktree(ctx, repo, branch, base, parent, agent_opts, setup_op
     error("ws worktree add did not return a workspace path", 0)
   end
 
-  local result, failure = attempt_open(ctx, created.path, { agent = agent_opts }, setup_opts)
+  local target = nil
+  local repo_ns = repo:match("^([^:/]+):")
+  if parent ~= nil and trim(parent) ~= "" then
+    target = trim(parent) .. "/" .. basename(created.path)
+  elseif created.group ~= nil and trim(created.group) ~= "" and created.name ~= nil and trim(created.name) ~= "" then
+    target = created.group .. ":" .. created.name
+  elseif repo_ns ~= nil and repo_ns ~= "pins" and created.name ~= nil and trim(created.name) ~= "" then
+    target = repo_ns .. ":" .. created.name
+  end
+  local result, failure = attempt_open(ctx, target, { agent = agent_opts }, setup_opts, created.path)
   if not result then
     local guidance = failure.message .. "\nWorktree was created at: " .. created.path
-    if failure.kind == "pre_rpc" or failure.kind == "rejected" then
+    if (failure.kind == "pre_rpc" or failure.kind == "rejected") and failure.target ~= nil and failure.target ~= "" then
       guidance = guidance
         .. "\nFix the layout/session error and retry with: rex do workspace_session_open path="
-        .. shell_quote(created.path)
+        .. shell_quote(failure.target)
     end
     error(guidance, 0)
   end
@@ -658,8 +681,8 @@ function M.setup(opts)
 
   rex.action {
     name = "workspace_session_open",
-    title = "Open Workspace Session (Path)",
-    description = "Create a new Rex session for the given directory (always creates; duplicates allowed).",
+    title = "Open Workspace Session (Target)",
+    description = "Create a new Rex session for the given workspace target (group:name or pins:name; always creates; duplicates allowed).",
     args = {
       path = "string",
       agent_model = "string?",
@@ -696,7 +719,7 @@ function M.setup(opts)
       local items = {}
       for _, entry in ipairs(entries) do
         table.insert(items, {
-          id = entry.path,
+          id = qualified_target(entry),
           title = entry.name,
           subtitle = tilde_path(entry.path),
           icon = icon_for_kind(entry.kind),
@@ -790,13 +813,14 @@ function M.setup(opts)
       end
 
       local created = run_ws_json(argv, opts)
-      local res, failure = attempt_open(ctx, created.path, nil, opts)
+      local target = group_choice .. ":" .. trim(workspace_name)
+      local res, failure = attempt_open(ctx, target, nil, opts, created.path)
       if not res then
         local guidance = failure.message .. "\nWorkspace directory was created at: " .. created.path
         if failure.kind == "pre_rpc" or failure.kind == "rejected" then
           guidance = guidance
             .. "\nFix the layout/session error and retry with: rex do workspace_session_open path="
-            .. shell_quote(created.path)
+            .. shell_quote(target)
         end
         error(guidance, 0)
       end
@@ -840,7 +864,7 @@ function M.setup(opts)
       local items = {}
       for _, entry in ipairs(repos) do
         table.insert(items, {
-          id = entry.path,
+          id = qualified_target(entry),
           title = entry.name,
           subtitle = tilde_path(entry.path),
           icon = "folder",
@@ -848,21 +872,20 @@ function M.setup(opts)
         })
       end
 
-      local repo_dir, why, detail = rex.ui.pick {
+      local repo_target, why, detail = rex.ui.pick {
         title = "New Worktree: Choose Repository",
         placeholder = "Filter repositories…",
         items = items,
       }
-      if repo_dir == nil then
+      if repo_target == nil then
         if why == "cancelled" then
           return
         end
         error("Repository picker failed (" .. tostring(why) .. (detail and (": " .. detail) or "") .. ")", 0)
       end
 
-      local repo_name = basename(repo_dir)
       local branch, input_why, input_detail = rex.ui.input {
-        title = "New Worktree Branch (" .. repo_name .. ")",
+        title = "New Worktree Branch (" .. repo_target .. ")",
         placeholder = "feat/my-branch",
       }
       if branch == nil then
@@ -875,7 +898,7 @@ function M.setup(opts)
         )
       end
 
-      return M.create_worktree(ctx, repo_dir, branch, nil, nil, nil, opts)
+      return M.create_worktree(ctx, repo_target, branch, nil, nil, nil, opts)
     end,
   }
 

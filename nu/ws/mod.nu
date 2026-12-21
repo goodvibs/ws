@@ -1,5 +1,6 @@
-# Workspace manager for Nushell: discovered groups and pins, `.ws.toml`
-# children, git worktrees, and guarded removal — returned as structured
+# Workspace manager for Nushell: discovered groups and named pins,
+# contained `.ws.toml` children, git worktrees, and guarded removal —
+# returned as structured
 # values by the native plugin for Nushell itself to render.
 #
 # Register the plugin once (`plugin add nu_plugin_ws`); this module is
@@ -30,14 +31,45 @@ def pick-workspace []: nothing -> record {
     $chosen
 }
 
+# Derive the qualified target (`group:name` / `pins:name`) for a
+# record carrying `group` + `name`, verified against the record's
+# canonical `path` so a nested record (leaf name only) never
+# resolves to a same-named direct entry by accident. Returns
+# nothing when no verified spelling exists.
+def qualified-for-record [rec]: nothing -> string {
+    let grp = ($rec.group? | default null)
+    if $grp == null or not ('name' in $rec) {
+        return null
+    }
+    let candidate = $"($grp):($rec.name)"
+    try {
+        if (ws-core-path-value $candidate) == $rec.path {
+            $candidate
+        } else {
+            null
+        }
+    } catch {
+        null
+    }
+}
+
 def normalize-workspace [item]: nothing -> record {
     let t = ($item | describe)
     if ($t | str starts-with 'record') and ('path' in $item) {
         if ('kind' in $item) and ('name' in $item) and ('children' in $item) {
             $item
         } else {
-            let rec = (ws-core-info $item.path)
-            $rec | update name ($item.name? | default $rec.name)
+            let qualified = (qualified-for-record $item)
+            if $qualified != null {
+                let rec = (ws-core-info $qualified)
+                $rec | update name ($item.name? | default $rec.name)
+            } else {
+                # No verified qualified spelling (a child or status
+                # row piped without its parent context): pass the
+                # record through — it still carries name/path/kind
+                # for the closure.
+                $item
+            }
         }
     } else if $t == 'string' {
         ws-core-info $item
@@ -63,13 +95,13 @@ export def list [
 }
 # Inspect a workspace and its children
 export def info [
-    target?: string@complete-targets  # Workspace target (defaults to PWD)
+    target: string@complete-targets  # Workspace target (group:name or pins:name)
 ]: nothing -> record {
     ws-core-info $target
 }
 # Resolve a workspace target to its canonical path (noninteractive surface; the shell composes interactive overrides on it)
 def ws-core-path-value [
-    target?: string@complete-targets  # Workspace target (defaults to PWD)
+    target?: string@complete-targets  # Workspace target (group:name or pins:name)
 ]: nothing -> string {
     ws-core-path $target
 }
@@ -82,17 +114,16 @@ export def create [
 }
 # Attach an existing directory as a child
 export def "child add" [
-    target: string@complete-targets         # Child workspace target
-    --parent (-p): string@complete-targets  # Parent workspace (defaults to PWD)
-    --owned                                 # Mark child as owned by parent workspace
+    target: string@complete-targets         # Child directory inside the parent (path relative to parent, or group:name/pins:name)
+    --parent (-p): string@complete-targets  # Parent workspace (group:name or pins:name)
 ]: nothing -> record {
-    ws-core-child-add $target --parent=$parent --owned=$owned
+    ws-core-child-add $target --parent=$parent
 }
 # Detach (and optionally delete) a child workspace
 export def "child rm" [
-    target: string@complete-targets         # Child path, relative path, or name
-    --parent (-p): string@complete-targets  # Parent workspace (defaults to PWD)
-    --delete                                # Also remove the child directory on disk (owned only)
+    target: string@complete-targets         # Child path relative to the parent (or its name)
+    --parent (-p): string@complete-targets  # Parent workspace (group:name or pins:name)
+    --delete                                # Also remove the child directory on disk
     --force (-f)                            # Force removal of a dirty worktree or git repository
     --dry-run                               # Preview the removal without mutating anything
 ]: nothing -> record {
@@ -101,25 +132,24 @@ export def "child rm" [
 # Create a linked git worktree
 export def "worktree add" [
     branch: string                          # Branch name to check out or create
-    --repo (-r): string@complete-targets    # Source repository (defaults to PWD)
+    --repo (-r): string@complete-targets    # Source repository (group:name or pins:name)
     --base (-b): string                     # Base ref for new branches
-    --dest (-d): path                       # Explicit destination directory
-    --parent (-p): string@complete-targets  # Parent workspace to place worktree inside and register owned
+    --parent (-p): string@complete-targets  # Parent workspace (group:name or pins:name) to place the worktree inside as a contained child
 ]: nothing -> record {
-    ws-core-worktree-add $branch --repo=$repo --base=$base --dest=$dest --parent=$parent
+    ws-core-worktree-add $branch --repo=$repo --base=$base --parent=$parent
 }
 # Remove a linked git worktree (branch kept)
 export def "worktree rm" [
-    target?: string@complete-targets  # Worktree target (defaults to PWD)
-    --force (-f)                      # Remove even with uncommitted changes
-    --dry-run                         # Preview the removal without mutating anything
+    target: string@complete-targets  # Worktree target (group:name or pins:name)
+    --force (-f)                     # Remove even with uncommitted changes
+    --dry-run                        # Preview the removal without mutating anything
 ]: nothing -> record {
     ws-core-worktree-rm $target --force=$force --dry-run=$dry_run
 }
 # Remove a workspace with child and repository guardrails
 export def rm [
     target?: string@complete-targets  # Workspace target (required; name it explicitly)
-    --recursive (-r)                  # Remove owned children before the workspace
+    --recursive (-r)                  # Remove contained children before the workspace
     --force (-f)                      # Force removal of dirty worktrees or git repositories
     --dry-run                         # Preview the removal without mutating anything
 ]: nothing -> record {
@@ -127,7 +157,7 @@ export def rm [
 }
 # Show structured git status for a workspace and children
 export def status [
-    target?: string@complete-targets  # Workspace target (defaults to PWD)
+    target: string@complete-targets  # Workspace target (group:name or pins:name)
 ]: nothing -> list<record> {
     ws-core-status $target
 }
@@ -175,12 +205,12 @@ export def help [...topic: string] {
     help commands ws ...$topic
 }
 
-# Resolve a workspace target to its canonical path (defaults to PWD, or --pick to fuzzy-select).
+# Resolve a workspace target to its canonical path (--pick to fuzzy-select).
 # Interactive override composed on the generated noninteractive surface
 # (`ws-core-path-value` above): --pick is shell-owned, so it lives only
 # here; every other flag/param comes from the generated helper's spec.
 export def path [
-    target?: string@complete-targets  # Path, group:name, or unique workspace name (defaults to PWD)
+    target?: string@complete-targets  # Workspace target (group:name or pins:name)
     --pick (-p)                       # Interactively fuzzy-pick a workspace
 ]: nothing -> string {
     if $pick {
@@ -193,8 +223,11 @@ export def path [
 }
 
 # Change directory into a workspace (or fuzzy-pick when target is omitted).
+# The one command that operates on the shell itself — and, like every
+# other `ws` command, it takes only qualified workspace targets
+# (`group:name` / `pins:name`), never paths relative to PWD.
 def --env ws-cd [
-    target?: string@complete-targets  # Path, group:name, or unique workspace name
+    target?: string@complete-targets  # Workspace target (group:name or pins:name)
 ] {
     let dest = if $target == null {
         pick-workspace | get path
@@ -209,12 +242,15 @@ export alias cd = ws-cd
 # Execute a closure at a workspace, its children, or a piped table of workspaces.
 export def exec [
     action: closure                   # Closure to execute (receives workspace record as $in and arg)
-    target?: string@complete-targets  # Workspace target (defaults to PWD; ignored when piping workspaces)
+    target?: string@complete-targets  # Workspace target (group:name or pins:name; required unless piping workspaces)
     --children (-c)                   # Execute across explicit .ws.toml children
 ] {
     let piped = $in
 
     let parents = if $piped == null {
+        if $target == null {
+            error make {msg: 'exec requires a target (group:name or pins:name) or piped workspaces', code: 'usage'}
+        }
         [ (ws-core-info $target) ]
     } else {
         let items = if ($piped | describe) =~ '^(list|table)' { $piped } else { [$piped] }
@@ -226,11 +262,34 @@ export def exec [
         return (run-in-workspace $parents.0 $action)
     }
     let selected = if $children {
+        # Child records upgrade to full workspace records through
+        # the parent's qualified spelling + the child's stored
+        # relative path (`<parent>/api`); when no verified parent
+        # spelling exists the child record passes through as-is.
+        let parent_targets = if $piped == null {
+            [ $target ]
+        } else {
+            $parents | each {|p| qualified-for-record $p }
+        }
         $parents
-        | each {|p| $p.children }
+        | enumerate
+        | each {|pair|
+            let parent_target = ($parent_targets | get $pair.index)
+            $pair.item.children
+            | where {|child| not $child.missing }
+            | each {|child|
+                if $parent_target == null {
+                    $child
+                } else {
+                    try {
+                        ws-core-info $"($parent_target)/($child.raw_path)"
+                    } catch {
+                        $child
+                    }
+                }
+            }
+        }
         | flatten
-        | where {|child| not $child.missing }
-        | each {|child| normalize-workspace $child }
     } else { $parents }
     $selected | each {|rec| run-in-workspace $rec $action }
 }

@@ -4,7 +4,8 @@
 use crate::config::{inspect_config, load_config};
 use crate::context::Context;
 use crate::discovery::{
-    make_record, resolve_target, resolve_workspace, select_target, split_group_qualified, Discovery,
+    make_record, qualified_namespace_known, resolve_target, resolve_workspace, select_target,
+    split_group_qualified, Discovery,
 };
 use crate::error::{WsError, WsResult};
 use crate::git;
@@ -28,14 +29,16 @@ pub fn list_workspaces(ctx: &Context, args: &ListRequest) -> WsResult<Vec<Worksp
         if !seen.insert(canonical.clone()) {
             continue;
         }
-        rows.push(make_record(
+        let mut rec = make_record(
             ctx,
             disc.cfg(),
             &e.entry.entry,
             Some(canonical.as_path()),
             e.entry.group.clone(),
             false,
-        )?);
+        )?;
+        rec.name = e.entry.name.clone();
+        rows.push(rec);
     }
     if let Some(k) = args.kind {
         rows.retain(|r| r.kind == k);
@@ -50,12 +53,12 @@ pub fn list_workspaces(ctx: &Context, args: &ListRequest) -> WsResult<Vec<Worksp
 }
 
 pub fn info(ctx: &Context, args: &TargetRequest) -> WsResult<Workspace> {
-    resolve_workspace(ctx, args.target.as_deref())
+    resolve_workspace(ctx, &args.target)
 }
 
-/// Canonical path for a target (defaults to the caller cwd).
+/// Canonical path for a required qualified target.
 pub fn resolve_path(ctx: &Context, args: &TargetRequest) -> WsResult<String> {
-    let (_, sel) = resolve_target(ctx, args.target.as_deref(), false)?;
+    let (_, sel) = resolve_target(ctx, &args.target, false)?;
     Ok(sel
         .canonical_required()?
         .as_path()
@@ -69,7 +72,7 @@ pub fn resolve_path(ctx: &Context, args: &TargetRequest) -> WsResult<String> {
 /// tail. A distinct operation from strict [`resolve_path`], selected
 /// explicitly by adapters — never a permissive flag on it.
 pub fn resolve_absent_workspace_identity(ctx: &Context, args: &TargetRequest) -> WsResult<String> {
-    let resolved = crate::discovery::resolve_absent_workspace_path(ctx, args.target.as_deref())?;
+    let resolved = crate::discovery::resolve_absent_workspace_path(ctx, &args.target)?;
     Ok(resolved.to_string_lossy().into_owned())
 }
 
@@ -101,8 +104,13 @@ pub fn create_workspace(ctx: &Context, args: &CreateRequest) -> WsResult<Workspa
             "malformed group:name target (empty group): {clean}"
         )));
     }
+    if group == crate::config::PINS_NAMESPACE {
+        return Err(WsError::invalid_path(format!(
+            "cannot create a pinned workspace ({clean}); pins register existing directories in config ([pins] name = \"path\") — create under a group:name target instead"
+        )));
+    }
     let Some(root) = cfg.group_root(group) else {
-        return Err(WsError::unknown_group(group, cfg.group_names()));
+        return Err(WsError::unknown_group(group, cfg.namespaces()));
     };
     if !paths::is_direct_name(name) {
         return Err(WsError::invalid_path(format!(
@@ -173,14 +181,56 @@ fn cleanup_created_workspace_dir(target: &Path, reserved_id: Option<(u64, u64)>)
     }
 }
 
-/// Register `target` under `parent` (defaults to caller cwd) in `.ws.toml`.
+/// Resolve a `child add` candidate to its entry/canonical/name.
+///
+/// Two spellings, both cwd-free: a qualified target
+/// (`group:name` / `pins:name`, optional nested suffix) that lies
+/// inside the parent, or a path relative to the parent entry
+/// (`api`, `sub/api`). Registration is contained-only, so either
+/// way the entry must sit strictly inside the parent spelling;
+/// `register_child` re-checks that plus canonical containment.
+fn resolve_child_candidate(
+    ctx: &Context,
+    cfg: &crate::config::Config,
+    parent_entry: &Path,
+    target: &str,
+) -> WsResult<(paths::EntryPath, paths::CanonicalPath, String)> {
+    if qualified_namespace_known(cfg, target) {
+        let sel = select_target(ctx, cfg, target, false)?;
+        let canonical = sel.canonical_required()?;
+        return Ok((sel.entry.clone(), canonical, sel.name.clone()));
+    }
+    if !manifest::valid_child_path(target) {
+        return Err(WsError::invalid_path(format!(
+            "child must be a path relative to the parent or a qualified group:name/pins:name inside it: {target}"
+        )));
+    }
+    let entry = paths::normalize_lexical(&parent_entry.join(target));
+    let canonical = paths::canonicalized(&entry).map_err(|_| {
+        WsError::not_found(format!(
+            "child not found inside parent ({}): {target}",
+            parent_entry.display()
+        ))
+    })?;
+    if !canonical.as_path().is_dir() {
+        return Err(WsError::not_found(format!(
+            "child not found inside parent ({}): {target}",
+            parent_entry.display()
+        )));
+    }
+    let name = paths::base_name(&entry)?;
+    Ok((paths::EntryPath::new(entry), canonical, name))
+}
+
+/// Register `target` under `parent` (both required qualified
+/// spellings for the parent; the child is parent-relative or a
+/// qualified spelling inside the parent) in `.ws.toml`.
 pub fn child_add(ctx: &Context, args: &ChildAddRequest) -> WsResult<Child> {
-    let (cfg, parent_sel) = resolve_target(ctx, args.parent.as_deref(), false)?;
+    let (cfg, parent_sel) = resolve_target(ctx, &args.parent, false)?;
     let parent_entry = parent_sel.entry.clone();
     let parent_canonical = parent_sel.canonical_required()?;
-    let child_sel = select_target(ctx, &cfg, Some(args.target.as_str()), false)?;
-    let child_entry = child_sel.entry.clone();
-    let child_canonical = child_sel.canonical_required()?;
+    let (child_entry, child_canonical, child_name) =
+        resolve_child_candidate(ctx, &cfg, parent_sel.entry.as_path(), &args.target)?;
     if parent_canonical == child_canonical {
         return Err(WsError::invalid_path(format!(
             "workspace cannot be a child of itself: {}",
@@ -195,8 +245,7 @@ pub fn child_add(ctx: &Context, args: &ChildAddRequest) -> WsResult<Child> {
         &parent_canonical,
         &child_entry,
         &child_canonical,
-        &child_sel.name,
-        args.owned,
+        &child_name,
     )
 }
 
@@ -204,9 +253,9 @@ pub fn child_add(ctx: &Context, args: &ChildAddRequest) -> WsResult<Child> {
 // status
 
 fn status_row(ctx: &Context, rec: &Workspace, child: Option<&Child>) -> StatusRow {
-    let (name, path, kind, owned, missing) = match child {
-        Some(c) => (c.name.clone(), c.path.clone(), c.kind, c.owned, c.missing),
-        None => (rec.name.clone(), rec.path.clone(), rec.kind, false, false),
+    let (name, path, kind, missing) = match child {
+        Some(c) => (c.name.clone(), c.path.clone(), c.kind, c.missing),
+        None => (rec.name.clone(), rec.path.clone(), rec.kind, false),
     };
     let gs = git::status_info(ctx, Path::new(&path), kind);
     StatusRow {
@@ -218,7 +267,6 @@ fn status_row(ctx: &Context, rec: &Workspace, child: Option<&Child>) -> StatusRo
         name,
         path,
         kind,
-        owned,
         missing,
         branch: gs.branch,
         dirty: gs.dirty,
@@ -226,11 +274,12 @@ fn status_row(ctx: &Context, rec: &Workspace, child: Option<&Child>) -> StatusRo
         ahead: gs.ahead,
         behind: gs.behind,
         error: gs.error,
+        group: rec.group.clone(),
     }
 }
 
 pub fn workspace_status(ctx: &Context, args: &TargetRequest) -> WsResult<Vec<StatusRow>> {
-    let rec = crate::discovery::resolve_workspace(ctx, args.target.as_deref())?;
+    let rec = crate::discovery::resolve_workspace(ctx, &args.target)?;
     let mut rows = vec![status_row(ctx, &rec, None)];
     if let Some(children) = &rec.children {
         for c in children {
@@ -289,7 +338,7 @@ fn workspace_checks(roots: Vec<PathBuf>, has_git: bool, ctx: &Context) -> Vec<Ch
                 continue;
             }
         };
-        let children = match snapshot.children(ctx) {
+        let children = match snapshot.children() {
             Ok(c) => c,
             Err(e) => {
                 checks.push(check(
@@ -306,15 +355,13 @@ fn workspace_checks(roots: Vec<PathBuf>, has_git: bool, ctx: &Context) -> Vec<Ch
         for c in &children {
             let child = &c.child;
             let edge_label = format!("{} -> {}", canonical.display(), child.raw_path);
-            if child.owned {
-                // Doctor canonicalized `canonical` itself above, so it
-                // is honestly both the entry spelling and the canonical
-                // observation here.
-                let entry = paths::EntryPath::new(canonical.clone());
-                let canon = paths::CanonicalPath::new(canonical.clone());
-                if let Err(e) = manifest::assert_owned(ctx.home(), &entry, &canon, child) {
-                    checks.push(check("ownership", edge_label.clone(), false, e.message));
-                }
+            // Doctor canonicalized `canonical` itself above, so it
+            // is honestly both the entry spelling and the canonical
+            // observation here.
+            let entry = paths::EntryPath::new(canonical.clone());
+            let canon = paths::CanonicalPath::new(canonical.clone());
+            if let Err(e) = manifest::assert_contained(&entry, &canon, child) {
+                checks.push(check("ownership", edge_label.clone(), false, e.message));
             }
             if child.missing {
                 checks.push(check(
@@ -383,7 +430,7 @@ pub fn doctor(ctx: &Context) -> WsResult<Vec<Check>> {
         }
         checks.push(check("group", target, true, "directory exists".to_string()));
     }
-    for pin in &cfg.pins {
+    for (_pin_name, pin) in &cfg.pins {
         let resolved = disc
             .as_ref()
             .and_then(|d| d.lookup(pin))
@@ -407,7 +454,7 @@ pub fn doctor(ctx: &Context) -> WsResult<Vec<Check>> {
     let mut roots: Vec<PathBuf> = Vec::new();
     if let Some(disc) = &disc {
         for e in disc.entries() {
-            let is_pin = cfg.pins.iter().any(|p| p == &e.entry.entry);
+            let is_pin = cfg.pins.iter().any(|(_, p)| p == &e.entry.entry);
             if is_pin && !e.is_dir() {
                 continue;
             }
