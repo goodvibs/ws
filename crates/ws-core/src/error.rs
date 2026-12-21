@@ -294,12 +294,14 @@ impl WsError {
     /// Unknown configured group, with the available names attached as
     /// `details.available` for adapters to render.
     pub fn unknown_group(name: &str, available: Vec<String>) -> Self {
+        let available_note = if available.is_empty() {
+            "no groups configured".to_string()
+        } else {
+            format!("available: {}", available.join(", "))
+        };
         Self::with_details(
             ErrorCode::NotFound,
-            format!(
-                "unknown group '{name}' (available: {})",
-                available.join(", ")
-            ),
+            format!("unknown group '{name}' ({available_note})"),
             Details::UnknownGroup(UnknownGroupDetails { available }),
         )
     }

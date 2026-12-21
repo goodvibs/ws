@@ -46,7 +46,7 @@ def main [] {
         assert equal ($checks | columns) [check target ok message]
 
         # create + discovery + typed records (native datetime)
-        let task = (ws create task --group g)
+        let task = (ws create g:task)
         assert equal $task.name task
         assert equal $task.group g
         assert equal ($task.modified | describe) datetime

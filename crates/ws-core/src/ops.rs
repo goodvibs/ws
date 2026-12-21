@@ -3,7 +3,9 @@
 
 use crate::config::{inspect_config, load_config};
 use crate::context::Context;
-use crate::discovery::{make_record, resolve_target, resolve_workspace, select_target, Discovery};
+use crate::discovery::{
+    make_record, resolve_target, resolve_workspace, select_target, split_group_qualified, Discovery,
+};
 use crate::error::{WsError, WsResult};
 use crate::git;
 use crate::manifest;
@@ -73,27 +75,41 @@ pub fn resolve_absent_workspace_identity(ctx: &Context, args: &TargetRequest) ->
 
 pub fn create_workspace(ctx: &Context, args: &CreateRequest) -> WsResult<Workspace> {
     let cfg = load_config(ctx)?;
-    let name_or_path = args.name_or_path.as_str();
-    let group = args.group.as_deref();
-    let clean = name_or_path.trim();
+    let clean = args.target.trim();
     if clean.is_empty() {
         return Err(WsError::invalid_path(
-            "workspace name or path cannot be empty",
+            "workspace target cannot be empty; expected group:name",
         ));
     }
-    let target: PathBuf = if let Some(g) = group {
-        let Some(root) = cfg.group_root(g) else {
-            return Err(WsError::unknown_group(g, cfg.group_names()));
-        };
-        if !paths::is_direct_name(clean) {
-            return Err(WsError::invalid_path(format!(
-                "workspace name with --group must be a simple directory name: {clean}"
-            )));
-        }
-        root.join(clean)
-    } else {
-        paths::absolutize_lexical(&paths::expand_tilde(clean, ctx.home()), &ctx.cwd)
+    // Creation is group-qualified only: a workspace outside a configured
+    // group would be undiscoverable (discovery enumerates group entries
+    // and pins, and create never registers a pin), so bare names and
+    // paths are rejected rather than treated as literal directories.
+    let Some((group, name)) = split_group_qualified(clean) else {
+        let available = cfg.group_names();
+        return Err(WsError::invalid_path(if available.is_empty() {
+            format!("create requires a group:name target; no groups are configured: {clean}")
+        } else {
+            format!(
+                "create requires a group:name target (configured groups: {}): {clean}",
+                available.join(", ")
+            )
+        }));
     };
+    if group.is_empty() {
+        return Err(WsError::invalid_path(format!(
+            "malformed group:name target (empty group): {clean}"
+        )));
+    }
+    let Some(root) = cfg.group_root(group) else {
+        return Err(WsError::unknown_group(group, cfg.group_names()));
+    };
+    if !paths::is_direct_name(name) {
+        return Err(WsError::invalid_path(format!(
+            "workspace name in group:name must be a simple directory name: {clean}"
+        )));
+    }
+    let target: PathBuf = root.join(name);
     // Acquire the writer lock BEFORE observing existence: the lock
     // serializes cooperating writers, making check-then-create atomic
     // against them. (Probing first and then create_dir_all afterwards

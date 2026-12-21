@@ -706,6 +706,49 @@ check(
   "bare fallback PATH is deduplicated with no prepend"
 )
 
+-- 15. create session: groups come from `ws complete groups` (not from
+--     existing entries), and creation argv is the qualified group:name.
+reset()
+M.setup(OPTS)
+state.ws_queue = {
+  { stdout = "personal\nwork\n" },
+  {
+    stdout = '{"name":"my-idea","path":"/personal/my-idea","kind":"default","group":"personal","children":[]}',
+  },
+  { stdout = "/personal/my-idea\n" },
+}
+state.pick_queue = { "personal", "my-idea", "git" }
+local create_action = state.actions.workspace_session_create
+check(create_action ~= nil, "create action registered by setup")
+local create_result = create_action.run(nil)
+check(create_result.session_id == "s-auto-1", "create session opens after creation")
+check(
+  argv_eq(state.ws_calls[1], { "/fake/ws", "complete", "groups" }),
+  "create session lists configured groups via complete groups"
+)
+check(
+  argv_eq(state.ws_calls[2], { "/fake/ws", "create", "personal:my-idea", "--git", "--json" }),
+  "create session argv is group:name with git flag"
+)
+local group_picker_items = state.pick_history[1]
+check(
+  group_picker_items ~= nil
+    and #group_picker_items == 2
+    and group_picker_items[1].id == "personal"
+    and group_picker_items[2].id == "work",
+  "create session group picker offers configured groups only"
+)
+
+reset()
+M.setup(OPTS)
+state.ws_queue = { { stdout = "" } }
+local no_groups_ok, no_groups_err = pcall(state.actions.workspace_session_create.run, nil)
+check(
+  not no_groups_ok and contains(no_groups_err, "No ws groups configured"),
+  "create session with no configured groups fails with guidance"
+)
+check(rpc_count("session.create") == 0, "no-groups create session creates nothing")
+
 if failures > 0 then
   print(failures .. " check(s) failed")
   os.exit(1)

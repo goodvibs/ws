@@ -714,7 +714,7 @@ _ws() {
     // --flag=value form: when '=' is not a wordbreak, cur is the
     // whole `--flag=partial` word, but Readline replaces only the
     // after-= segment — so return bare values, never prefixed ones
-    // (prefixed candidates double the flag: --group=--group=…).
+    // (prefixed candidates double the flag: --kind=--kind=…).
     out.push_str("    case \"$cmd:$lcur\" in\n");
     for leaf in &leaves {
         for flag in &leaf.flags {
@@ -770,8 +770,8 @@ _ws() {
     for leaf in &leaves {
         let mut words = vec!["\"-h\"".to_string(), "\"--help\"".to_string()];
         for flag in &leaf.flags {
-            // No trailing '=' on takes-value flags: bare `--group`
-            // completes to `--group `, and the value completes via
+            // No trailing '=' on takes-value flags: bare `--kind`
+            // completes to `--kind `, and the value completes via
             // the previous-word case (an inserted '=' would gain a
             // stray space and confuse '=' wordbreak handling).
             if let Some(long) = &flag.long {
@@ -1321,13 +1321,13 @@ mod tests {
         );
         // Advisor regression cases: bash Readline inserts after `=`, so the
         // eq-form branch must emit bare values (prefixed candidates doubled
-        // into `--group=--group=personal`), and fish conditions must pin the
+        // into `--kind=--kind=repo`), and fish conditions must pin the
         // exact command path instead of matching tokens anywhere (which
         // offered top-level `rm` flags at `ws child rm --`).
         let bash = bash_completions(&tree);
         let fish = fish_completions(&tree);
         assert!(
-            bash.contains("_ws_complete_dynamic groups \"${lcur#*=}\""),
+            bash.contains("_ws_complete_dynamic kinds \"${lcur#*=}\""),
             "bash eq-form must complete bare values:\n{bash}"
         );
         // ':' is a wordbreak: qualified targets arrive as fragments, so

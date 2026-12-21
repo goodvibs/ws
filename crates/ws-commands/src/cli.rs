@@ -113,7 +113,7 @@ pub const NU_OVERLAYS: NuOverlayData = NuOverlayData {
         ("list", "kind", "kinds"),
         ("info", "target", "targets"),
         ("path", "target", "targets"),
-        ("create", "group", "groups"),
+        ("create", "target", "groups"),
         ("child add", "target", "targets"),
         ("child add", "parent", "targets"),
         ("child rm", "target", "targets"),

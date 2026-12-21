@@ -72,10 +72,8 @@ pub struct PathArgs {
 
 #[derive(Debug, Clone, PartialEq, clap::Args)]
 pub struct CreateArgs {
-    #[arg(help = "Directory name (with --group) or path")]
-    pub name_or_path: String,
-    #[arg(long, short = 'g', help = "Create inside a configured group")]
-    pub group: Option<String>,
+    #[arg(value_name = "GROUP:NAME", help = "New workspace as group:name")]
+    pub target: String,
     #[arg(long, help = "Initialize a git repository")]
     pub git: bool,
 }

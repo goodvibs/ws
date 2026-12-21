@@ -340,45 +340,47 @@ fn two_aliases_one_row_but_bare_name_is_ambiguous() {
 #[test]
 fn create_duplicate_and_bad_group_name_fail() {
     let fx = Fixture::new();
-    create_workspace(
-        &fx.ctx,
-        &CreateArgs {
-            name_or_path: "proj".into(),
-            group: Some("work".into()),
-            git: false,
-        },
-    )
-    .unwrap();
-    let e = create_workspace(
-        &fx.ctx,
-        &CreateArgs {
-            name_or_path: "proj".into(),
-            group: Some("work".into()),
-            git: false,
-        },
-    )
-    .unwrap_err();
+    let mk = |target: &str| CreateArgs {
+        target: target.into(),
+        git: false,
+    };
+    create_workspace(&fx.ctx, &mk("work:proj")).unwrap();
+    let e = create_workspace(&fx.ctx, &mk("work:proj")).unwrap_err();
     assert_eq!(e.code.as_str(), "already_exists");
-    let e = create_workspace(
-        &fx.ctx,
-        &CreateArgs {
-            name_or_path: "a/b".into(),
-            group: Some("work".into()),
-            git: false,
-        },
-    )
-    .unwrap_err();
+    let e = create_workspace(&fx.ctx, &mk("work:a/b")).unwrap_err();
     assert_eq!(e.code.as_str(), "invalid_path");
-    let e = create_workspace(
-        &fx.ctx,
-        &CreateArgs {
-            name_or_path: "x".into(),
-            group: Some("nope".into()),
-            git: false,
-        },
-    )
-    .unwrap_err();
+    let e = create_workspace(&fx.ctx, &mk("nope:x")).unwrap_err();
     assert_eq!(e.code.as_str(), "not_found");
+}
+
+#[test]
+fn create_requires_group_qualified_target() {
+    let fx = Fixture::new();
+    let mk = |target: &str| CreateArgs {
+        target: target.into(),
+        git: false,
+    };
+    // Bare names, explicit paths, and malformed qualified spellings are
+    // refused: create never falls back to literal-path/mkdir semantics.
+    for target in [
+        "proj",
+        "/tmp/proj",
+        "~/proj",
+        "./proj",
+        "a/b",
+        ":proj",
+        "work:",
+        "",
+    ] {
+        let e = create_workspace(&fx.ctx, &mk(target)).unwrap_err();
+        assert_eq!(e.code.as_str(), "invalid_path", "target: {target:?}");
+    }
+    assert!(!fx.home.join("proj").exists());
+    // A second colon belongs to the entry name (split at the first
+    // separator, mirroring target resolution).
+    let rec = create_workspace(&fx.ctx, &mk("work:a:b")).unwrap();
+    assert_eq!(rec.name, "a:b");
+    assert!(fx.work.join("a:b").is_dir());
 }
 
 #[test]
@@ -387,8 +389,7 @@ fn concurrent_creates_of_the_same_target_exactly_one_wins() {
     let ctx_a = fx.ctx.clone();
     let ctx_b = fx.ctx.clone();
     let mk = || CreateArgs {
-        name_or_path: "race".into(),
-        group: Some("work".into()),
+        target: "work:race".into(),
         git: false,
     };
     let results: Vec<WsResult<Workspace>> = std::thread::scope(|s| {
@@ -452,8 +453,7 @@ fn failed_git_init_keeps_foreign_contents_and_cleans_own_remnants() {
     let e = create_workspace(
         &ctx,
         &CreateArgs {
-            name_or_path: "boom".into(),
-            group: Some("work".into()),
+            target: "work:boom".into(),
             git: true,
         },
     )
@@ -473,8 +473,7 @@ fn failed_git_init_keeps_foreign_contents_and_cleans_own_remnants() {
     assert!(create_workspace(
         &ctx,
         &CreateArgs {
-            name_or_path: "boom".into(),
-            group: Some("work".into()),
+            target: "work:boom".into(),
             git: true,
         },
     )

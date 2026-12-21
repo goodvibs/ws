@@ -87,8 +87,6 @@ _ws() {
             case "$cmd:$w" in
             "list:--kind") skip_next=1 ;;
             "list:-k") skip_next=1 ;;
-            "create:--group") skip_next=1 ;;
-            "create:-g") skip_next=1 ;;
             "child add:--parent") skip_next=1 ;;
             "child add:-p") skip_next=1 ;;
             "child rm:--parent") skip_next=1 ;;
@@ -132,7 +130,6 @@ _ws() {
     COMPREPLY=()
     case "$cmd:$lcur" in
         "list:--kind="*) _ws_complete_dynamic kinds "${lcur#*=}"; return ;;
-        "create:--group="*) _ws_complete_dynamic groups "${lcur#*=}"; return ;;
         "child add:--parent="*) _ws_complete_dynamic targets "${lcur#*=}"; return ;;
         "child rm:--parent="*) _ws_complete_dynamic targets "${lcur#*=}"; return ;;
         "worktree add:--repo="*) _ws_complete_dynamic targets "${lcur#*=}"; return ;;
@@ -145,7 +142,6 @@ _ws() {
     eff_prev="${eff_prev%=}"
     case "$cmd:$eff_prev" in
         "list:--kind"|"list:-k" ) _ws_complete_dynamic kinds "$lcur"; return ;;
-        "create:--group"|"create:-g" ) _ws_complete_dynamic groups "$lcur"; return ;;
         "child add:--parent"|"child add:-p" ) _ws_complete_dynamic targets "$lcur"; return ;;
         "child rm:--parent"|"child rm:-p" ) _ws_complete_dynamic targets "$lcur"; return ;;
         "worktree add:--repo"|"worktree add:-r" ) _ws_complete_dynamic targets "$lcur"; return ;;
@@ -161,7 +157,7 @@ _ws() {
             "list") _ws_reply_words "-h" "--help" "--kind" "-k" "--json" ;;
             "info") _ws_reply_words "-h" "--help" "--json" ;;
             "path") _ws_reply_words "-h" "--help" "--pick" "-p" "--lenient" "--json" ;;
-            "create") _ws_reply_words "-h" "--help" "--group" "-g" "--git" "--json" ;;
+            "create") _ws_reply_words "-h" "--help" "--git" "--json" ;;
             "child add") _ws_reply_words "-h" "--help" "--parent" "-p" "--owned" "--json" ;;
             "child rm") _ws_reply_words "-h" "--help" "--parent" "-p" "--delete" "--force" "-f" "--dry-run" "--json" ;;
             "worktree add") _ws_reply_words "-h" "--help" "--repo" "-r" "--base" "-b" "--dest" "-d" "--parent" "-p" "--json" ;;
@@ -186,7 +182,7 @@ _ws() {
             if [[ $pos == 0 ]]; then _ws_complete_dynamic targets "$lcur"; fi
             ;;
         "create")
-            if [[ $pos == 0 ]]; then _ws_reply_file "$cur"; fi
+            if [[ $pos == 0 ]]; then _ws_complete_dynamic groups "$lcur"; fi
             ;;
         "child add")
             if [[ $pos == 0 ]]; then _ws_complete_dynamic targets "$lcur"; fi

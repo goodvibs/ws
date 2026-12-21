@@ -295,9 +295,9 @@ mod parity_tests {
         agree("path", &[], &[], &["path"]);
         agree(
             "create",
-            &[s("new-ws")],
-            &[("group", s("work")), ("git", b(true))],
-            &["create", "new-ws", "--group", "work", "--git"],
+            &[s("work:new-ws")],
+            &[("git", b(true))],
+            &["create", "work:new-ws", "--git"],
         );
         agree(
             "child-add",
@@ -349,9 +349,9 @@ mod parity_tests {
         agree("list", &[nothing()], &[("kind", nothing())], &["list"]);
         agree(
             "create",
-            &[s("new-ws")],
-            &[("group", nothing()), ("git", b(false))],
-            &["create", "new-ws"],
+            &[s("work:new-ws")],
+            &[("git", b(false))],
+            &["create", "work:new-ws"],
         );
         agree(
             "rm",
@@ -377,9 +377,9 @@ mod parity_tests {
         assert!(msg.contains("invalid kind 'bogus'"), "{msg}");
         let msg = expect_parse_err("complete", &[s("bogus")], &[]);
         assert!(msg.contains("bogus"), "{msg}");
-        // Missing required positional (`create` name).
+        // Missing required positional (`create` target).
         let msg = expect_parse_err("create", &[], &[]);
-        assert!(msg.contains("NAME_OR_PATH"), "{msg}");
+        assert!(msg.contains("GROUP:NAME"), "{msg}");
         // Mutual-exclusion group: `dest` + `parent` together.
         let msg = expect_parse_err(
             "worktree-add",

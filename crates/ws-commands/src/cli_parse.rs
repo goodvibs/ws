@@ -166,8 +166,7 @@ pub fn execute(ctx: &Context, cmd: Cmd) -> WsResult<Outcome> {
         Cmd::Create(args) => Ok(Outcome::Workspace(ws_core::ops::create_workspace(
             ctx,
             &CreateRequest {
-                name_or_path: args.name_or_path,
-                group: args.group,
+                target: args.target,
                 git: args.git,
             },
         )?)),

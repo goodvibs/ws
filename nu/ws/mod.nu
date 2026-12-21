@@ -75,11 +75,10 @@ def ws-core-path-value [
 }
 # Create a new workspace directory
 export def create [
-    name_or_path: string                  # Directory name (with --group) or path
-    --group (-g): string@complete-groups  # Create inside a configured group
-    --git                                 # Initialize a git repository
+    target: string@complete-groups  # New workspace as group:name
+    --git                           # Initialize a git repository
 ]: nothing -> record {
-    ws-core-create $name_or_path --group=$group --git=$git
+    ws-core-create $target --git=$git
 }
 # Attach an existing directory as a child
 export def "child add" [

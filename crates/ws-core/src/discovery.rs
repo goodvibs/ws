@@ -574,7 +574,8 @@ pub fn target_completions(ctx: &Context) -> Vec<String> {
     }
 }
 
-/// Configured group names, sorted (completion source for `--group`).
+/// Configured group names, sorted (completion source for the `list`
+/// group filter and the `create` group:name prefix).
 pub fn group_completions(ctx: &Context) -> Vec<String> {
     let Ok(cfg) = crate::config::load_config(ctx) else {
         return Vec::new();

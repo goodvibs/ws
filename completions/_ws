@@ -34,8 +34,6 @@ _ws() {
             case "$cmd:$w" in
             "list:--kind") skip_next=1 ;;
             "list:-k") skip_next=1 ;;
-            "create:--group") skip_next=1 ;;
-            "create:-g") skip_next=1 ;;
             "child add:--parent") skip_next=1 ;;
             "child add:-p") skip_next=1 ;;
             "child rm:--parent") skip_next=1 ;;
@@ -72,7 +70,6 @@ _ws() {
     done
     case "$cmd:$curword" in
         "list:--kind="*) _ws_dynamic_eq --kind kinds; return ;;
-        "create:--group="*) _ws_dynamic_eq --group groups; return ;;
         "child add:--parent="*) _ws_dynamic_eq --parent targets; return ;;
         "child rm:--parent="*) _ws_dynamic_eq --parent targets; return ;;
         "worktree add:--repo="*) _ws_dynamic_eq --repo targets; return ;;
@@ -80,7 +77,6 @@ _ws() {
     esac
     case "$cmd:$prevword" in
         "list:--kind"|"list:-k" ) _ws_dynamic kinds ;;
-        "create:--group"|"create:-g" ) _ws_dynamic groups ;;
         "child add:--parent"|"child add:-p" ) _ws_dynamic targets ;;
         "child rm:--parent"|"child rm:-p" ) _ws_dynamic targets ;;
         "worktree add:--repo"|"worktree add:-r" ) _ws_dynamic targets ;;
@@ -96,7 +92,7 @@ _ws() {
             "list") _values 'flag' '-h' '--help[Show help]' '--kind=[Filter by kind (default, repo, worktree)]' '-k' '--json[Emit one JSON value on stdout]' ;;
             "info") _values 'flag' '-h' '--help[Show help]' '--json[Emit one JSON value on stdout]' ;;
             "path") _values 'flag' '-h' '--help[Show help]' '--pick[Interactively pick a workspace]' '-p' '--lenient[Resolve allowing a missing tail under a canonical prefix (for close-after-delete)]' '--json[Emit one JSON value on stdout]' ;;
-            "create") _values 'flag' '-h' '--help[Show help]' '--group=[Create inside a configured group]' '-g' '--git[Initialize a git repository]' '--json[Emit one JSON value on stdout]' ;;
+            "create") _values 'flag' '-h' '--help[Show help]' '--git[Initialize a git repository]' '--json[Emit one JSON value on stdout]' ;;
             "child add") _values 'flag' '-h' '--help[Show help]' '--parent=[Parent workspace (defaults to PWD)]' '-p' '--owned[Mark child as owned by parent workspace]' '--json[Emit one JSON value on stdout]' ;;
             "child rm") _values 'flag' '-h' '--help[Show help]' '--parent=[Parent workspace (defaults to PWD)]' '-p' '--delete[Also remove the child directory on disk (owned only)]' '--force[Force removal of a dirty worktree or git repository]' '-f' '--dry-run[Preview the removal without mutating anything]' '--json[Emit one JSON value on stdout]' ;;
             "worktree add") _values 'flag' '-h' '--help[Show help]' '--repo=[Source repository (defaults to PWD)]' '-r' '--base=[Base ref for new branches]' '-b' '--dest=[Explicit destination directory]' '-d' '--parent=[Parent workspace to place worktree inside and register owned]' '-p' '--json[Emit one JSON value on stdout]' ;;
@@ -121,7 +117,7 @@ _ws() {
             (( pos == 0 )) && _ws_dynamic targets
             ;;
         "create")
-            (( pos == 0 )) && _path_files
+            (( pos == 0 )) && _ws_dynamic groups
             ;;
         "child add")
             (( pos == 0 )) && _ws_dynamic targets

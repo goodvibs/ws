@@ -28,8 +28,7 @@ pub struct TargetRequest {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct CreateRequest {
-    pub name_or_path: String,
-    pub group: Option<String>,
+    pub target: String,
     pub git: bool,
 }
 

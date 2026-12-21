@@ -65,7 +65,7 @@ fn cli_json_flow_and_path_contract() {
     assert!(out.status.success());
     assert_eq!(stdout_json(&out), serde_json::json!([]));
 
-    let out = fx.run(&["create", "proj", "--group", "work", "--json"]);
+    let out = fx.run(&["create", "work:proj", "--json"]);
     assert!(
         out.status.success(),
         "{}",
@@ -104,7 +104,7 @@ fn cli_json_flow_and_path_contract() {
 #[test]
 fn cli_child_delete_partial_json_when_detach_is_refused() {
     let fx = Fixture::new();
-    let out = fx.run(&["create", "proj", "--group", "work", "--json"]);
+    let out = fx.run(&["create", "work:proj", "--json"]);
     assert!(
         out.status.success(),
         "{}",
@@ -190,7 +190,7 @@ fn cli_error_channel_and_exit_codes() {
 
     // `--json` is a global root flag: `path --json` parses and is
     // ignored for output (`path` always renders plain text).
-    let out = fx.run(&["create", "proj", "--group", "work"]);
+    let out = fx.run(&["create", "work:proj"]);
     assert!(
         out.status.success(),
         "{}",
@@ -228,8 +228,10 @@ fn cli_parser_edge_cases() {
     assert!(usage(&["create", "x", "--git=true", "--json"]).contains("unexpected value"));
     assert!(usage(&["rm", "x", "-f=true", "--json"]).contains("unexpected argument"));
     // Missing option values (end of argv; --json first so it is not eaten
-    // as the missing value).
-    assert!(usage(&["create", "--json", "x", "--group"]).contains("a value is required"));
+    // as the missing value). `create` has no --group flag anymore.
+    assert!(
+        usage(&["create", "--json", "work:x", "--group", "work"]).contains("unexpected argument")
+    );
     assert!(usage(&["list", "--json", "--kind"]).contains("a value is required"));
     // Duplicate occurrences are refused by clap — value options and
     // switches alike.
@@ -242,8 +244,16 @@ fn cli_parser_edge_cases() {
     // Unknown short in a bundle.
     assert!(usage(&["rm", "x", "-rz", "--json"]).contains("unexpected argument '-z'"));
 
-    // Attached short value and `=` long value both work.
-    let out = fx.run(&["create", "proj", "-gwork", "--json"]);
+    // Attached short values (`-krepo`) work, as does `=` long values.
+    let out = fx.run(&["list", "-krepo", "--json"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(stdout_json(&out), serde_json::json!([]));
+
+    let out = fx.run(&["create", "work:proj", "--json"]);
     assert!(
         out.status.success(),
         "{}",

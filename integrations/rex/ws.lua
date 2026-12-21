@@ -22,6 +22,7 @@ local M = {}
 local WS_COMMANDS = {
   list = { "list" },
   path = { "path" },
+  complete = { "complete" },
   create = { "create" },
   worktree_add = { "worktree", "add" },
 }
@@ -29,7 +30,7 @@ local WS_COMMANDS = {
 local WS_FLAGS = {
   list = { kind = "--kind" },
   path = {},
-  create = { group = "--group", git = "--git" },
+  create = { git = "--git" },
   worktree_add = { repo = "--repo", base = "--base", parent = "--parent" },
 }
 
@@ -206,6 +207,25 @@ local function workspace_path(target, opts)
   table.insert(path_cmd, target)
   local out = exec(path_cmd, nil, opts)
   return (out:gsub("\n$", ""))
+end
+
+-- Configured group names straight from the binary, independent of
+-- whether any group already has entries (unlike deriving them from
+-- `list`), so creating the first workspace in a group works.
+local function configured_groups(opts)
+  local cmd = { ws_bin(opts) }
+  for _, a in ipairs(argv_for("complete")) do
+    table.insert(cmd, a)
+  end
+  table.insert(cmd, "groups")
+  local groups = {}
+  for name in exec(cmd, nil, opts):gmatch("[^\r\n]+") do
+    local cleaned = trim(name)
+    if cleaned ~= "" then
+      table.insert(groups, cleaned)
+    end
+  end
+  return groups
 end
 
 local function run_ws_json(argv, opts)
@@ -706,23 +726,17 @@ function M.setup(opts)
     description = "Create a new workspace directory (optionally with git init) and open its Rex session.",
     keywords = "workspace new create scratch folder repo session",
     run = function(ctx)
-      local entries = M.list(nil, opts)
-      local group_set = {}
       local group_items = {}
-      for _, e in ipairs(entries) do
-        if e.group ~= nil and e.group ~= "" and not group_set[e.group] then
-          group_set[e.group] = true
-          table.insert(group_items, { id = e.group, title = e.group, icon = "folder" })
-        end
+      for _, gname in ipairs(configured_groups(opts)) do
+        table.insert(group_items, { id = gname, title = gname, icon = "folder" })
       end
-      table.sort(group_items, function(a, b)
-        return a.title < b.title
-      end)
-      table.insert(group_items, { id = "__path__", title = "Custom path…", subtitle = "Enter a full or ~ path" })
+      if #group_items == 0 then
+        error("No ws groups configured; add a [groups] entry to your ws config before creating a workspace", 0)
+      end
 
       local group_choice, why, detail = rex.ui.pick {
         title = "New Workspace: Choose Group",
-        placeholder = "Select group or custom path…",
+        placeholder = "Select group…",
         items = group_items,
       }
       if group_choice == nil then
@@ -732,14 +746,11 @@ function M.setup(opts)
         error("Group picker failed (" .. tostring(why) .. (detail and (": " .. detail) or "") .. ")", 0)
       end
 
-      local prompt_title = group_choice == "__path__" and "New Workspace Path"
-        or ("New Workspace Name (" .. group_choice .. ")")
-      local prompt_placeholder = group_choice == "__path__" and "~/Projects/my-idea" or "my-idea"
-      local name_or_path, input_why, input_detail = rex.ui.input {
-        title = prompt_title,
-        placeholder = prompt_placeholder,
+      local workspace_name, input_why, input_detail = rex.ui.input {
+        title = "New Workspace Name (" .. group_choice .. ")",
+        placeholder = "my-idea",
       }
-      if name_or_path == nil then
+      if workspace_name == nil then
         if input_why == "cancelled" then
           return
         end
@@ -773,11 +784,7 @@ function M.setup(opts)
       end
 
       local argv = argv_for("create")
-      table.insert(argv, trim(name_or_path))
-      if group_choice ~= "__path__" then
-        table.insert(argv, WS_FLAGS.create.group)
-        table.insert(argv, group_choice)
-      end
+      table.insert(argv, group_choice .. ":" .. trim(workspace_name))
       if git_choice == "git" then
         table.insert(argv, WS_FLAGS.create.git)
       end
