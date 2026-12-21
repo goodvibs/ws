@@ -130,6 +130,59 @@ struct RegistrationReconcile<'a> {
     prior: &'a manifest::Snapshot,
 }
 
+/// Decision for an attempted-publication reconciliation, from the
+/// observed registration facts alone. `Absent` is distinct from
+/// `Remove`: provenance-absent means the attempt never landed
+/// (success, nothing to inspect or remove), while `Remove` still
+/// owes the caller its fresh-inspection confirmation.
+enum AttemptedVerdict {
+    Absent,
+    Remove,
+    Retain(&'static str),
+}
+
+/// Pure attempted-registration decision: `registration` is the
+/// found registration's `(branch_ref, head)` facts, if any.
+fn attempted_registration_verdict(
+    expected_ref: &str,
+    expected_oid: &str,
+    registration: Option<(Option<&str>, Option<&str>)>,
+) -> AttemptedVerdict {
+    match registration {
+        None => AttemptedVerdict::Absent,
+        Some((branch_ref, head))
+            if branch_ref == Some(expected_ref) && head == Some(expected_oid) =>
+        {
+            AttemptedVerdict::Remove
+        }
+        Some(_) => AttemptedVerdict::Retain("registration does not match the expected branch/OID"),
+    }
+}
+
+/// Decision for a confirmed-authority reconciliation, from the
+/// observed registration facts alone.
+enum ConfirmedVerdict {
+    Remove,
+    Retain(&'static str),
+}
+
+/// Pure confirmed-fingerprint decision: evidence fields and the
+/// found registration's `(branch_ref, head)` facts are compared as
+/// optionals, exactly as captured at confirmation.
+fn confirmed_registration_verdict(
+    evidence_branch_ref: Option<&str>,
+    evidence_head: Option<&str>,
+    registration: Option<(Option<&str>, Option<&str>)>,
+) -> ConfirmedVerdict {
+    match registration {
+        None => ConfirmedVerdict::Retain("confirmed registration vanished"),
+        Some((branch_ref, head)) if branch_ref == evidence_branch_ref && head == evidence_head => {
+            ConfirmedVerdict::Remove
+        }
+        Some(_) => ConfirmedVerdict::Retain("registration fingerprint changed since confirmation"),
+    }
+}
+
 impl AcquisitionLedger {
     fn new() -> Self {
         Self::default()
@@ -353,15 +406,15 @@ impl AcquisitionLedger {
         let reference = format!("refs/heads/{branch}");
         let registered = git::worktree_list(ctx, main)
             .map_err(|e| retain(format!("cannot list worktrees: {}", e.message)))?;
-        let Some(reg) = registered.iter().find(|w| w.path == target) else {
-            return Ok(());
-        };
-        if reg.branch_ref.as_deref() != Some(reference.as_str())
-            || reg.head.as_ref() != Some(expected_oid)
-        {
-            return Err(retain(
-                "registration does not match the expected branch/OID".to_string(),
-            ));
+        let reg = registered.iter().find(|w| w.path == target);
+        match attempted_registration_verdict(
+            &reference,
+            expected_oid,
+            reg.map(|r| (r.branch_ref.as_deref(), r.head.as_deref())),
+        ) {
+            AttemptedVerdict::Absent => return Ok(()),
+            AttemptedVerdict::Retain(reason) => return Err(retain(reason.to_string())),
+            AttemptedVerdict::Remove => {}
         }
         self.fresh_inspection_confirms(
             ctx,
@@ -407,13 +460,14 @@ impl AcquisitionLedger {
             .map_err(retain)?;
         let registered = git::worktree_list(ctx, main)
             .map_err(|e| retain(format!("cannot list worktrees: {}", e.message)))?;
-        let Some(reg) = registered.iter().find(|w| w.path == target) else {
-            return Err(retain("confirmed registration vanished".to_string()));
-        };
-        if reg.head != evidence.head || reg.branch_ref != evidence.branch_ref {
-            return Err(retain(
-                "registration fingerprint changed since confirmation".to_string(),
-            ));
+        let reg = registered.iter().find(|w| w.path == target);
+        match confirmed_registration_verdict(
+            evidence.branch_ref.as_deref(),
+            evidence.head.as_deref(),
+            reg.map(|r| (r.branch_ref.as_deref(), r.head.as_deref())),
+        ) {
+            ConfirmedVerdict::Retain(reason) => return Err(retain(reason.to_string())),
+            ConfirmedVerdict::Remove => {}
         }
         self.fresh_inspection_confirms(
             ctx,
@@ -1048,5 +1102,80 @@ mod tests {
             err.message
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn attempted_verdict_absent_remove_retain() {
+        let oid = "abc123";
+        let reference = "refs/heads/feat";
+        // Proven absence: the attempt never landed.
+        assert!(matches!(
+            attempted_registration_verdict(reference, oid, None),
+            AttemptedVerdict::Absent
+        ));
+        // Exact branch + head match: proceed to inspection/removal.
+        assert!(matches!(
+            attempted_registration_verdict(reference, oid, Some((Some(reference), Some(oid)))),
+            AttemptedVerdict::Remove
+        ));
+        // Head moved since acquisition: retain.
+        assert!(matches!(
+            attempted_registration_verdict(reference, oid, Some((Some(reference), Some("other")))),
+            AttemptedVerdict::Retain("registration does not match the expected branch/OID")
+        ));
+        // Wrong branch ref, and detached (no ref): retain.
+        for branch_ref in [Some("refs/heads/main"), None] {
+            assert!(matches!(
+                attempted_registration_verdict(reference, oid, Some((branch_ref, Some(oid)))),
+                AttemptedVerdict::Retain(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn confirmed_verdict_absent_remove_retain() {
+        // Vanished registration after confirmation: retain.
+        assert!(matches!(
+            confirmed_registration_verdict(Some("refs/heads/feat"), Some("abc"), None),
+            ConfirmedVerdict::Retain("confirmed registration vanished")
+        ));
+        // Fingerprint still exact: remove.
+        assert!(matches!(
+            confirmed_registration_verdict(
+                Some("refs/heads/feat"),
+                Some("abc"),
+                Some((Some("refs/heads/feat"), Some("abc")))
+            ),
+            ConfirmedVerdict::Remove
+        ));
+        // Detached-at-confirmation evidence matches a detached
+        // registration (both optionals None): remove.
+        assert!(matches!(
+            confirmed_registration_verdict(None, Some("abc"), Some((None, Some("abc")))),
+            ConfirmedVerdict::Remove
+        ));
+        // Head or ref drift since confirmation: retain.
+        for (evidence_ref, evidence_head, reg) in [
+            (
+                Some("refs/heads/feat"),
+                Some("abc"),
+                Some((Some("refs/heads/feat"), Some("xyz"))),
+            ),
+            (
+                Some("refs/heads/feat"),
+                Some("abc"),
+                Some((None, Some("abc"))),
+            ),
+            (
+                None,
+                Some("abc"),
+                Some((Some("refs/heads/feat"), Some("abc"))),
+            ),
+        ] {
+            assert!(matches!(
+                confirmed_registration_verdict(evidence_ref, evidence_head, reg),
+                ConfirmedVerdict::Retain("registration fingerprint changed since confirmation")
+            ));
+        }
     }
 }
