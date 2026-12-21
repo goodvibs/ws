@@ -20,9 +20,7 @@ serde_json = "1.0"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 
 [build-dependencies]
-ws-commands = { path = "../ws-commands" }
-nu-bridge-build = { path = "../nu-bridge-build" }
-clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context", "suggestions"] }
+ws-surface = { path = "../ws-surface" }
 
 [dev-dependencies]
 time = { version = "0.3", features = ["formatting"] }

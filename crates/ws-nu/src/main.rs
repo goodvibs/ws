@@ -34,7 +34,7 @@ impl Plugin for WsPlugin {
         nu_bridge::clap_parser_commands::<ws_commands::cli::Cli, _, _, _, _>(
             COMMANDS,
             &HOOKS,
-            ws_commands::cli::PLUGIN_PREFIX,
+            PLUGIN_PREFIX,
             dispatch,
         )
     }

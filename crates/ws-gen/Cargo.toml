@@ -10,10 +10,8 @@ name = "ws-gen"
 path = "src/main.rs"
 
 [dependencies]
-ws-commands = { path = "../ws-commands" }
 ws-core = { path = "../ws-core" }
-nu-bridge-build = { path = "../nu-bridge-build" }
-clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context", "suggestions"] }
+ws-surface = { path = "../ws-surface" }
 
 [lints]
 workspace = true

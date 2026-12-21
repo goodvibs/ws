@@ -15,21 +15,12 @@ use std::path::PathBuf;
 
 mod codegen;
 
-/// Inspect the built clap tree with the ws Nushell overlay applied.
-/// Shared by every generated surface; overlay entries that no
-/// longer match the tree fail here, before any file is touched.
-pub fn tree_spec() -> nu_bridge_build::TreeSpec {
-    use clap::CommandFactory;
-    let data = &ws_commands::cli::NU_OVERLAYS;
-    let overlays = nu_bridge_build::Overlays::from_static(
-        data.exclude_global_flags,
-        data.exclude_flags,
-        data.exclude_commands,
-        data.completions,
-        data.output_kinds,
-    );
-    let mut cmd = ws_commands::cli::Cli::command();
-    nu_bridge_build::inspect(&mut cmd, &overlays).expect("clap tree must be Nu-representable")
+/// Inspect the built clap tree with the front-door overlays
+/// applied (via `ws-surface`). Shared by every generated
+/// surface; overlay entries that no longer match the tree fail
+/// here, before any file is touched.
+pub fn tree_spec() -> ws_surface::TreeSpec {
+    ws_surface::tree_spec().expect("clap tree must be Nu-representable")
 }
 
 const MOD_NU_PATH: &str = "nu/ws/mod.nu";

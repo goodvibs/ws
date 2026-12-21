@@ -1206,6 +1206,8 @@ version = "0.1.0-alpha.0"
 dependencies = [
  "clap",
  "nu-bridge",
+ "proc-macro2",
+ "quote",
 ]
 
 [[package]]
@@ -2657,10 +2659,8 @@ dependencies = [
 name = "ws-gen"
 version = "0.1.0-alpha.0"
 dependencies = [
- "clap",
- "nu-bridge-build",
- "ws-commands",
  "ws-core",
+ "ws-surface",
 ]
 
 [[package]]
@@ -2670,7 +2670,6 @@ dependencies = [
  "chrono",
  "clap",
  "nu-bridge",
- "nu-bridge-build",
  "nu-plugin",
  "nu-protocol",
  "serde",
@@ -2678,6 +2677,16 @@ dependencies = [
  "time",
  "ws-commands",
  "ws-core",
+ "ws-surface",
+]
+
+[[package]]
+name = "ws-surface"
+version = "0.1.0-alpha.0"
+dependencies = [
+ "clap",
+ "nu-bridge-build",
+ "ws-commands",
 ]
 
 [[package]]

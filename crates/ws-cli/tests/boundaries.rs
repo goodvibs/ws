@@ -13,13 +13,17 @@
 //!     │                    Knows nothing of argv, dispatch, or shells.
 //! ws-commands ─────────── transport: the hand-written clap tree,
 //!     ^                    argv parsing, diagnostic projection.
+//! ws-surface ──────────── front-door spec: host overlays over the
+//!     ^                    clap tree (plugin build script + ws-gen
+//!     ^                    only; ws-commands knows no front door).
 //! ws-cli / ws-nu / ws-gen  front doors (thin rendering/dispatch).
 //!                          Clap likewise: declared headless (no
 //!                          `color`) wherever it appears; ws-cli and
 //!                          ws-nu never depend on it as a normal dep
-//!                          (ws-nu only at build time, ws-gen to
-//!                          inspect the tree). nu-bridge-build is a
-//!                          build-time/generator-only dependency.
+//!                          (only ws-surface, for the inspector,
+//!                          declares it normally). nu-bridge-build
+//!                          is a build-time/generator-only dependency
+//!                          (via ws-surface).
 //! ```
 //!
 //! Dependency edges are read from `cargo metadata` JSON (package
@@ -189,6 +193,7 @@ fn core_depends_on_no_transport_or_front_door() {
         "ws-cli",
         "ws-nu",
         "ws-gen",
+        "ws-surface",
         "nu-bridge",
         "nu-bridge-build",
         "clap",
@@ -208,7 +213,7 @@ fn commands_sits_between_core_and_front_doors() {
         deps.contains("ws-core"),
         "ws-commands builds on ws-core: {deps:?}"
     );
-    for banned in ["ws-cli", "ws-nu", "ws-gen", "nu-bridge"] {
+    for banned in ["ws-cli", "ws-nu", "ws-gen", "ws-surface", "nu-bridge"] {
         assert!(
             !deps.contains(banned),
             "ws-commands must not depend on {banned}: {deps:?}"
@@ -310,8 +315,7 @@ fn all_clap_edges_are_headless() {
         ("ws-commands".to_string(), "normal".to_string()),
         ("nu-bridge".to_string(), "normal".to_string()),
         ("nu-bridge-build".to_string(), "normal".to_string()),
-        ("ws-gen".to_string(), "normal".to_string()),
-        ("ws-nu".to_string(), "build".to_string()),
+        ("ws-surface".to_string(), "normal".to_string()),
         ("ws-nu".to_string(), "dev".to_string()),
     ] {
         assert!(
@@ -322,9 +326,10 @@ fn all_clap_edges_are_headless() {
 }
 
 /// The plugin's build graph stays free of the plugin machinery:
-/// `ws-nu`'s build script may depend on the inspector and the
-/// transport crate, never on nu-plugin/nu-protocol (that would
-/// drag the host runtime into every host build).
+/// `ws-nu`'s build script may depend on `ws-surface` (inspector
+/// plus transport crate, transitively), but never on the plugin
+/// runtime crates — that would drag the host runtime into every
+/// host build.
 #[test]
 fn ws_nu_build_graph_stays_free_of_plugin_machinery() {
     let out = Command::new(env!("CARGO"))
@@ -374,7 +379,8 @@ fn bridge_build_nu_bridge_edge_is_vocabulary_only() {
 
 /// `nu-bridge-build` inspects clap trees at build/codegen time
 /// only: no shipped front door or transport crate may depend on
-/// it normally (ws-gen, the generator, is the one exception).
+/// it normally (`ws-surface`, consumed only by `ws-nu`'s build
+/// script and the `ws-gen` generator, is the one exception).
 #[test]
 fn bridge_build_is_build_time_only() {
     let graph = normal_dep_names();
@@ -396,11 +402,14 @@ fn front_doors_do_not_depend_on_each_other() {
         ("ws-gen", "ws-cli"),
         ("ws-gen", "ws-nu"),
         // Clap: ws-cli never depends on it; ws-nu only at build
-        // time (its normal edge is filtered out above). ws-gen
-        // declares it normally to call `CommandFactory` — pinned
-        // headless by `all_clap_edges_are_headless`.
+        // time (via ws-surface; its normal edge is filtered out
+        // above) — pinned headless by
+        // `all_clap_edges_are_headless`. ws-surface is likewise
+        // build-time-only for ws-nu: never a normal dependency.
         ("ws-cli", "clap"),
         ("ws-nu", "clap"),
+        ("ws-nu", "ws-surface"),
+        ("ws-cli", "ws-surface"),
         ("ws-cli", "nu-bridge"),
     ] {
         let deps = deps_of(&graph, krate);
@@ -446,6 +455,7 @@ fn core_sources_carry_no_transport_machinery() {
                 "HandleArgs",
                 "struct Parsed",
                 "ws_commands",
+                "ws_surface",
                 "nu_bridge",
                 "lexopt",
                 "clap",

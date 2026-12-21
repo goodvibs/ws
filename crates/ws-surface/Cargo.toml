@@ -1,0 +1,14 @@
+[package]
+name = "ws-surface"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Front-door surface spec: host overlays over the ws-commands clap tree, shared by the Nushell plugin build script and ws-gen"
+
+[dependencies]
+ws-commands = { path = "../ws-commands" }
+nu-bridge-build = { path = "../nu-bridge-build" }
+clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context", "suggestions"] }
+
+[lints]
+workspace = true

@@ -12,6 +12,8 @@ clap = { version = "4", default-features = false, features = ["std", "derive", "
 # cannot drift. default-features = false keeps nu-plugin/nu-protocol
 # out of every build script that depends on this crate.
 nu-bridge = { path = "../nu-bridge", default-features = false }
+quote = "1"
+proc-macro2 = "1"
 
 [lints]
 workspace = true

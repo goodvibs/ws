@@ -9,6 +9,13 @@ fn inspect_ok(mut cmd: Command) -> TreeSpec {
     inspect(&mut cmd, &Overlays::default()).expect("inspect should succeed")
 }
 
+/// Emitted source is a `quote!` token stream rendered to text:
+/// whitespace between tokens is not significant, so assertions
+/// on punctuation-heavy fragments compare with it stripped.
+fn compact(s: &str) -> String {
+    s.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
 #[test]
 fn simple_leaf_shapes_and_plan() {
     let cmd = root(
@@ -214,8 +221,14 @@ fn emit_rust_escapes_and_declares_const() {
     let emitted = emit_rust(&tree);
     assert!(emitted.contains("pub const COMMANDS"), "{emitted}");
     assert!(emitted.contains("Say \\\"hi\\\"\\nthen go"), "{emitted}");
-    assert!(emitted.contains("::nu_bridge::ClapLeaf"), "{emitted}");
-    assert!(emitted.contains("::nu_bridge::PlanArg::Flag"), "{emitted}");
+    assert!(
+        compact(&emitted).contains("::nu_bridge::ClapLeaf"),
+        "{emitted}"
+    );
+    assert!(
+        compact(&emitted).contains("::nu_bridge::PlanArg::Flag"),
+        "{emitted}"
+    );
 }
 
 #[test]
@@ -361,7 +374,10 @@ fn env_on_multi_positional_is_error_and_env_recorded() {
     let tree = inspect_ok(cmd);
     assert_eq!(tree.leaves[0].positionals[0].env.as_deref(), Some("ONEVAR"));
     let emitted = emit_rust(&tree);
-    assert!(emitted.contains("env: Some(\"ONEVAR\")"), "{emitted}");
+    assert!(
+        compact(&emitted).contains("env:Some(\"ONEVAR\")"),
+        "{emitted}"
+    );
 }
 
 #[test]
@@ -376,5 +392,5 @@ fn plain_required_flag_emits_required_true() {
     );
     let tree = inspect_ok(cmd);
     let emitted = emit_rust(&tree);
-    assert!(emitted.contains("required: true"), "{emitted}");
+    assert!(compact(&emitted).contains("required:true"), "{emitted}");
 }

@@ -1,5 +1,5 @@
 //! Generated shell surfaces, projected from the inspected clap tree
-//! (`nu_bridge_build::TreeSpec` over `ws_commands::cli::Cli`).
+//! (`ws_surface::TreeSpec` over the `ws_commands::cli::Cli` tree).
 //!
 //! The mechanical `mod.nu` wrappers are emitted from the same
 //! leaf specs the plugin builds signatures from. `ws-gen`
@@ -9,8 +9,7 @@
 //! the small [`HOST_TABLE`] below, validated exhaustively against
 //! the inspected leaves on every generation run.
 
-use nu_bridge_build::{LeafSpec, PlanAction, SigShape, TreeSpec};
-use ws_commands::cli::PLUGIN_PREFIX;
+use ws_surface::{LeafSpec, PlanAction, SigShape, TreeSpec, PLUGIN_PREFIX};
 
 /// Host-side per-leaf policy the clap tree does not carry.
 pub struct HostLeaf {
