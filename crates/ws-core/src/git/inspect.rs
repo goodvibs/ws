@@ -9,8 +9,8 @@ use crate::types::Kind;
 use std::path::{Path, PathBuf};
 
 use super::exec::run;
-use super::parse::parse_status_porcelain;
-use super::worktree::{worktree_list, WorktreeRegistration};
+use super::parse::{parse_status_porcelain, same_registrations, WorktreeRegistration};
+use super::worktree::worktree_list;
 
 pub fn git_line(ctx: &Context, dir: &Path, args: &[&str]) -> WsResult<String> {
     let out = run(ctx, Some(dir), args, false);
@@ -207,6 +207,27 @@ pub struct CheckoutInspection {
     pub members: Vec<WorktreeRegistration>,
 }
 
+impl CheckoutInspection {
+    /// Whether this (fresh) inspection still describes the baseline
+    /// checkout: same common/admin paths, and the fresh registration
+    /// list equals the baseline's once `done` paths (already removed
+    /// by this run) are excluded from the baseline side. Direction
+    /// matters — filtering the baseline is what makes a `done` path
+    /// reappearing in the fresh list a mismatch, not a pass.
+    pub fn matches_baseline(&self, baseline: &CheckoutInspection, done: &[PathBuf]) -> bool {
+        if self.common != baseline.common || self.admin != baseline.admin {
+            return false;
+        }
+        let expected: Vec<_> = baseline
+            .members
+            .iter()
+            .filter(|m| !done.contains(&m.path))
+            .cloned()
+            .collect();
+        same_registrations(&self.members, &expected)
+    }
+}
+
 /// Validate that `dir` is a registered checkout of the given kind:
 /// exact common/admin paths, exactly one registration, linked-worktree
 /// backlink soundness, and no locked/prunable registration. This is
@@ -320,18 +341,6 @@ pub fn symbolic_ref_exists(ctx: &Context, dir: &Path, reference: &str) -> bool {
         false,
     )
     .success()
-}
-
-pub(crate) fn read_or_err(ctx: &Context, dir: &Path, args: &[&str]) -> WsResult<String> {
-    let out = run(ctx, Some(dir), args, true);
-    if !out.success() {
-        return Err(WsError::git_failed(format!(
-            "could not inspect Git state at ({}): {}",
-            dir.display(),
-            out.stderr_text()
-        )));
-    }
-    Ok(out.stdout_text())
 }
 
 /// Parsed `git status --porcelain=v2 --branch --ahead-behind` for one row.

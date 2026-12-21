@@ -5,9 +5,40 @@ use crate::context::Context;
 use crate::error::{WsError, WsResult};
 use std::path::{Path, PathBuf};
 
-use super::inspect::read_or_err;
+use super::exec::read_or_err;
 
-use super::worktree::WorktreeRegistration;
+/// One entry of `git worktree list --porcelain`, parsed into typed
+/// facts so callers never re-interpret raw porcelain fields.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WorktreeRegistration {
+    pub path: PathBuf,
+    pub head: Option<String>,
+    /// Full branch ref (e.g. `refs/heads/main`), or `None` for a
+    /// detached HEAD.
+    pub branch_ref: Option<String>,
+    pub detached: bool,
+    pub locked: bool,
+    pub prunable: bool,
+}
+
+impl WorktreeRegistration {
+    /// Whether two registrations describe the same worktree state:
+    /// same path, HEAD, branch, detached/locked/prunable facts.
+    pub fn same_registration(&self, other: &Self) -> bool {
+        self.path == other.path
+            && self.head == other.head
+            && self.branch_ref == other.branch_ref
+            && self.detached == other.detached
+            && self.locked == other.locked
+            && self.prunable == other.prunable
+    }
+}
+
+/// Whether two registration lists are elementwise the same
+/// registrations in the same order.
+pub fn same_registrations(a: &[WorktreeRegistration], b: &[WorktreeRegistration]) -> bool {
+    a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x.same_registration(y))
+}
 
 pub(crate) fn parse_worktree_list(text: &str, dir: &Path) -> WsResult<Vec<WorktreeRegistration>> {
     let mut result = Vec::new();

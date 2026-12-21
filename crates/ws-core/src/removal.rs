@@ -917,16 +917,7 @@ fn check_action(ctx: &Context, node: &Node, done: &[PathBuf], force: bool) -> Ws
                 node.path.display()
             ))
         })?;
-        let expected: Vec<_> = stored
-            .members
-            .iter()
-            .filter(|m| !done.contains(&m.path))
-            .cloned()
-            .collect();
-        if fresh.common != stored.common
-            || fresh.admin != stored.admin
-            || !git::same_registrations(&fresh.members, &expected)
-        {
+        if !fresh.matches_baseline(stored, done) {
             return Err(WsError::stale(format!(
                 "Git worktree registration changed: ({})",
                 node.path.display()

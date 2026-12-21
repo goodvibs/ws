@@ -3,6 +3,7 @@
 //! with argv (never a shell).
 
 use crate::context::Context;
+use crate::error::{WsError, WsResult};
 use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -280,7 +281,18 @@ pub(crate) fn run(
     ctx.git_runner.run(dir, &owned, no_optional_locks)
 }
 
-/// Run git, requiring success; returns stdout with one trailing newline stripped.
+pub(crate) fn read_or_err(ctx: &Context, dir: &Path, args: &[&str]) -> WsResult<String> {
+    let out = run(ctx, Some(dir), args, true);
+    if !out.success() {
+        return Err(WsError::git_failed(format!(
+            "could not inspect Git state at ({}): {}",
+            dir.display(),
+            out.stderr_text()
+        )));
+    }
+    Ok(out.stdout_text())
+}
+
 /// First `git` found on `env_path`. Relative PATH entries resolve
 /// against `cwd` (the caller's working directory, not the process's),
 /// and the returned path is absolute whenever `cwd` is.
@@ -298,7 +310,3 @@ pub fn git_binary_path(env_path: Option<&std::ffi::OsStr>, cwd: &Path) -> Option
     }
     None
 }
-
-// ---------------------------------------------------------------------------
-// Checkout inspection: the one place that answers what a directory is
-// and whether its Git metadata is sound.

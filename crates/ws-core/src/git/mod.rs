@@ -485,4 +485,38 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn matches_baseline_filters_done_from_baseline_only() {
+        fn reg(path: &str) -> WorktreeRegistration {
+            WorktreeRegistration {
+                path: PathBuf::from(path),
+                head: Some("oid".to_string()),
+                branch_ref: Some("refs/heads/main".to_string()),
+                detached: false,
+                locked: false,
+                prunable: false,
+            }
+        }
+        let baseline = CheckoutInspection {
+            common: PathBuf::from("/repo/.git"),
+            admin: PathBuf::from("/repo/.git/worktrees/a"),
+            members: vec![reg("/a"), reg("/b")],
+        };
+        // Fresh list without the done path /b: matches.
+        let fresh = CheckoutInspection {
+            members: vec![reg("/a")],
+            ..baseline.clone()
+        };
+        assert!(fresh.matches_baseline(&baseline, &[PathBuf::from("/b")]));
+        // A done path still present in the fresh list is a mismatch:
+        // the filter applies to the baseline side only.
+        assert!(!baseline.matches_baseline(&baseline, &[PathBuf::from("/b")]));
+        // Different common dir never matches.
+        let moved = CheckoutInspection {
+            common: PathBuf::from("/elsewhere/.git"),
+            ..fresh.clone()
+        };
+        assert!(!moved.matches_baseline(&baseline, &[PathBuf::from("/b")]));
+    }
 }
