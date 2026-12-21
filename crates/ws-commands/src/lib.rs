@@ -7,21 +7,21 @@
 //! reconstruction from the generated bridge tables), the
 //! hand-written clap tree, and heterogeneous dispatch. Domain
 //! operations and
-//! their concrete result types live in `ws-core`; handlers here
-//! convert transport arguments into core [`ws_core::requests`] and
-//! lift concrete results into the dispatch [`Outcome`].
+//! their concrete result types live in `ws-core`; dispatch in
+//! [`cli_parse::execute`] converts transport arguments into core
+//! [`ws_core::requests`] and lifts concrete results into the
+//! dispatch [`Outcome`].
 
 pub mod args;
 pub mod cli;
 pub mod cli_parse;
 pub mod diagnostic;
-pub mod handlers;
 
 use ws_core::types::{Check, Child, ChildRmOutcome, RemovalOutcome, StatusRow, Workspace};
 
-/// The erased result of any command handler, at the heterogeneous
-/// dispatch boundary only: every registered command's handler lifts
-/// its concrete core result into this closed enum so CLI dispatch and
+/// The erased result of any command, at the heterogeneous
+/// dispatch boundary only: dispatch lifts each concrete core
+/// result into this closed enum so CLI dispatch and
 /// Nushell hosting need no per-command return-type plumbing. Typed
 /// consumers (the picker, tests, future adapters) call core
 /// operations directly and never see this type.

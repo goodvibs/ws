@@ -8,11 +8,26 @@ use std::process::ExitCode;
 mod format;
 
 use ws_commands::cli_parse::{self, CliParse, Cmd};
-use ws_commands::handlers::CliError;
 use ws_commands::Outcome;
 use ws_core::context::Context;
 use ws_core::error::{WsError, WsResult};
 use ws_core::types::{ChildRmOutcome, RemovalOutcome};
+
+/// The CLI failure channel for domain errors: the error plus
+/// whether `--json` was requested (JSON diagnostic on stderr).
+/// Parse failures never reach this type — they are
+/// `cli_parse::CliFailure`, handled by the front door directly.
+#[derive(Debug)]
+pub struct CliError {
+    pub error: WsError,
+    pub json: bool,
+}
+
+impl CliError {
+    pub fn from_error(error: WsError, json: bool) -> Self {
+        CliError { error, json }
+    }
+}
 
 fn print_json<T: serde::Serialize>(value: &T) {
     let mut s = serde_json::to_string(value).unwrap_or_else(|_| "null".to_string());
@@ -85,12 +100,12 @@ fn pick_interactive(ctx: &Context) -> WsResult<String> {
 /// else renders through the shared outcome formatter. Domain
 /// errors return as [`CliError`] with the parsed root `--json`
 /// flag attached.
-fn run_cmd(json: bool, cmd: &Cmd) -> Result<i32, CliError> {
+fn run_cmd(json: bool, cmd: Cmd) -> Result<i32, CliError> {
     let ctx = Context::from_process_env();
     let err = |e: WsError| CliError::from_error(e, json);
     // `path --pick` is terminal UI owned by this binary, not the
     // core (the `shell_owned` data flag on the leaf's spec).
-    if let Cmd::Path(args) = cmd {
+    if let Cmd::Path(ref args) = cmd {
         if args.pick {
             let picked = pick_interactive(&ctx).map_err(err)?;
             println!("{picked}");
@@ -145,7 +160,7 @@ fn main() -> ExitCode {
             println!("{}", env!("CARGO_PKG_VERSION"));
             ExitCode::from(0)
         }
-        Ok(CliParse::Run { json, cmd }) => match run_cmd(json, &cmd) {
+        Ok(CliParse::Run { json, cmd }) => match run_cmd(json, cmd) {
             Ok(code) => ExitCode::from(code as u8),
             Err(CliError { error, json }) => {
                 if json {

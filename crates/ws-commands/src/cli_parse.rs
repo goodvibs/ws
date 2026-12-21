@@ -15,7 +15,13 @@ use clap::Parser;
 use ws_core::context::Context;
 use ws_core::error::{ErrorCode, WsResult};
 
+use ws_core::requests::{
+    ChildAddRequest, ChildRmRequest, CompleteRequest, CreateRequest, ListRequest, RmRequest,
+    TargetRequest, WorktreeAddRequest, WorktreeDest, WorktreeRmRequest,
+};
+
 use crate::diagnostic::Diagnostic;
+use crate::Outcome;
 
 pub use crate::cli::{ChildCmd, Cli, Cmd, WorktreeCmd};
 
@@ -120,27 +126,114 @@ pub fn parse(argv: &[String]) -> Result<CliParse, CliFailure> {
     }
 }
 
-/// Execute one parsed command by calling its handler directly —
-/// the same handler functions the Nushell plugin dispatch reaches
-/// after clap parses the reconstructed argv.
-pub fn execute(ctx: &Context, cmd: &Cmd) -> WsResult<crate::Outcome> {
+/// Execute one parsed command: convert the transport arguments
+/// into the core operation's typed request, call it, and lift the
+/// concrete result into [`Outcome`]. Conversion is explicit and
+/// field-by-field inline in each arm; adapter behaviors that are
+/// not domain inputs (the `path --pick` terminal UI) never reach
+/// this layer. This is the same dispatch the Nushell plugin
+/// reaches after clap parses the reconstructed argv.
+pub fn execute(ctx: &Context, cmd: Cmd) -> WsResult<Outcome> {
     match cmd {
-        Cmd::List(args) => crate::handlers::list_workspaces(ctx, args),
-        Cmd::Info(args) => crate::handlers::info(ctx, args),
-        Cmd::Path(args) => crate::handlers::resolve_path(ctx, args),
-        Cmd::Create(args) => crate::handlers::create_workspace(ctx, args),
+        Cmd::List(args) => Ok(Outcome::Workspaces(ws_core::ops::list_workspaces(
+            ctx,
+            &ListRequest {
+                group: args.group,
+                kind: args.kind.map(|k| k.0),
+            },
+        )?)),
+        Cmd::Info(args) => Ok(Outcome::Workspace(ws_core::ops::info(
+            ctx,
+            &TargetRequest {
+                target: args.target,
+            },
+        )?)),
+        Cmd::Path(args) => {
+            let request = TargetRequest {
+                target: args.target,
+            };
+            // The transport `lenient` flag selects a differently-named
+            // core operation (absent-workspace identity resolution);
+            // it is not a mode of strict resolution and never enters
+            // the domain request.
+            let text = if args.lenient {
+                ws_core::ops::resolve_absent_workspace_identity(ctx, &request)?
+            } else {
+                ws_core::ops::resolve_path(ctx, &request)?
+            };
+            Ok(Outcome::Text(text))
+        }
+        Cmd::Create(args) => Ok(Outcome::Workspace(ws_core::ops::create_workspace(
+            ctx,
+            &CreateRequest {
+                name_or_path: args.name_or_path,
+                group: args.group,
+                git: args.git,
+            },
+        )?)),
         Cmd::Child { cmd } => match cmd {
-            ChildCmd::Add(args) => crate::handlers::child_add(ctx, args),
-            ChildCmd::Rm(args) => crate::handlers::child_remove(ctx, args),
+            ChildCmd::Add(args) => Ok(Outcome::Child(ws_core::ops::child_add(
+                ctx,
+                &ChildAddRequest {
+                    target: args.target,
+                    parent: args.parent,
+                    owned: args.owned,
+                },
+            )?)),
+            ChildCmd::Rm(args) => Ok(Outcome::ChildRm(ws_core::removal::child_remove(
+                ctx,
+                &ChildRmRequest {
+                    target: args.target,
+                    parent: args.parent,
+                    delete: args.delete,
+                    force: args.force,
+                    dry_run: args.dry_run,
+                },
+            )?)),
         },
         Cmd::Worktree { cmd } => match cmd {
-            WorktreeCmd::Add(args) => crate::handlers::worktree_add(ctx, args),
-            WorktreeCmd::Rm(args) => crate::handlers::worktree_remove(ctx, args),
+            WorktreeCmd::Add(args) => Ok(Outcome::Workspace(ws_core::worktree::worktree_add(
+                ctx,
+                &WorktreeAddRequest {
+                    branch: args.branch,
+                    repo: args.repo,
+                    base: args.base,
+                    dest: match (args.dest, args.parent) {
+                        (Some(d), _) => WorktreeDest::Path(d),
+                        (_, Some(p)) => WorktreeDest::Parent(p),
+                        _ => WorktreeDest::Default,
+                    },
+                },
+            )?)),
+            WorktreeCmd::Rm(args) => Ok(Outcome::Removal(ws_core::removal::worktree_remove(
+                ctx,
+                &WorktreeRmRequest {
+                    target: args.target,
+                    force: args.force,
+                    dry_run: args.dry_run,
+                },
+            )?)),
         },
-        Cmd::Rm(args) => crate::handlers::remove_workspace(ctx, args),
-        Cmd::Status(args) => crate::handlers::workspace_status(ctx, args),
-        Cmd::Doctor(args) => crate::handlers::doctor(ctx, args),
-        Cmd::Complete(args) => crate::handlers::complete(ctx, args),
+        Cmd::Rm(args) => Ok(Outcome::Removal(ws_core::removal::remove_workspace(
+            ctx,
+            &RmRequest {
+                target: args.target,
+                recursive: args.recursive,
+                force: args.force,
+                dry_run: args.dry_run,
+            },
+        )?)),
+        Cmd::Status(args) => Ok(Outcome::Statuses(ws_core::ops::workspace_status(
+            ctx,
+            &TargetRequest {
+                target: args.target,
+            },
+        )?)),
+        Cmd::Doctor(_args) => Ok(Outcome::Checks(ws_core::ops::doctor(ctx)?)),
+        Cmd::Complete(args) => Ok(Outcome::Completions(ws_core::ops::complete(
+            ctx,
+            &CompleteRequest { kind: args.kind.0 },
+        )?)),
     }
 }
 

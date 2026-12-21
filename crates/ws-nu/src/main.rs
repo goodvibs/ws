@@ -23,7 +23,7 @@ struct WsPlugin;
 include!(concat!(env!("OUT_DIR"), "/nu_commands.rs"));
 
 fn dispatch(ctx: &Context, cli: ws_commands::cli::Cli) -> Result<Outcome, WsError> {
-    ws_commands::cli_parse::execute(ctx, &cli.cmd)
+    ws_commands::cli_parse::execute(ctx, cli.cmd)
 }
 
 impl Plugin for WsPlugin {

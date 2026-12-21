@@ -287,8 +287,8 @@ mod tests {
         );
     }
 
-    /// `rm`'s target is parser-optional by design: the handler owns
-    /// the diagnostic (see `handlers::remove_workspace`), so a bare
+    /// `rm`'s target is parser-optional by design: dispatch owns
+    /// the diagnostic (see `cli_parse::execute`), so a bare
     /// `rm` parses to `None` on both front doors.
     #[test]
     fn rm_target_is_parser_optional() {
