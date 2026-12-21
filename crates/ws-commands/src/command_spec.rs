@@ -4,17 +4,12 @@
 //! structs in `crate::args`: each command's arguments are declared once,
 //! and the CLI flag specs, the generated clap tree
 //! (`cli_tree.gen.rs`), Nushell plugin signatures, generated
-//! `mod.nu` wrappers, and the Rex Lua argv table all derive
-//! from that one declaration (see `crate::codegen`).
+//! `mod.nu` wrappers all derive from that one declaration
+//! (see `crate::codegen`).
 //!
-//! Remaining handwritten exceptions, by necessity: `rex` leaves
-//! (tree nodes over the derived `RexArgs` spec with per-action
-//! flag filters; execution is gated on the
-//! `rex-install` feature and lives in `crate::handlers`, and
-//! codegen projects those leaves and every group prefix into
-//! `mod.nu` — the shell section only owns the `rex-call` transport
-//! to the binary), the `path --pick` wrapper, `cd`/`exec`/picker in
-//! `mod.nu`, and dynamic completion content (discovery-driven).
+//! Remaining handwritten exceptions, by necessity: the
+//! `path --pick` wrapper, `cd`/`exec`/picker in `mod.nu`, and
+//! dynamic completion content (discovery-driven).
 
 use nu_bridge::{CmdFlag, CmdPositional, OutputKind};
 
@@ -130,50 +125,22 @@ macro_rules! command_inventory {
 
 macro_rules! collect_specs {
     ($($ty:path => $handler:path, $ret:expr),+ $(,)?) => {
-        &[$(<$ty>::SPEC),*, $crate::args::RexArgs::SPEC]
+        &[$(<$ty>::SPEC),*]
     };
 }
 
 /// The single inventory of the public command surface, generated from the
-/// typed argument structs in `crate::args` by `#[derive(NuArgs)]`
-/// (including `rex`, whose spec is generated from `RexArgs`; its
-/// lifecycle dispatch is a typed tree target executed by the CLI
-/// boundary in `crate::handlers`).
+/// typed argument structs in `crate::args` by `#[derive(NuArgs)]`.
 pub const COMMANDS: &[CommandSpec] = command_inventory!(collect_specs);
 
 /// Look up a command by CLI name.
-/// The `ws rex` lifecycle action, in transport vocabulary.
-/// `crate::cli_parse` maps each generated rex variant to its
-/// action; front doors never re-parse the path segment to recover
-/// it. (The lifecycle itself — requests, outcomes — lives in
-/// `ws-rex`; this enum is only the CLI spelling.)
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RexAction {
-    Setup,
-    Status,
-    Unlink,
-}
-
-impl RexAction {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            RexAction::Setup => "setup",
-            RexAction::Status => "status",
-            RexAction::Unlink => "unlink",
-        }
-    }
-}
-
 /// One leaf of the command tree: hierarchy is data (the path), assembled
 /// once here from each args struct's derived `PATH`. Groups (`child`,
-/// `worktree`, `rex`) are prefixes, not rows — their children are the
-/// leaves below them.
+/// `worktree`) are prefixes, not rows — their children are the leaves
+/// below them.
 pub struct CommandNode {
     pub path: &'static [&'static str],
     pub spec: &'static CommandSpec,
-    /// Flag longs this leaf accepts; `None` = the spec's full flag set.
-    /// Only `rex` leaves need it (per-action flag sets over `RexArgs`).
-    pub flags: Option<&'static [&'static str]>,
     /// Never listed (help, suggestions, generated command lists).
     /// A hidden leaf with `spec.cli` (the `complete` data source)
     /// still routes on the CLI; a Nu-only leaf (`!spec.cli`) never
@@ -185,19 +152,7 @@ const fn tree_leaf(desc: &'static CommandDescriptor) -> CommandNode {
     CommandNode {
         path: desc.path,
         spec: desc.spec,
-        flags: None,
         hidden: !desc.spec.cli || desc.spec.hidden,
-    }
-}
-
-/// One `rex *` leaf: the shared derived `RexArgs` spec filtered to
-/// the action's flags.
-const fn rex_leaf(path: &'static [&'static str], flags: &'static [&'static str]) -> CommandNode {
-    CommandNode {
-        path,
-        spec: &crate::args::RexArgs::SPEC,
-        flags: Some(flags),
-        hidden: false,
     }
 }
 
@@ -206,27 +161,17 @@ impl CommandNode {
     pub fn display_name(&self) -> String {
         self.path.join(" ")
     }
-
-    /// Whether this leaf accepts the named flag (per-leaf filter).
-    pub fn allows_flag(&self, long: &str) -> bool {
-        self.flags.is_none_or(|allowed| allowed.contains(&long))
-    }
 }
 
 macro_rules! collect_tree {
     ($($ty:path => $handler:path, $ret:expr),+ $(,)?) => {
-        &[$(
-            tree_leaf(&<$ty>::DESCRIPTOR)
-        ),*,
-        rex_leaf(&["rex", "setup"], &["config", "force"]),
-        rex_leaf(&["rex", "status"], &["config"]),
-        rex_leaf(&["rex", "unlink"], &["config"])]
+        &[$(tree_leaf(&<$ty>::DESCRIPTOR)),*]
     };
 }
 
 /// The CLI command tree: one node per inventory leaf, in display
-/// order, projected from the same descriptors (plus the explicit
-/// `rex` custom leaves). Hidden leaves (`complete`) are present
+/// order, projected from the same descriptors. Hidden leaves
+/// (`complete`) are present
 /// for routing but never listed; Nu-only leaves never match.
 pub const COMMAND_TREE: &[CommandNode] = command_inventory!(collect_tree);
 
@@ -248,36 +193,18 @@ mod tests {
 
     #[test]
     fn command_tree_covers_every_cli_leaf_once() {
-        // Every CLI COMMANDS row is reachable exactly once; `rex`
-        // expands to its three per-action leaves.
+        // Every CLI COMMANDS row is reachable exactly once.
         for row in COMMANDS.iter().filter(|s| s.cli) {
             let found: Vec<&CommandNode> = COMMAND_TREE
                 .iter()
                 .filter(|n| n.spec.slug == row.slug)
                 .collect();
-            if row.slug == "rex" {
-                assert_eq!(found.len(), 3, "rex expands to three leaves");
-                let by_path = |path: &[&str]| {
-                    COMMAND_TREE
-                        .iter()
-                        .find(|n| n.path == path)
-                        .unwrap_or_else(|| panic!("no leaf at {path:?}"))
-                };
-                assert!(by_path(&["rex", "setup"]).allows_flag("force"));
-                for leaf in ["status", "unlink"] {
-                    assert!(
-                        !by_path(&["rex", leaf]).allows_flag("force"),
-                        "{leaf} must not offer --force"
-                    );
-                }
-            } else {
-                assert_eq!(found.len(), 1, "{}", row.slug);
-                assert_eq!(found[0].display_name(), row.cli_name);
-            }
+            assert_eq!(found.len(), 1, "{}", row.slug);
+            assert_eq!(found[0].display_name(), row.cli_name);
         }
         // Derived PATHs agree with the flat names.
         for node in COMMAND_TREE {
-            if node.spec.slug != "rex" && !node.hidden {
+            if !node.hidden {
                 assert_eq!(node.path.join("-"), node.spec.slug);
                 assert_eq!(node.path.join(" "), node.spec.cli_name);
             }
@@ -285,7 +212,6 @@ mod tests {
         // Groups are prefixes with children; leaves are not groups.
         assert_eq!(tree_children(&[]).len(), 7);
         assert_eq!(tree_children(&["child"]).len(), 2);
-        assert_eq!(tree_children(&["rex"]).len(), 3);
         assert!(COMMAND_TREE.iter().all(|n| n.path != ["child"]));
     }
 

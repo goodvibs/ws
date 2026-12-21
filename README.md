@@ -18,10 +18,10 @@ brew install goodvibs/tap/ws     # CLI only (no Nushell dependency)
 brew install goodvibs/tap/ws-nu  # Nushell plugin + module (pulls in ws)
 ```
 
-The installer builds release binaries with Cargo and installs into `~/.local/bin` (`ws`) and `~/.local/share/ws` (plugin binary), symlinking `nu/ws` into Nushell's scripts directory. The Rex Lua module is not copied by the installer — `ws rex setup` renders it from the template embedded in the `ws` binary. It never seeds a config file. Two steps stay explicit:
+The installer builds release binaries with Cargo and installs into `~/.local/bin` (`ws`) and `~/.local/share/ws` (plugin binary), symlinking `nu/ws` into Nushell's scripts directory. The Rex Lua plugin is pure Lua in `integrations/rex/` and is linked only on request (`./install.sh --rex`, below). It never seeds a config file. Two steps stay explicit:
 
 - Nushell plugin registration (once): `plugin add ~/.local/share/ws/nu_plugin_ws` (Homebrew: `plugin add $(brew --prefix ws-nu)/libexec/nu_plugin_ws`). The plugin binary is protocol-locked to Nushell **0.117.0**.
-- Rex linking: `ws rex setup` (see below)
+- Rex linking (opt-in): `./install.sh --rex` (see below)
 
 Re-running the installer upgrades in place; your config and manifests are untouched.
 
@@ -97,7 +97,7 @@ Use `.worktreeinclude` in the source repo to copy local files such as ignored do
 
 ## Rex integration (optional)
 
-With Rex installed, `ws rex setup` links the plugin module beside your Rex entry file (it never edits the entry file itself; add `require("ws_rex").setup()` there). `ws rex status` and `ws rex unlink` manage the link. `ws rex status` always prints its report and exits 0 when inspection succeeds, even if the bound `ws` binary is missing — check health in the payload (`ws rex status --json | jq -e '.ws_ok'`), not the exit code. The plugin is stateless: picking a workspace starts one shell at the workspace root (custom layouts run at creation), and opening the same workspace again creates another session — use Rex's own UI to switch between sessions. There is no close/associate/remove action; plain `ws rm` never touches Rex sessions.
+With Rex installed, link the pure-Lua plugin beside your Rex entry file with `./install.sh --rex` (opt-in; or symlink `integrations/rex/ws.lua` to `ws_rex.lua` there yourself — the entry file itself is never edited). Add `require("ws_rex").setup({ ws_bin = "/absolute/path/to/ws" })` there; an absolute `ws_bin` matters when Rex launches without your shell `PATH` (e.g. from Finder), with `$WS_BIN` and bare `ws` on `PATH` as fallbacks. There are deliberately no `ws rex` commands — the plugin just execs an installed `ws`. The plugin is stateless: picking a workspace starts one shell at the workspace root (custom layouts run at creation), and opening the same workspace again creates another session — use Rex's own UI to switch between sessions. There is no close/associate/remove action; plain `ws rm` never touches Rex sessions.
 
 ## Architecture
 
@@ -114,16 +114,11 @@ ws-commands  transport: one structural descriptor per command binds typed
              diagnostic projection ({code,message,details}), codegen sources.
 front doors  ws-cli (standalone `ws`), ws-nu (`nu_plugin_ws`), ws-gen
              (regeneration tooling). Thin: parse, dispatch, render.
-ws-rex       sibling installer library: renders the Rex Lua module
-             deterministically from the embedded template (banner +
-             quoted-literal binding preamble) and binds the absolute
-             `ws` path. Depends on ws-core only; ws-commands reaches
-             it through an optional edge that only ws-cli enables.
 ```
 
 Each command's arguments are declared once on a typed args struct; the `NuArgs` derive in `nu-bridge-derive` generates the inventory row, the Nushell signature metadata, and the plugin-side extraction parser (via `nu-bridge`'s `ArgSource`, fed by the plugin's reduced call values). The standalone binary parses the same structs with clap instead: leaf structs co-derive `clap::Args` under the `cli` feature, and the `Parser`/`Subcommand` tree is generated from the inventory (`cli_tree.gen.rs`, byte-pinned by `ws-gen`) — one field list, host-specific parsers, with agreement pinned by a structural test that walks the built clap tree against the inventory plus a dual-parser extraction corpus. The plugin is one generic command instantiation (`nu_bridge::cmd`) fed by `ws-nu` hooks (context, error mapping, outcome rendering, completions). Context and settings are built once at each composition root from a captured environment; core never reads process env itself. The Lua Rex plugin is stateless — Rex RPCs, the picker, the validated layout callback, exactly one `session.create` per open — and persists nothing; there is no helper binary or registry.
 
-The mechanical regions of `nu/ws/mod.nu` and `integrations/rex/ws.lua` are generated from the same descriptors — regenerate and verify with `cargo run -p ws-gen -- write` / `-- check`. `ws rex setup` renders the canonical template embedded in `ws-rex` deterministically (banner + quoted-literal `ws` path binding preamble), publishes it via a sibling temp file + rename, and links it beside the Rex entry file; it overwrites locally edited current-format modules freely (back them up by hand if you care), refuses a pre-existing module without the banner+binding preamble (raw or otherwise unrecognized) without a one-time `--force`, and refuses a foreign `ws_rex.lua` file/link — or any directory — at the link path without `--force`. `ws rex status` parses the bound `ws` path back out of the installed module and reports whether that binary is executable.
+The mechanical regions of `nu/ws/mod.nu`, the completion scripts, and `cli_tree.gen.rs` are generated from the same descriptors — regenerate and verify with `cargo run -p ws-gen -- write` / `-- check`. The Rex Lua plugin (`integrations/rex/ws.lua`) is hand-written pure Lua with no Rust surface: it execs the installed `ws` binary (`list`/`path`/`create`/`worktree add` with `--json`) and is symlinked beside the Rex entry file by `./install.sh --rex`.
 
 ## Verification
 
@@ -136,7 +131,7 @@ just smoke   # disposable Rex server smoke test (needs `rex` on PATH)
 just fmt     # apply all formatters and regenerate the generated regions
 ```
 
-The generated region in `integrations/rex/ws.lua` is byte-pinned by `ws-gen check`, so it is bracketed with `-- stylua: ignore start/end` (outside the `GENERATED` markers) and must not be hand-formatted — regenerate it with `just fmt` (or `cargo run -p ws-gen -- write`). Lua linting uses Selene with the checked-in `rex.yml` std (stock `lua51` plus the host-injected `rex` API), selected by `selene.toml`.
+Lua linting uses Selene with the checked-in `rex.yml` std (stock `lua51` plus the host-injected `rex` API), selected by `selene.toml`.
 
 ## Tested baseline
 

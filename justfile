@@ -20,11 +20,11 @@ lint:
     cargo clippy --workspace --all-targets -- -D warnings
     selene integrations/rex tests/fixtures/rex-smoke-init.lua
 
-# Regenerate the generated regions (nu/ws/mod.nu, integrations/rex/ws.lua).
+# Regenerate the generated regions (nu/ws/mod.nu).
 gen:
     cargo run -p ws-gen -- write
 
-# Generated regions (nu/ws/mod.nu, integrations/rex/ws.lua) are fresh.
+# Generated regions (nu/ws/mod.nu) are fresh.
 gen-check:
     cargo run -p ws-gen -- check
 

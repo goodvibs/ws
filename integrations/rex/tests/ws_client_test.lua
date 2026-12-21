@@ -670,6 +670,20 @@ check(
   "agent flags without a custom layout are rejected"
 )
 
+-- 14. bare-name fallback: no opts.ws_bin, no $WS_BIN -> "ws" on PATH,
+--     and exec_env prepends no directory for a non-absolute binary
+reset()
+if os.getenv("WS_BIN") == nil then
+  state.ws_queue = { { stdout = "/ws1\n" } }
+  local bare_opened = M.open(nil, "/ws1", {}, {})
+  check(bare_opened.session_id == "s-auto-1", "bare fallback opens")
+  check(state.ws_calls[1][1] == "ws", "bare fallback argv[1] is ws")
+  local base_path = os.getenv("PATH") or "/usr/bin:/bin"
+  check(state.exec_envs[1].PATH == base_path, "bare fallback PATH is unchanged")
+else
+  print("skip - bare fallback (WS_BIN set in test env)")
+end
+
 if failures > 0 then
   print(failures .. " check(s) failed")
   os.exit(1)

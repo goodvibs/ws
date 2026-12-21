@@ -12,9 +12,7 @@ pub const ENV_KEYS: &[&str] = &[
     "WS_CONFIG",
     "XDG_CONFIG_HOME",
     "XDG_STATE_HOME",
-    "XDG_DATA_HOME",
     "PATH",
-    "REX_CONFIG",
 ];
 
 /// Typed snapshot of the environment variables core selection reads.
@@ -27,9 +25,7 @@ pub struct CapturedEnv {
     pub ws_config: Option<String>,
     pub xdg_config_home: Option<String>,
     pub xdg_state_home: Option<String>,
-    pub xdg_data_home: Option<String>,
     pub path: Option<String>,
-    pub rex_config: Option<String>,
 }
 
 impl CapturedEnv {
@@ -44,9 +40,7 @@ impl CapturedEnv {
                 "WS_CONFIG" => captured.ws_config = Some(value),
                 "XDG_CONFIG_HOME" => captured.xdg_config_home = Some(value),
                 "XDG_STATE_HOME" => captured.xdg_state_home = Some(value),
-                "XDG_DATA_HOME" => captured.xdg_data_home = Some(value),
                 "PATH" => captured.path = Some(value),
-                "REX_CONFIG" => captured.rex_config = Some(value),
                 _ => {}
             }
         }
@@ -63,9 +57,7 @@ impl CapturedEnv {
             "WS_CONFIG" => self.ws_config.as_deref(),
             "XDG_CONFIG_HOME" => self.xdg_config_home.as_deref(),
             "XDG_STATE_HOME" => self.xdg_state_home.as_deref(),
-            "XDG_DATA_HOME" => self.xdg_data_home.as_deref(),
             "PATH" => self.path.as_deref(),
-            "REX_CONFIG" => self.rex_config.as_deref(),
             _ => None,
         }
     }
@@ -76,8 +68,8 @@ impl CapturedEnv {
 }
 
 /// Immutable result of applying selection precedence to a
-/// [`CapturedEnv`]: the resolved home, config path, and state/data
-/// roots. Pure data — resolving it never constructs a Git runner or
+/// [`CapturedEnv`]: the resolved home, config path, and state
+/// root. Pure data — resolving it never constructs a Git runner or
 /// any other runtime service.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
@@ -85,8 +77,6 @@ pub struct Settings {
     pub config_path: PathBuf,
     /// State root for lock files (`$XDG_STATE_HOME/ws` or `~/.local/state/ws`).
     pub state_dir: PathBuf,
-    /// Data home (`$XDG_DATA_HOME` or `~/.local/share`).
-    pub data_dir: PathBuf,
 }
 
 impl Settings {
@@ -99,12 +89,10 @@ impl Settings {
             .unwrap_or_else(|| PathBuf::from("/"));
         let config_path = select_config_path(captured, &home, cwd);
         let state_dir = select_state_dir(captured, &home, cwd);
-        let data_dir = select_data_dir(captured, &home, cwd);
         Settings {
             home,
             config_path,
             state_dir,
-            data_dir,
         }
     }
 }
@@ -179,10 +167,6 @@ impl Context {
 
     pub fn state_dir(&self) -> &Path {
         &self.settings.state_dir
-    }
-
-    pub fn data_dir(&self) -> &Path {
-        &self.settings.data_dir
     }
 
     pub fn env_value(&self, key: &str) -> Option<&str> {
@@ -277,15 +261,6 @@ fn state_home_for(captured: &CapturedEnv, home: &Path) -> PathBuf {
     home.join(".local").join("state")
 }
 
-/// Data home: nonblank `$XDG_DATA_HOME` (tilde-expanded, absolutized),
-/// else `~/.local/share`.
-pub fn select_data_dir(captured: &CapturedEnv, home: &Path, cwd: &Path) -> PathBuf {
-    if let Some(xdg) = captured.nonblank("XDG_DATA_HOME") {
-        return paths::absolutize_lexical(&paths::expand_tilde(xdg, home), cwd);
-    }
-    home.join(".local").join("share")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -347,7 +322,7 @@ mod tests {
     }
 
     #[test]
-    fn state_and_data_selection() {
+    fn state_selection() {
         let home = Path::new("/home/u");
         let cwd = Path::new("/work");
         let e = env(&[("XDG_STATE_HOME", "/state")]);
@@ -374,27 +349,6 @@ mod tests {
             select_state_dir(&CapturedEnv::from_map(&e), home, cwd),
             PathBuf::from("/home/u/.local/state/ws")
         );
-
-        let e = env(&[("XDG_DATA_HOME", "/data")]);
-        assert_eq!(
-            select_data_dir(&CapturedEnv::from_map(&e), home, cwd),
-            PathBuf::from("/data")
-        );
-        let e = env(&[("XDG_DATA_HOME", "rel")]);
-        assert_eq!(
-            select_data_dir(&CapturedEnv::from_map(&e), home, cwd),
-            PathBuf::from("/work/rel")
-        );
-        let e = env(&[("XDG_DATA_HOME", "~/data")]);
-        assert_eq!(
-            select_data_dir(&CapturedEnv::from_map(&e), home, cwd),
-            PathBuf::from("/home/u/data")
-        );
-        let e = env(&[("XDG_DATA_HOME", "  ")]);
-        assert_eq!(
-            select_data_dir(&CapturedEnv::from_map(&e), home, cwd),
-            PathBuf::from("/home/u/.local/share")
-        );
     }
 
     #[test]
@@ -406,7 +360,6 @@ mod tests {
         assert_eq!(ctx.home(), Path::new("/home/u"));
         assert_eq!(ctx.config_path(), Path::new("/xdg/ws/config.toml"));
         assert_eq!(ctx.state_dir(), Path::new("/home/u/.local/state/ws"));
-        assert_eq!(ctx.data_dir(), Path::new("/home/u/.local/share"));
         // Blank HOME collapses to "/".
         let ctx = Context::from_env_pairs(PathBuf::from("/work"), env(&[("HOME", " ")]));
         assert_eq!(ctx.home(), Path::new("/"));

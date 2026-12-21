@@ -11,9 +11,7 @@ use crate::args::{
     ChildAddArgs, ChildRmArgs, CompleteArgs, CreateArgs, DoctorArgs, InfoArgs, ListArgs, PathArgs,
     RmArgs, StatusArgs, WorktreeAddArgs, WorktreeRmArgs,
 };
-use crate::command_spec::RexAction;
 use crate::Outcome;
-use std::path::PathBuf;
 use ws_core::context::Context;
 use ws_core::error::{WsError, WsResult};
 use ws_core::requests::{
@@ -147,124 +145,6 @@ pub fn complete(ctx: &Context, args: &CompleteArgs) -> WsResult<Outcome> {
         ctx,
         &CompleteRequest { kind: args.kind.0 },
     )?))
-}
-
-// ---------------------------------------------------------------------------
-// CLI execution boundary
-//
-// Shared inventory commands dispatch through their `HandleArgs`
-// impls with a plain `&Context` (the same impls the Nushell plugin
-// uses; see `crate::cli_parse::execute`). The rex leaves
-// additionally need the calling binary's own executable location —
-// only the CLI front door knows it — so CLI execution takes a
-// `CliContext` and returns a `CliOutcome`: shared targets receive
-// `core`, rex targets receive the install paths derived from `exe`.
-// Installer execution is gated on the `rex-install` feature.
-
-/// Inputs only a CLI front door can supply: the domain `Context`
-/// plus the absolute path of the calling `ws` binary (`None` when
-/// it cannot be located, exactly like a failed `current_exe`).
-pub struct CliContext<'a> {
-    pub core: &'a Context,
-    pub exe: Option<PathBuf>,
-}
-
-/// The result of CLI execution: the shared erased [`Outcome`] for
-/// inventory commands, or the installer's own typed outcome for
-/// `rex`. Kept separate from `Outcome` so the Nushell surface —
-/// which has no rex commands — never matches a variant it cannot
-/// produce.
-#[derive(Debug)]
-pub enum CliOutcome {
-    Standard(Outcome),
-    #[cfg(feature = "rex-install")]
-    Rex(ws_rex::install::InstallOutcome),
-}
-
-/// Execute one `rex` lifecycle action from typed parts. `force` is
-/// read only for `Setup` (the other actions' clap payloads have no
-/// such field, so `--force` there is a parse error). Installer
-/// execution is gated on the `rex-install` feature; without it this
-/// is the not-compiled-in usage error.
-#[cfg(feature = "rex-install")]
-pub fn execute_rex(
-    cli: &CliContext,
-    action: RexAction,
-    config: Option<String>,
-    force: bool,
-) -> WsResult<CliOutcome> {
-    let paths = ws_rex::install::InstallPaths {
-        ws_bin: cli.exe.as_ref().map(|e| ws_rex::install::absolute(e)),
-    };
-    let request = match action {
-        RexAction::Setup => ws_rex::install::RexInstallRequest::Setup { config, force },
-        RexAction::Status => ws_rex::install::RexInstallRequest::Status { config },
-        RexAction::Unlink => ws_rex::install::RexInstallRequest::Unlink { config },
-    };
-    Ok(CliOutcome::Rex(ws_rex::install::execute(
-        cli.core, &paths, request,
-    )?))
-}
-
-#[cfg(not(feature = "rex-install"))]
-pub fn execute_rex(
-    _cli: &CliContext,
-    _action: RexAction,
-    _config: Option<String>,
-    _force: bool,
-) -> WsResult<CliOutcome> {
-    Err(WsError::usage(
-        "rex install support is not compiled into this binary (rex-install feature)",
-    ))
-}
-
-/// The single JSON projection for a successful `ws rex` outcome:
-/// one `"status":"ok"` envelope per variant.
-#[cfg(feature = "rex-install")]
-pub fn rex_json_value(outcome: &ws_rex::install::InstallOutcome) -> serde_json::Value {
-    use ws_rex::install::InstallOutcome;
-    match outcome {
-        InstallOutcome::Setup {
-            already_linked,
-            updated,
-            link,
-            module,
-            entry_file,
-        } => serde_json::json!({
-            "status": "ok",
-            "already_linked": already_linked,
-            "updated": updated,
-            "link": link.to_string_lossy(),
-            "module": module.to_string_lossy(),
-            "entry_file": entry_file.to_string_lossy(),
-        }),
-        InstallOutcome::Status {
-            link,
-            module,
-            entry_file,
-            ws_bin,
-            ws_ok,
-        } => {
-            serde_json::json!({
-                "status": "ok",
-                "link": link.to_string_lossy(),
-                "module": module.to_string_lossy(),
-                "entry_file": entry_file.to_string_lossy(),
-                "ws_bin": ws_bin,
-                "ws_ok": ws_ok,
-            })
-        }
-        InstallOutcome::Unlink {
-            removed,
-            link,
-            entry_file,
-        } => serde_json::json!({
-            "status": "ok",
-            "link": link.to_string_lossy(),
-            "removed": removed,
-            "entry_file": entry_file.to_string_lossy(),
-        }),
-    }
 }
 
 // ---------------------------------------------------------------------------

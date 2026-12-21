@@ -262,43 +262,6 @@ pub struct CompleteArgs {
     pub kind: CompletionKindArg,
 }
 
-/// Arguments of `ws rex setup|status|unlink`. This struct carries
-/// only the flags — enough to generate the `rex` inventory row that
-/// used to be hand-written. It deliberately stays out of
-/// `command_inventory!`: the plugin tables are for handler-driven
-/// commands, and rex has no plugin surface (`nu = false`) — its
-/// handler needs the calling binary's executable location, which a
-/// `Context`-only handler cannot see. Instead its three tree
-/// leaves in `command_spec` carry per-action flag filters over
-/// this spec, and the generated clap tree builds one payload
-/// struct per action; execution goes through
-/// `crate::handlers::execute_rex` (gated on `rex-install`) against
-/// the installer in `ws-rex`. Its Nu wrappers are still generated
-/// — from the tree leaves in `command_spec` (per-action flag sets;
-/// `--force` is setup-only) over this spec — delegating to the
-/// binary through the shell-owned `rex-call` helper in `mod.nu`.
-#[derive(NuArgs, Debug, Clone, PartialEq)]
-#[nu_command(
-    name = "rex",
-    nu = false,
-    description = "Manage the optional Rex integration link"
-)]
-pub struct RexArgs {
-    #[arg(long, value_name = "PATH", help = "Rex entry file path")]
-    pub config: Option<String>,
-    #[arg(
-        long,
-        value_name = "",
-        help = "Replace a foreign file or link (setup only)"
-    )]
-    pub force: bool,
-}
-
-impl RexArgs {
-    pub const SPEC: crate::command_spec::CommandSpec =
-        crate::command_spec::ws_spec(&Self::BRIDGE_SPEC);
-}
-
 /// Generate every per-command projection from the one inventory
 /// (`command_inventory!`): the `SPEC` row, the bridge `HandleArgs`
 /// impl, and the structural `DESCRIPTOR` binding them together —
@@ -670,17 +633,12 @@ mod tests {
     /// compile-enforced per-type generation).
     #[test]
     fn registry_surfaces_agree() {
-        // Every visible CLI spec has exactly one visible tree leaf;
-        // the three rex leaves (one COMMANDS row, three tree
-        // leaves) carry their per-action flag filters structurally.
-        let mut cli_names: HashSet<&str> = COMMANDS
+        // Every visible CLI spec has exactly one visible tree leaf.
+        let cli_names: HashSet<&str> = COMMANDS
             .iter()
-            .filter(|c| c.cli && !c.hidden && c.slug != "rex")
+            .filter(|c| c.cli && !c.hidden)
             .map(|c| c.cli_name)
             .collect();
-        cli_names.insert("rex setup");
-        cli_names.insert("rex status");
-        cli_names.insert("rex unlink");
         let handled: HashSet<String> = COMMAND_TREE
             .iter()
             .filter(|n| !n.hidden)
@@ -690,27 +648,9 @@ mod tests {
             cli_names,
             handled.iter().map(|s| s.as_str()).collect::<HashSet<_>>()
         );
-        // `--force` is setup-only, bound at leaf construction —
-        // not re-parsed from path strings at dispatch time.
-        for (path, force_ok) in [
-            (&["rex", "setup"][..], true),
-            (&["rex", "status"][..], false),
-            (&["rex", "unlink"][..], false),
-        ] {
-            let node = COMMAND_TREE
-                .iter()
-                .find(|n| n.path == path)
-                .unwrap_or_else(|| panic!("no rex leaf at {path:?}"));
-            assert_eq!(node.allows_flag("force"), force_ok, "{path:?} --force");
-        }
-
-        // Every registered command except rex (CLI-only lifecycle)
-        // has signature metadata, reached through its descriptor.
-        let command_slugs: HashSet<&str> = COMMANDS
-            .iter()
-            .filter(|c| c.slug != "rex")
-            .map(|c| c.slug)
-            .collect();
+        // Every registered command has signature metadata, reached
+        // through its descriptor.
+        let command_slugs: HashSet<&str> = COMMANDS.iter().map(|c| c.slug).collect();
         let metas: HashSet<&str> = DESCRIPTORS.iter().map(|d| d.spec.slug).collect();
         assert_eq!(command_slugs, metas);
         for desc in DESCRIPTORS {

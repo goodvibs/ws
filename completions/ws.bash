@@ -58,9 +58,6 @@ _ws() {
             "worktree add:-d") skip_next=1 ;;
             "worktree add:--parent") skip_next=1 ;;
             "worktree add:-p") skip_next=1 ;;
-            "rex setup:--config") skip_next=1 ;;
-            "rex status:--config") skip_next=1 ;;
-            "rex unlink:--config") skip_next=1 ;;
             esac
             continue
         fi
@@ -74,14 +71,10 @@ _ws() {
             ":rm") cmd="rm"; consumed=1 ;;
             ":status") cmd="status"; consumed=1 ;;
             ":doctor") cmd="doctor"; consumed=1 ;;
-            ":rex") cmd="rex"; consumed=1 ;;
             "child:add") cmd="child add"; consumed=1 ;;
             "child:rm") cmd="child rm"; consumed=1 ;;
             "worktree:add") cmd="worktree add"; consumed=1 ;;
             "worktree:rm") cmd="worktree rm"; consumed=1 ;;
-            "rex:setup") cmd="rex setup"; consumed=1 ;;
-            "rex:status") cmd="rex status"; consumed=1 ;;
-            "rex:unlink") cmd="rex unlink"; consumed=1 ;;
         esac
         if [[ $consumed == 0 ]]; then
             pos=$((pos+1))
@@ -112,16 +105,12 @@ _ws() {
         "worktree add:--base"|"worktree add:-b" ) return ;;
         "worktree add:--dest"|"worktree add:-d" ) _ws_reply_file "$cur"; return ;;
         "worktree add:--parent"|"worktree add:-p" ) _ws_complete_dynamic targets "$cur"; return ;;
-        "rex setup:--config" ) return ;;
-        "rex status:--config" ) return ;;
-        "rex unlink:--config" ) return ;;
     esac
     if [[ $cur == -* ]]; then
         case "$cmd" in
             "") _ws_reply_words "-h" "--help" "-V" "--version" "--json" ;;
             "child") _ws_reply_words "-h" "--help" "--json" ;;
             "worktree") _ws_reply_words "-h" "--help" "--json" ;;
-            "rex") _ws_reply_words "-h" "--help" "--json" ;;
             "list") _ws_reply_words "-h" "--help" "--group" "-g" "--kind" "-k" "--json" ;;
             "info") _ws_reply_words "-h" "--help" "--json" ;;
             "path") _ws_reply_words "-h" "--help" "--pick" "-p" "--lenient" "--json" ;;
@@ -133,17 +122,13 @@ _ws() {
             "rm") _ws_reply_words "-h" "--help" "--recursive" "-r" "--force" "-f" "--dry-run" "--json" ;;
             "status") _ws_reply_words "-h" "--help" "--json" ;;
             "doctor") _ws_reply_words "-h" "--help" "--json" ;;
-            "rex setup") _ws_reply_words "-h" "--help" "--config" "--force" "--json" ;;
-            "rex status") _ws_reply_words "-h" "--help" "--config" "--json" ;;
-            "rex unlink") _ws_reply_words "-h" "--help" "--config" "--json" ;;
         esac
         return
     fi
     case "$cmd" in
-        "") if [[ $pos == 0 ]]; then _ws_reply_words "list" "info" "path" "create" "child" "worktree" "rm" "status" "doctor" "rex" "help"; fi ;;
+        "") if [[ $pos == 0 ]]; then _ws_reply_words "list" "info" "path" "create" "child" "worktree" "rm" "status" "doctor" "help"; fi ;;
         "child") if [[ $pos == 0 ]]; then _ws_reply_words "add" "rm"; fi ;;
         "worktree") if [[ $pos == 0 ]]; then _ws_reply_words "add" "rm"; fi ;;
-        "rex") if [[ $pos == 0 ]]; then _ws_reply_words "setup" "status" "unlink"; fi ;;
         "list") ;;
         "info")
             if [[ $pos == 0 ]]; then _ws_complete_dynamic targets "$cur"; fi
@@ -173,9 +158,6 @@ _ws() {
             if [[ $pos == 0 ]]; then _ws_complete_dynamic targets "$cur"; fi
             ;;
         "doctor") ;;
-        "rex setup") ;;
-        "rex status") ;;
-        "rex unlink") ;;
     esac
 }
 

@@ -4,13 +4,12 @@
 #
 # Register the plugin once (`plugin add nu_plugin_ws`); this module is
 # then autoloaded. The standalone `ws` binary shares the same core for
-# non-Nushell shells; the `rex` lifecycle commands below delegate to it.
+# non-Nushell shells.
 #
 # Shell-owned extras live here: `main`/`help` entry points, `cd`, scoped
-# `exec`, the interactive picker behind `path --pick`, and the `rex-call`
-# transport the generated `rex *` wrappers delegate through. Group
-# commands (`child`, `worktree`, `rex`) and the `rex *` wrappers are
-# generated from the command tree like every leaf.
+# `exec`, and the interactive picker behind `path --pick`. Group
+# commands (`child`, `worktree`) are generated from the command tree
+# like every leaf.
 
 use complete.nu [complete-targets complete-groups complete-kinds]
 
@@ -137,25 +136,6 @@ export def status [
 export def doctor []: nothing -> list<record> {
     ws-core-doctor
 }
-# Manage the optional Rex integration link
-export def "rex setup" [
-    --config: string  # Rex entry file path
-    --force           # Replace a foreign file or link (setup only)
-]: nothing -> record {
-    rex-call setup --config=$config --force=$force
-}
-# Manage the optional Rex integration link
-export def "rex status" [
-    --config: string  # Rex entry file path
-]: nothing -> record {
-    rex-call status --config=$config
-}
-# Manage the optional Rex integration link
-export def "rex unlink" [
-    --config: string  # Rex entry file path
-]: nothing -> record {
-    rex-call unlink --config=$config
-}
 # `ws child` subcommands: child add, child rm.
 export def child [] {
     error make {msg: "usage: ws child add|rm ...", code: "usage"}
@@ -163,10 +143,6 @@ export def child [] {
 # `ws worktree` subcommands: worktree add, worktree rm.
 export def worktree [] {
     error make {msg: "usage: ws worktree add|rm ...", code: "usage"}
-}
-# Manage the optional Rex integration link
-export def rex [] {
-    error make {msg: "usage: ws rex setup|status|unlink ...", code: "usage"}
 }
 # GENERATED-END
 
@@ -181,7 +157,7 @@ export def main [
 }
 
 # Show module help, or native Nushell help for a command/group topic
-# (`ws help`, `ws help rex`, `ws help child add`, ...), mirroring the
+# (`ws help`, `ws help child add`, ...), mirroring the
 # standalone CLI's `help` command for this shell's actual surface —
 # including Nu-only commands (`cd`, `exec`) and excluding CLI-only
 # flags (`--json`) the Nu wrappers do not accept. Bare `ws help` is
@@ -198,21 +174,6 @@ export def help [...topic: string] {
         error make {msg: $"unknown help topic: ($topic | str join ' ')", code: "usage"}
     }
     help commands ws ...$topic
-}
-
-# Transport for the generated `rex *` wrappers: run one lifecycle action
-# through the binary, returning its JSON result as a record; failures
-# keep the stable domain error code.
-def rex-call [action: string, --config: string, --force]: nothing -> record {
-    mut args = [$action]
-    if $config != null { $args = $args ++ ["--config" $config] }
-    if $force { $args = $args ++ ["--force"] }
-    let result = (^ws rex ...$args --json | complete)
-    if $result.exit_code != 0 {
-        let err = ($result.stderr | from json)
-        error make {msg: $err.message, code: $err.code}
-    }
-    $result.stdout | from json
 }
 
 # Resolve a workspace target to its canonical path (defaults to PWD, or --pick to fuzzy-select).

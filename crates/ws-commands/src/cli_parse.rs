@@ -18,24 +18,20 @@
 //! `ws-nu`/`ws-gen` never compile clap — and `ws-gen` can regenerate
 //! the tree without compiling its own output.
 
-use std::path::PathBuf;
-
 use clap::error::ErrorKind;
 use clap::Parser;
 use nu_bridge::HandleArgs;
 use ws_core::context::Context;
 use ws_core::error::{ErrorCode, WsResult};
 
-use crate::command_spec::RexAction;
 use crate::diagnostic::Diagnostic;
-use crate::handlers::{execute_rex, CliContext, CliOutcome};
 
 #[rustfmt::skip]
 mod generated {
     include!("cli_tree.gen.rs");
 }
 
-pub use generated::{ChildCmd, Cli, Cmd, RexCmd, WorktreeCmd};
+pub use generated::{ChildCmd, Cli, Cmd, WorktreeCmd};
 
 /// The outcome of parsing one argv: rendered help text (front door
 /// prints it to stdout, exit 0), a version request (front door
@@ -113,40 +109,25 @@ pub fn parse(argv: &[String]) -> Result<CliParse, CliFailure> {
 }
 
 /// Execute one parsed command: shared variants go through the same
-/// `HandleArgs` impls the Nushell plugin uses; rex variants call the
-/// typed installer entry with their payload fields. `exe` is the
-/// calling binary's own location (only rex execution consumes it).
-pub fn execute(ctx: &Context, exe: Option<PathBuf>, cmd: &Cmd) -> WsResult<CliOutcome> {
-    let cli_ctx = CliContext { core: ctx, exe };
-    let standard = |outcome: WsResult<crate::Outcome>| outcome.map(CliOutcome::Standard);
+/// `HandleArgs` impls the Nushell plugin uses.
+pub fn execute(ctx: &Context, cmd: &Cmd) -> WsResult<crate::Outcome> {
     match cmd {
-        Cmd::List(args) => standard(args.handle(ctx)),
-        Cmd::Info(args) => standard(args.handle(ctx)),
-        Cmd::Path(args) => standard(args.handle(ctx)),
-        Cmd::Create(args) => standard(args.handle(ctx)),
+        Cmd::List(args) => args.handle(ctx),
+        Cmd::Info(args) => args.handle(ctx),
+        Cmd::Path(args) => args.handle(ctx),
+        Cmd::Create(args) => args.handle(ctx),
         Cmd::Child { cmd } => match cmd {
-            generated::ChildCmd::Add(args) => standard(args.handle(ctx)),
-            generated::ChildCmd::Rm(args) => standard(args.handle(ctx)),
+            generated::ChildCmd::Add(args) => args.handle(ctx),
+            generated::ChildCmd::Rm(args) => args.handle(ctx),
         },
         Cmd::Worktree { cmd } => match cmd {
-            generated::WorktreeCmd::Add(args) => standard(args.handle(ctx)),
-            generated::WorktreeCmd::Rm(args) => standard(args.handle(ctx)),
+            generated::WorktreeCmd::Add(args) => args.handle(ctx),
+            generated::WorktreeCmd::Rm(args) => args.handle(ctx),
         },
-        Cmd::Rm(args) => standard(args.handle(ctx)),
-        Cmd::Status(args) => standard(args.handle(ctx)),
-        Cmd::Doctor(args) => standard(args.handle(ctx)),
-        Cmd::Complete(args) => standard(args.handle(ctx)),
-        Cmd::Rex { cmd } => match cmd {
-            generated::RexCmd::Setup(args) => {
-                execute_rex(&cli_ctx, RexAction::Setup, args.config.clone(), args.force)
-            }
-            generated::RexCmd::Status(args) => {
-                execute_rex(&cli_ctx, RexAction::Status, args.config.clone(), false)
-            }
-            generated::RexCmd::Unlink(args) => {
-                execute_rex(&cli_ctx, RexAction::Unlink, args.config.clone(), false)
-            }
-        },
+        Cmd::Rm(args) => args.handle(ctx),
+        Cmd::Status(args) => args.handle(ctx),
+        Cmd::Doctor(args) => args.handle(ctx),
+        Cmd::Complete(args) => args.handle(ctx),
     }
 }
 
@@ -226,7 +207,6 @@ mod tests {
             .spec
             .flags
             .iter()
-            .filter(|f| node.allows_flag(f.long))
             .map(|f| (f.long.to_string(), f.short, f.takes_value))
             .collect();
         flags.sort();
@@ -312,7 +292,7 @@ mod tests {
             // exactly its flags as members, and no unexpected groups
             // survive beyond the implicit per-struct derive groups.
             let mut spec_groups: Vec<(&str, Vec<String>)> = Vec::new();
-            for flag in node.spec.flags.iter().filter(|f| node.allows_flag(f.long)) {
+            for flag in node.spec.flags.iter() {
                 if let Some(group) = flag.group {
                     let pos = match spec_groups.iter().position(|(name, _)| *name == group) {
                         Some(pos) => pos,
@@ -418,26 +398,6 @@ mod tests {
         match parse(&argv(&["list"])) {
             Ok(CliParse::Run { json, .. }) => assert!(!json),
             _ => panic!("plain list must parse as a run"),
-        }
-    }
-
-    #[test]
-    fn rex_payloads_reject_force_off_setup() {
-        // `status`/`unlink` payloads have no `force` field, so clap
-        // rejects the flag at parse time; `setup` accepts it.
-        let failure = parse(&argv(&["rex", "status", "--force"]))
-            .err()
-            .expect("status --force rejected");
-        assert!(failure.diagnostic.message.contains("--force"));
-        match parse(&argv(&["rex", "setup", "--force"])) {
-            Ok(CliParse::Run {
-                cmd:
-                    Cmd::Rex {
-                        cmd: generated::RexCmd::Setup(args),
-                    },
-                ..
-            }) => assert!(args.force),
-            _ => panic!("setup --force must parse"),
         }
     }
 }

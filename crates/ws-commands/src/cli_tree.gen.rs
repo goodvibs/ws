@@ -37,11 +37,6 @@ pub enum Cmd {
     Doctor(crate::args::DoctorArgs),
     #[command(name = "complete", about = "Completion candidates for shells (hidden data source)", hide = true)]
     Complete(crate::args::CompleteArgs),
-    #[command(name = "rex", about = "Manage the optional Rex integration link")]
-    Rex {
-        #[command(subcommand)]
-        cmd: RexCmd,
-    },
 }
 
 #[derive(clap::Subcommand)]
@@ -58,34 +53,4 @@ pub enum WorktreeCmd {
     Add(crate::args::WorktreeAddArgs),
     #[command(name = "rm", about = "Remove a linked git worktree (branch kept)")]
     Rm(crate::args::WorktreeRmArgs),
-}
-
-#[derive(Debug, Clone, PartialEq, clap::Args)]
-pub struct RexSetupArgs {
-    #[arg(long, value_name = "PATH", help = "Rex entry file path")]
-    pub config: Option<String>,
-    #[arg(long, help = "Replace a foreign file or link (setup only)")]
-    pub force: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, clap::Args)]
-pub struct RexStatusArgs {
-    #[arg(long, value_name = "PATH", help = "Rex entry file path")]
-    pub config: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, clap::Args)]
-pub struct RexUnlinkArgs {
-    #[arg(long, value_name = "PATH", help = "Rex entry file path")]
-    pub config: Option<String>,
-}
-
-#[derive(clap::Subcommand)]
-pub enum RexCmd {
-    #[command(name = "setup", about = "Manage the optional Rex integration link")]
-    Setup(RexSetupArgs),
-    #[command(name = "status", about = "Manage the optional Rex integration link")]
-    Status(RexStatusArgs),
-    #[command(name = "unlink", about = "Manage the optional Rex integration link")]
-    Unlink(RexUnlinkArgs),
 }

@@ -89,10 +89,9 @@ end
 complete -c ws -s h -l help -d 'Show help' -f
 complete -c ws -l json -d 'Emit one JSON value on stdout' -f
 complete -c ws -n '__fish_use_subcommand' -s V -l version -d 'Print version' -f
-complete -c ws -n '__fish_use_subcommand' -a 'list info path create child worktree rm status doctor rex help' -f
+complete -c ws -n '__fish_use_subcommand' -a 'list info path create child worktree rm status doctor help' -f
 complete -c ws -n '_ws_exact_path child' -a 'add rm' -f
 complete -c ws -n '_ws_exact_path worktree' -a 'add rm' -f
-complete -c ws -n '_ws_exact_path rex' -a 'setup status unlink' -f
 complete -c ws -n '_ws_at_path list' -f
 complete -c ws -n '_ws_at_path list' -l group -s g -d 'Filter by configured group name' -r -f -a '(ws complete groups)'
 complete -c ws -n '_ws_at_path list' -l kind -s k -d 'Filter by kind (default, repo, worktree)' -r -f -a '(ws complete kinds)'
@@ -130,10 +129,3 @@ complete -c ws -n '_ws_at_path rm' -l dry-run -d 'Preview the removal without mu
 complete -c ws -n '_ws_first_positional status --' -a '(ws complete targets)' -f
 complete -c ws -n '_ws_at_path status' -f
 complete -c ws -n '_ws_at_path doctor' -f
-complete -c ws -n '_ws_at_path rex setup' -f
-complete -c ws -n '_ws_at_path rex setup' -l config -d 'Rex entry file path' -r
-complete -c ws -n '_ws_at_path rex setup' -l force -d 'Replace a foreign file or link (setup only)' -f
-complete -c ws -n '_ws_at_path rex status' -f
-complete -c ws -n '_ws_at_path rex status' -l config -d 'Rex entry file path' -r
-complete -c ws -n '_ws_at_path rex unlink' -f
-complete -c ws -n '_ws_at_path rex unlink' -l config -d 'Rex entry file path' -r

@@ -4,9 +4,9 @@ Optional integration, no Nu runtime. The Lua plugin is **stateless**: it persist
 
 ## Entrypoints and responsibilities
 
-The palette (and `rex do`) dispatches registered Rex actions with structured arguments. Setup, status and unlink run locally even when Rex isn't running or the module hasn't been loaded. Lua owns native pickers, layout callbacks and live Rex RPCs, and calls ordinary `ws` operations for workspace data/mutations. There is no helper binary, registry, or coordinator; neither side re-enters the other. No shell interpolation of paths/prompts. For relative paths from a shell, resolve selector semantics against the originating CLI context; never substitute the Rex server cwd.
+The palette (and `rex do`) dispatches registered Rex actions with structured arguments. The plugin is pure Lua with no Rust surface — there are no `ws rex` commands; it execs an installed `ws` binary (`--json`). Lua owns native pickers, layout callbacks and live Rex RPCs, and calls ordinary `ws` operations for workspace data/mutations. There is no helper binary, registry, or coordinator; neither side re-enters the other. No shell interpolation of paths/prompts. For relative paths from a shell, resolve selector semantics against the originating CLI context; never substitute the Rex server cwd.
 
-The Rust surface is exactly three commands: `ws rex setup|status|unlink` (the installer, in `crates/ws-rex`). Everything session-shaped (`open`, worktree create, picker) is a Lua action invoked via `rex do`, not a CLI command.
+Everything session-shaped (`open`, worktree create, picker) is a Lua action invoked via `rex do`, not a CLI command — indeed there is no rex-shaped CLI surface at all.
 
 - `workspace_session_open` (`path`, `agent_model/mode/prompt`): resolve the canonical workspace path via `ws path`, build the layout payload, issue exactly one `session.create`, select the new session when interactive. Always creates. Sessions are not tracked by workspace, so there is no selecting by ID through this plugin — use Rex's native session UI to switch. Unknown action arguments and unknown `M.open` options are rejected before any `ws` call or RPC.
 - `workspace_session_picker`: list workspaces via `ws list`, pick one (item IDs are entry paths, never labels), then open — which creates a new session. Picker cancellation creates nothing. Detail text is group/kind/children only; there is no "already open" indicator.
@@ -29,13 +29,21 @@ If worktree/workspace creation succeeded before a session-open failure, the crea
 
 Open success returns `{path, session_id}`. Picker items display readable names; their identifiers are entry paths, never labels.
 
-## Installer: `ws rex setup|status|unlink`
+## Installation (pure Lua)
 
-Select the Rex entry file by `--config`, then `REX_CONFIG`, then `$XDG_CONFIG_HOME/rex/init.lua`, then `$HOME/.config/rex/init.lua`. Setup links the shipped Lua module as `ws_rex.lua` **beside** that entry file and prints `require("ws_rex").setup()`; it never edits the entry file. Repeated setup is a no-op on its own link. Replacing a foreign file/link requires explicit setup `--force`; never replace a directory. `status` is a report command: when inspection succeeds it prints the report (including a broken `ws` binding) to stdout and exits 0 — check `ws_ok` in `--json` rather than the exit code; only failed inspections (not linked, unreadable module) exit nonzero with empty stdout. Setup `--json` additionally reports `already_linked` and `updated`; unlink `--json` reports `entry_file` alongside `removed`. Default bindings are Ctrl+Shift+P (picker) and Ctrl+Shift+W (new worktree); both are configurable.
+There is no installer in the `ws` binary and no `ws rex` command set. The plugin is the single hand-written Lua file `integrations/rex/ws.lua`; it finds `ws` via `setup({ ws_bin = ... })`, then `$WS_BIN`, then bare `ws` on `PATH`. Set an absolute `ws_bin` when Rex may launch without your shell `PATH` (e.g. from Finder on macOS, where `~/.local/bin` is typically absent) — that is the only configuration most installs need.
 
-The installed module is rendered, not copied raw: setup takes the template embedded in the `ws` binary (no filesystem template search and no override), removes the template's single placeholder line, and prepends a banner plus the absolute `ws` binding as a quoted Lua literal. There is no integrity digest and no artifact classification: `status` parses the binding back out of the installed module (quoted-literal form) and reports `ws_bin`/`ws_ok`, and setup rewrites the installed module whenever the freshly rendered bytes differ, publishing via a sibling temp file + rename — hand edits to a recognizable module included, so back them up if you care. The one recognition gate: a pre-existing module without the banner+binding preamble (raw template or older formats) is refused without a one-time `--force`. The only overwrite protections are at the link path: setup refuses a foreign file/link without `--force` (before writing anything) and never replaces a directory, even with `--force`; unlink removes only its own symlink. `--force` is setup-only and rejected structurally for the other actions.
+From a checkout, `./install.sh --rex` (opt-in) symlinks `ws.lua` as `ws_rex.lua` beside your Rex entry file — `$REX_CONFIG`'s directory if set, else `$XDG_CONFIG_HOME/rex/init.lua`'s directory, else `~/.config/rex` — and prints the line to add. It never edits the entry file, and it refuses to replace a directory at the link path:
 
-Upgrading an older installation: run `ws rex setup` (a current-format installation is upgraded in place; an unrecognized module needs one `ws rex setup --force`), then `rex config check` and `rex config reload` (a running Rex keeps the previously loaded Lua until reload). Back up any hand edits to the installed module first if you care about them.
+```lua
+require("ws_rex").setup({ ws_bin = "/absolute/path/to/ws" })
+```
+
+Manually, symlink (or copy) `integrations/rex/ws.lua` to `ws_rex.lua` in the same directory as `init.lua`, add the line above, then run `rex config check` and `rex config reload`. Homebrew users without a checkout: copy `ws.lua` from this repo the same way. Uninstall is deleting the `ws_rex.lua` link/copy and the `require` line. Upgrading a symlinked install is `git pull` + `rex config reload` (a running Rex keeps the previously loaded Lua until reload); the checkout must stay in place for a symlink install — copy the file instead if it cannot.
+
+### Migrating from the old embedded installer
+
+Older installs put a rendered `ws_rex.lua` symlink (pointing at `~/.local/share/ws/rex/ws.lua`, generated by the removed `ws rex setup`) beside `init.lua`, with a bare `require("ws_rex").setup()` that relied on the packaged absolute `ws` binding. Re-run `./install.sh --rex` to relink the pure-Lua module, and add an absolute `ws_bin` to your `setup()` call — without it, a GUI-launched Rex falls back to bare `ws` on `PATH` and will typically fail to find it. The orphaned rendered module under the data dir may be deleted. `ws rex setup|status|unlink` no longer exist.
 
 ## Verification
 
@@ -43,10 +51,9 @@ Use temporary HOME/XDG directories and a private Rex server/socket (`tests/rust_
 
 Invariants the suites pin:
 
-- Setup twice with `--config` outside the default directory, then status and unlink: only the link beside the selected entry is installed/removed; entry file bytes unchanged; an unrelated replacement link survives unlink.
+- The smoke's sandbox setup symlinks the module beside its entry file and leaves the entry bytes unchanged; `install.sh --rex` refuses to replace a directory at the link path.
 - Opening the same workspace twice plus a second workspace yields three distinct session IDs and no registry file under the state home; after a server restart a previously opened workspace still gets a fresh session.
 - A custom layout throwing after a successful worktree add leaves the worktree with session-only retry guidance and no session; a lost creation ack issues exactly one create RPC with "may have been created" guidance pointing at `rex ls --short=false`.
 - Plain `ws rm` on a workspace with open sessions removes the directory and leaves every session live.
-- A locally edited current-format module is overwritten by plain setup; a raw-template or otherwise unrecognized module is refused without `--force`.
 
-Run the end-to-end workflows with no Nu runtime on the product PATH (the GUI-PATH case the binding exists for). Test drivers may use Nu independently.
+Run the end-to-end workflows with no Nu runtime on the product PATH (the GUI-PATH case `WS_BIN`/`ws_bin` exists for). Test drivers may use Nu independently.

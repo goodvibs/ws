@@ -3,7 +3,7 @@ name = "ws-gen"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Regenerate the checked-in shell surfaces (mod.nu wrappers, Rex Lua argv) from the ws-commands registry"
+description = "Regenerate the checked-in shell surfaces (mod.nu wrappers, completions, CLI tree) from the ws-commands registry"
 
 [[bin]]
 name = "ws-gen"

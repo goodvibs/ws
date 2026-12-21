@@ -30,7 +30,7 @@ def error-code [action: closure] {
 }
 
 def main [] {
-    # Freshly built binaries (for `ws --version` / rex delegation below).
+    # Freshly built binaries (for the `ws --version` agreement check below).
     let debug_bin = ($env.FILE_PWD | path dirname | path join target debug)
     isolated 'rust interfaces' {
         let root = ($env.HOME | path dirname)
@@ -137,26 +137,21 @@ def main [] {
         assert (($branches | str contains 'feat/x'))
 
         # module entry point: bare `ws` is nu module help, not CLI usage;
-        # --version agrees with the binary; rex wrappers delegate to it
+        # --version agrees with the binary
         let bare = (ws)
         assert (($bare | describe) starts-with 'string')
         assert ($bare | str contains 'doctor')
         assert (not ($bare | str contains 'USAGE:'))
         with-env {PATH: ($env.PATH | prepend $debug_bin | uniq)} {
             assert equal (ws --version) (^ws --version | str trim)
-            assert equal (error-code { ws rex status }) io
             # Bare groups exist as commands (generated from the tree):
             # usage errors with the binary's message and code, not
             # parser extra-positional fall-through to `main`.
-            assert equal (error-code { ws rex }) usage
             rejects 'usage: ws child add|rm ...' { ws child }
             rejects 'usage: ws worktree add|rm ...' { ws worktree }
-            rejects 'usage: ws rex setup|status|unlink ...' { ws rex }
             # `ws help [topic]` mirrors the binary's help command, but
             # rendered natively for this shell's surface: no `--json`
             # (a CLI-only flag), and Nu-only `cd` resolves.
-            assert ((ws help rex) | str contains 'rex setup')
-            assert ((ws help rex setup) | str contains '--force')
             assert ((ws help child add) | str contains 'child add')
             assert (not ((ws help list) | str contains '--json'))
             assert ((ws help cd) | str contains 'cd')
@@ -164,11 +159,10 @@ def main [] {
             # The original regression, automated: group `--help`
             # parses and lists subcommands (typed leaves capture
             # their help text via `any`).
-            assert ((ws rex --help) | str contains 'rex setup')
             assert ((ws child --help) | str contains 'child add')
             assert ((ws worktree --help) | str contains 'worktree add')
-            let rex_setup_help: any = (ws rex setup --help)
-            assert ($rex_setup_help | str contains '--force')
+            let worktree_add_help: any = (ws worktree add --help)
+            assert ($worktree_add_help | str contains '--repo')
         }
     }
     print 'rust interfaces: ok'

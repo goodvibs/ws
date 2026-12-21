@@ -1,7 +1,13 @@
 -- Rex integration for `ws` (workspace & worktree sessions).
 --
 -- Usage in ~/.config/rex/init.lua:
---   require("ws_rex").setup()
+--   require("ws_rex").setup({ ws_bin = "/path/to/ws" })
+--
+-- Install by symlinking this file as `ws_rex.lua` beside init.lua
+-- (see `./install.sh --rex` or docs/rex.md). The `ws` binary is
+-- resolved via setup({ ws_bin = ... }), then $WS_BIN, then bare `ws`
+-- on PATH — set an absolute ws_bin when Rex is launched from a GUI,
+-- where PATH may not contain the `ws` install directory.
 --
 -- `ws` owns on-disk workspace discovery, creation, worktree lifecycle, and
 -- removal guardrails. This plugin owns terminal lifecycle and layout.
@@ -10,55 +16,30 @@
 
 local M = {}
 
--- Bound by `ws rex setup` (or the installer), independent of GUI PATH.
--- Setup embeds this exact template, removes the `nil`
--- placeholder line below, and prepends a banner plus the quoted
--- absolute-path binding literal (`ws rex status` parses it back
--- to report the bound binary). Setup rewrites the installed
--- module whenever the rendered bytes differ, so do not edit the
--- installed copy. Keep the placeholder line verbatim: the
--- installer removes it by line prefix.
-local PACKAGED_WS_BIN = nil
-
--- stylua: ignore start
--- GENERATED-BEGIN: argv prefixes and flag spellings from the ws-core registry (codegen.rs). Do not edit by hand; regenerate with: cargo run -p ws-gen -- rex-lua
+-- `ws` argv prefixes and flag spellings for the commands this plugin
+-- calls. Hand-maintained: keep in sync with the CLI surface (the
+-- smoke test exercises these against a real `ws` binary).
 local WS_COMMANDS = {
-    list = { "list" },
-    info = { "info" },
-    path = { "path" },
-    create = { "create" },
-    child_add = { "child", "add" },
-    child_rm = { "child", "rm" },
-    worktree_add = { "worktree", "add" },
-    worktree_rm = { "worktree", "rm" },
-    rm = { "rm" },
-    status = { "status" },
-    doctor = { "doctor" },
+  list = { "list" },
+  path = { "path" },
+  create = { "create" },
+  worktree_add = { "worktree", "add" },
 }
 
 local WS_FLAGS = {
-    list = { group = "--group", kind = "--kind" },
-    info = {},
-    path = {},
-    create = { group = "--group", git = "--git" },
-    child_add = { parent = "--parent", owned = "--owned" },
-    child_rm = { parent = "--parent", delete = "--delete", force = "--force", dry_run = "--dry-run" },
-    worktree_add = { repo = "--repo", base = "--base", dest = "--dest", parent = "--parent" },
-    worktree_rm = { force = "--force", dry_run = "--dry-run" },
-    rm = { recursive = "--recursive", force = "--force", dry_run = "--dry-run" },
-    status = {},
-    doctor = {},
+  list = { group = "--group", kind = "--kind" },
+  path = {},
+  create = { group = "--group", git = "--git" },
+  worktree_add = { repo = "--repo", base = "--base", parent = "--parent" },
 }
 
 local function argv_for(key)
-    local argv = {}
-    for _, a in ipairs(WS_COMMANDS[key]) do
-        table.insert(argv, a)
-    end
-    return argv
+  local argv = {}
+  for _, a in ipairs(WS_COMMANDS[key]) do
+    table.insert(argv, a)
+  end
+  return argv
 end
--- GENERATED-END
--- stylua: ignore end
 
 local function home_dir()
   return os.getenv("HOME") or ""
@@ -121,8 +102,7 @@ local function ws_bin(opts)
   if explicit ~= "" then
     return expand_path(explicit)
   end
-  assert(PACKAGED_WS_BIN, "Run ws rex setup to bind the ws executable")
-  return PACKAGED_WS_BIN
+  return "ws"
 end
 
 local function exec_env(opts)

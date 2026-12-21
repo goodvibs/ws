@@ -1,10 +1,10 @@
 //! Generated shell surfaces, derived from the structural descriptors.
 //!
-//! The mechanical `mod.nu` wrappers and the Rex Lua plugin's `ws` argv
-//! table are emitted from each descriptor's signature metadata (the
-//! same metadata the plugin builds signatures from) by these
-//! functions. `cargo run -p ws-gen` regenerates the checked-in marked
-//! regions; the tests below pin them byte-for-byte.
+//! The mechanical `mod.nu` wrappers are emitted from each
+//! descriptor's signature metadata (the same metadata the plugin
+//! builds signatures from) by these functions. `cargo run -p ws-gen`
+//! regenerates the checked-in marked regions; the tests below pin
+//! them byte-for-byte.
 
 use crate::args::DESCRIPTORS;
 use crate::command_spec::{
@@ -20,8 +20,8 @@ fn plugin_name(desc: &CommandDescriptor) -> String {
 
 /// The generated region of `nu/ws/mod.nu`: pass-through wrappers for every
 /// registered command except `complete` (Nu-internal, no public wrapper),
-/// wrappers for the custom `rex *` leaves, and one command per command
-/// group — the full tree, not only its handler leaves.
+/// and one command per command group — the full tree, not only its
+/// handler leaves.
 ///
 /// Shell-owned commands (`path`, which owns `--pick` in the shell)
 /// contribute their *noninteractive* surface here as a private helper
@@ -32,14 +32,8 @@ fn plugin_name(desc: &CommandDescriptor) -> String {
 /// generation needs — exposure, shell ownership, return shape — is
 /// read structurally from each descriptor; no table is joined by name.
 ///
-/// `rex *` has no plugin surface (`nu = false` on `RexArgs`), so its
-/// wrappers delegate to the shell-owned `rex-call` transport helper
-/// below the generated region, which shells out to the `ws` binary.
-/// Their flags are the tree leaves' per-action filters over the one
-/// `RexArgs` spec, so the Nu signatures cannot drift from the CLI's.
-///
-/// Group commands (`child`, `worktree`, `rex`) exist because Nushell
-/// has no implicit group nodes: a bare `ws rex` otherwise falls
+/// Group commands (`child`, `worktree`) exist because Nushell
+/// has no implicit group nodes: a bare `ws child` otherwise falls
 /// through to module `main` and dies in the parser as an extra
 /// positional before any `ws` code runs. Accepted divergence: the
 /// binary's bare-group errors are clap-rendered (stderr, exit 2),
@@ -65,13 +59,6 @@ pub fn mod_nu_region() -> String {
             out.push_str(&wrapper(desc, meta));
         }
     }
-    for node in COMMAND_TREE
-        .iter()
-        .filter(|n| !n.hidden && n.path.first() == Some(&"rex"))
-    {
-        out.push('\n');
-        out.push_str(&rex_wrapper(node));
-    }
     for group in tree_groups() {
         out.push('\n');
         out.push_str(&group_wrapper(&group));
@@ -79,8 +66,8 @@ pub fn mod_nu_region() -> String {
     out
 }
 
-/// Tree prefixes that are groups, not leaves (`child`, `worktree`,
-/// `rex`), in first-appearance order.
+/// Tree prefixes that are groups, not leaves (`child`, `worktree`),
+/// in first-appearance order.
 fn tree_groups() -> Vec<Vec<&'static str>> {
     let leaf_paths: Vec<&[&str]> = COMMAND_TREE.iter().map(|n| n.path).collect();
     let mut groups: Vec<Vec<&'static str>> = Vec::new();
@@ -126,12 +113,8 @@ fn wrapper(desc: &CommandDescriptor, meta: &SigMeta) -> String {
     wrapper_as(desc, meta, &format!("export def {name}"), meta.description)
 }
 
-/// Signature parameters and the `--long=$var` call arguments for them,
-/// optionally filtered to a leaf's allowed flag set (`rex *` leaves).
-fn sig_params(
-    meta: &SigMeta,
-    allowed: Option<&[&str]>,
-) -> (Vec<(String, &'static str)>, Vec<String>) {
+/// Signature parameters and the `--long=$var` call arguments for them.
+fn sig_params(meta: &SigMeta) -> (Vec<(String, &'static str)>, Vec<String>) {
     let mut params: Vec<(String, &str)> = Vec::new();
     let mut call_args: Vec<String> = Vec::new();
     for p in meta.positionals {
@@ -146,9 +129,6 @@ fn sig_params(
         call_args.push(format!("${}", p.name));
     }
     for f in meta.flags {
-        if allowed.is_some_and(|a| !a.contains(&f.long)) {
-            continue;
-        }
         let var = f.long.replace('-', "_");
         let short = match f.short {
             Some(c) => format!(" (-{c})"),
@@ -196,7 +176,7 @@ fn render_def(
 }
 
 fn wrapper_as(desc: &CommandDescriptor, meta: &SigMeta, head: &str, comment: &str) -> String {
-    let (params, call_args) = sig_params(meta, None);
+    let (params, call_args) = sig_params(meta);
     let target = plugin_name(desc);
     let call = if call_args.is_empty() {
         target
@@ -204,24 +184,6 @@ fn wrapper_as(desc: &CommandDescriptor, meta: &SigMeta, head: &str, comment: &st
         format!("{} {}", target, call_args.join(" "))
     };
     render_def(head, comment, &params, desc.nu_return, &call)
-}
-
-/// Wrapper for one custom `rex *` leaf: the leaf's flag filter over the
-/// shared `RexArgs` signature, delegating to the shell-owned `rex-call`
-/// transport helper (Nu has no plugin command for rex; the call
-/// reaches the `ws` binary, whose `ws-commands` dispatch runs the
-/// installer).
-fn rex_wrapper(node: &CommandNode) -> String {
-    let meta = &crate::args::RexArgs::SIGMETA;
-    let (params, call_args) = sig_params(meta, node.flags);
-    let action = node.path[1];
-    let head = format!("export def \"{}\"", node.display_name());
-    let call = if call_args.is_empty() {
-        format!("rex-call {action}")
-    } else {
-        format!("rex-call {action} {}", call_args.join(" "))
-    };
-    render_def(&head, meta.description, &params, "record", &call)
 }
 
 /// Immediate child segments under a tree prefix, in first-appearance
@@ -245,8 +207,8 @@ fn child_segments(prefix: &[&str]) -> Vec<&'static str> {
 /// bare-group text is clap-rendered — accepted divergence, see
 /// `mod_nu_region`), and Nushell's automatic `--help` lists the
 /// subcommands sharing the prefix. The description follows the
-/// shared leaf description when every child is the same spec
-/// (`rex *`), else the child list.
+/// shared leaf description when every child is the same spec,
+/// else the child list.
 fn group_wrapper(prefix: &[&str]) -> String {
     let children = tree_children(prefix);
     let display = prefix.join(" ");
@@ -276,41 +238,6 @@ fn group_wrapper(prefix: &[&str]) -> String {
     format!("# {comment}\n{head} [] {{\n    {call}\n}}")
 }
 
-/// The generated region of `integrations/rex/ws.lua`: argv prefixes and
-/// flag spellings for every CLI command, keyed as the Lua call sites use
-/// them (`worktree_add`, `dry_run`, ...).
-pub fn rex_lua_region() -> String {
-    let mut cmds = String::from("local WS_COMMANDS = {\n");
-    let mut flags = String::from("local WS_FLAGS = {\n");
-    for desc in DESCRIPTORS.iter().filter(|d| d.spec.cli && !d.spec.hidden) {
-        let meta = desc.sigmeta.expect("registered commands carry sigmeta");
-        let key = desc.spec.cli_name.replace(' ', "_");
-        let argv: Vec<String> = desc
-            .spec
-            .cli_name
-            .split(' ')
-            .map(|part| format!("\"{part}\""))
-            .collect();
-        cmds.push_str(&format!("    {key} = {{ {} }},\n", argv.join(", ")));
-        if meta.flags.is_empty() {
-            flags.push_str(&format!("    {key} = {{}},\n"));
-        } else {
-            let entries: Vec<String> = meta
-                .flags
-                .iter()
-                .map(|f| format!("{} = \"--{}\"", f.long.replace('-', "_"), f.long))
-                .collect();
-            flags.push_str(&format!("    {key} = {{ {} }},\n", entries.join(", ")));
-        }
-    }
-    cmds.push_str("}\n\n");
-    flags.push_str("}\n\n");
-    flags.push_str(
-        "local function argv_for(key)\n    local argv = {}\n    for _, a in ipairs(WS_COMMANDS[key]) do\n        table.insert(argv, a)\n    end\n    return argv\nend",
-    );
-    format!("{cmds}{flags}")
-}
-
 // ---------------------------------------------------------------------------
 // Clap CLI tree (`crates/ws-commands/src/cli_tree.gen.rs`)
 //
@@ -319,9 +246,7 @@ pub fn rex_lua_region() -> String {
 // inventory the Nushell surface derives from) and byte-pinned by
 // `ws-gen check` like the completion scripts. Leaf payloads are the
 // shared `crate::args::*Args` structs (which co-derive `clap::Args`
-// under the `cli` feature); `rex` leaves get per-action payload
-// structs filtered by the leaf's flag set, so clap itself rejects
-// `--force` on `rex status`/`unlink`. The file is included only
+// under the `cli` feature). The file is included only
 // under the `cli` feature (`crate::cli_parse`), so `ws-gen` builds
 // this crate without clap and regeneration never depends on
 // compiling the generated output.
@@ -413,7 +338,6 @@ fn cli_pascal_case(segment: &str) -> String {
 /// alarm, mirroring the `no descriptor` panics elsewhere.
 fn cli_group_about(path: &[&str]) -> String {
     match path {
-        ["rex"] => crate::args::RexArgs::SPEC.description.to_string(),
         ["child"] => "Manage child workspaces".to_string(),
         ["worktree"] => "Manage git worktrees".to_string(),
         _ => panic!("no clap group about for {}", path.join(" ")),
@@ -460,55 +384,6 @@ fn cli_payload_path(node: &CommandNode) -> String {
     parts.join("::")
 }
 
-/// One generated per-action `rex` payload struct plus its type name:
-/// the shared `RexArgs` spec's flags filtered by this leaf's
-/// applicability (`node.allows_flag`), so `setup` carries `force`
-/// and `status`/`unlink` do not.
-fn cli_rex_payload(node: &CommandNode) -> (String, String) {
-    let action = *node
-        .path
-        .last()
-        .expect("rex leaf path has an action segment");
-    let type_name = format!("Rex{}Args", cli_pascal_case(action));
-    let mut out =
-        format!("#[derive(Debug, Clone, PartialEq, clap::Args)]\npub struct {type_name} {{\n");
-    for flag in crate::args::RexArgs::SPEC
-        .flags
-        .iter()
-        .filter(|f| node.allows_flag(f.long))
-    {
-        let field = flag.long.replace('-', "_");
-        let valid = field
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-            && field.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-        if !valid {
-            panic!("rex flag {:?} has no valid field ident", flag.long);
-        }
-        let mut attrs: Vec<String> = vec!["long".to_string()];
-        if let Some(short) = flag.short {
-            attrs.push(format!("short = {short:?}"));
-        }
-        if flag.takes_value && !flag.value_name.is_empty() {
-            attrs.push(format!("value_name = {:?}", flag.value_name));
-        }
-        if let Some(group) = flag.group {
-            attrs.push(format!("group = {group:?}"));
-        }
-        attrs.push(format!("help = {:?}", flag.description));
-        let ty = if flag.takes_value {
-            "Option<String>"
-        } else {
-            "bool"
-        };
-        out.push_str(&format!("    #[arg({})]\n", attrs.join(", ")));
-        out.push_str(&format!("    pub {field}: {ty},\n"));
-    }
-    out.push_str("}\n");
-    (type_name, out)
-}
-
 /// Generator state: every emitted enum name, for collision checks.
 struct CliGen {
     enum_names: Vec<String>,
@@ -526,11 +401,9 @@ impl CliGen {
 
 /// Emit one `Subcommand` enum for `trie`'s children plus, after it,
 /// the enums of any group children (pre-order, first-seen order).
-/// Rex payload structs for this enum's own rex leaves precede it.
 fn cli_emit_enum(gen: &mut CliGen, trie: &CliTrie, enum_name: &str, path: &[&str]) -> Vec<String> {
     let mut variants: Vec<String> = Vec::new();
     let mut seen: Vec<String> = Vec::new();
-    let mut prelude: Vec<String> = Vec::new();
     let mut group_blocks: Vec<String> = Vec::new();
     for child in &trie.children {
         let segment = child.segment.expect("non-root trie node");
@@ -552,13 +425,7 @@ fn cli_emit_enum(gen: &mut CliGen, trie: &CliTrie, enum_name: &str, path: &[&str
             if node.spec.hidden {
                 attrs.push("hide = true".to_string());
             }
-            let payload = if node.spec.slug == "rex" {
-                let (type_name, source) = cli_rex_payload(node);
-                prelude.push(source);
-                type_name
-            } else {
-                cli_payload_path(node)
-            };
+            let payload = cli_payload_path(node);
             variants.push(format!(
                 "    #[command({})]\n    {variant}({payload}),\n",
                 attrs.join(", ")
@@ -581,15 +448,10 @@ fn cli_emit_enum(gen: &mut CliGen, trie: &CliTrie, enum_name: &str, path: &[&str
             group_blocks.extend(cli_emit_enum(gen, child, &group_enum, &child_path));
         }
     }
-    let mut block = String::new();
-    for source in &prelude {
-        block.push_str(source);
-        block.push('\n');
-    }
-    block.push_str(&format!(
+    let block = format!(
         "#[derive(clap::Subcommand)]\npub enum {enum_name} {{\n{}}}\n",
         variants.concat()
-    ));
+    );
     let mut blocks = vec![block];
     blocks.extend(group_blocks);
     blocks
@@ -669,21 +531,16 @@ fn completion_kind_tag(key: Option<&'static str>) -> Option<&'static str> {
 fn completion_leaves() -> Vec<CompletionLeaf> {
     let mut leaves = Vec::new();
     for node in COMMAND_TREE.iter().filter(|n| !n.hidden) {
-        let meta: &SigMeta = if node.spec.slug == "rex" {
-            &crate::args::RexArgs::SIGMETA
-        } else {
-            DESCRIPTORS
-                .iter()
-                .find(|d| d.path == node.path)
-                .unwrap_or_else(|| panic!("no descriptor for {}", node.display_name()))
-                .sigmeta
-                .expect("registered commands carry sigmeta")
-        };
+        let meta: &SigMeta = DESCRIPTORS
+            .iter()
+            .find(|d| d.path == node.path)
+            .unwrap_or_else(|| panic!("no descriptor for {}", node.display_name()))
+            .sigmeta
+            .expect("registered commands carry sigmeta");
         let mut flags: Vec<CompletionFlag> = node
             .spec
             .flags
             .iter()
-            .filter(|f| node.allows_flag(f.long))
             .map(|f| {
                 let sig = meta.flags.iter().find(|s| s.long == f.long);
                 CompletionFlag {
@@ -1372,42 +1229,19 @@ mod tests {
     }
 
     /// The region covers the whole tree, not only handler leaves: every
-    /// group prefix has a command (so bare `ws rex` / `ws child` parse
-    /// in Nushell instead of falling through to `main`), and every
-    /// `rex *` leaf carries exactly its tree-filtered flags.
+    /// group prefix has a command (so bare `ws child` parses in
+    /// Nushell instead of falling through to `main`).
     #[test]
-    fn generated_region_covers_groups_and_rex_leaves() {
+    fn generated_region_covers_groups() {
         let region = mod_nu_region();
         for needle in [
             "export def child [] {",
             "usage: ws child add|rm ...",
             "export def worktree [] {",
             "usage: ws worktree add|rm ...",
-            "export def rex [] {",
-            "usage: ws rex setup|status|unlink ...",
-            "export def \"rex setup\"",
-            "export def \"rex status\"",
-            "export def \"rex unlink\"",
-            "rex-call setup --config=$config --force=$force",
-            "rex-call status --config=$config",
         ] {
             assert!(region.contains(needle), "region missing {needle:?}");
         }
-        for leaf in ["rex status", "rex unlink"] {
-            let start = region.find(&format!("export def \"{leaf}\"")).unwrap();
-            let block = &region[start..region[start..].find("\n}\n").unwrap() + start];
-            assert!(!block.contains("--force"), "{leaf} must not offer --force");
-        }
-    }
-
-    #[test]
-    fn generated_rex_lua_region_matches() {
-        assert_region_fresh(
-            "integrations/rex/ws.lua",
-            "-- GENERATED-BEGIN",
-            "-- GENERATED-END",
-            &rex_lua_region(),
-        );
     }
 
     fn assert_file_fresh(path: &str, generated: &str) {
@@ -1430,7 +1264,7 @@ mod tests {
     }
 
     #[test]
-    fn completions_cover_dynamic_kinds_and_rex_leaves() {
+    fn completions_cover_dynamic_kinds() {
         // Bash/zsh route kinds through a helper variable; fish
         // inlines the call. Assert each script's own spelling.
         let bash = bash_completions();
@@ -1450,25 +1284,13 @@ mod tests {
                 "fish missing dynamic {kind}"
             );
         }
-        for script in [&bash, &zsh] {
-            for needle in ["rex setup", "rex unlink"] {
-                assert!(script.contains(needle), "script missing {needle:?}");
-            }
-        }
-        // Fish encodes paths as per-token conditions, not joined
-        // path strings.
-        assert!(fish.contains("-a 'setup status unlink'"), "fish rex group");
-        assert!(
-            fish.contains("_ws_at_path rex setup"),
-            "fish rex setup condition"
-        );
         // The hidden `complete` leaf is a data source, never a
         // candidate command in any script.
         assert!(!bash_completions().contains("\"complete\""));
         assert!(!zsh_completions().contains("'complete'"));
         assert!(
             fish_completions()
-                .contains("-a 'list info path create child worktree rm status doctor rex help'"),
+                .contains("-a 'list info path create child worktree rm status doctor help'"),
             "fish root candidates exclude hidden complete"
         );
         // Advisor regression cases: bash Readline inserts after `=`, so the
@@ -1493,22 +1315,6 @@ mod tests {
         assert!(
             !fish.contains("__fish_seen_subcommand_from"),
             "fish must not match tokens anywhere:\n{fish}"
-        );
-        // Per-action rex flags: setup offers --force, status does not
-        // (bash flag-candidate lines are the readable projection).
-        let bash = bash_completions();
-        let setup_at = bash
-            .find("\"rex setup\") _ws_reply_words")
-            .expect("rex setup flag candidates");
-        let setup_line = &bash[setup_at..bash[setup_at..].find(";;").unwrap() + setup_at];
-        assert!(setup_line.contains("--force"), "rex setup offers --force");
-        let status_at = bash
-            .find("\"rex status\") _ws_reply_words")
-            .expect("rex status flag candidates");
-        let status_line = &bash[status_at..bash[status_at..].find(";;").unwrap() + status_at];
-        assert!(
-            !status_line.contains("--force"),
-            "rex status must not offer --force"
         );
     }
 

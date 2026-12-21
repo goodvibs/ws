@@ -2672,7 +2672,6 @@ dependencies = [
  "serde",
  "serde_json",
  "ws-core",
- "ws-rex",
 ]
 
 [[package]]
@@ -2707,13 +2706,6 @@ dependencies = [
  "serde_json",
  "time",
  "ws-commands",
- "ws-core",
-]
-
-[[package]]
-name = "ws-rex"
-version = "0.2.0"
-dependencies = [
  "ws-core",
 ]
 

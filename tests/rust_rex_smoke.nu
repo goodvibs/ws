@@ -2,11 +2,12 @@
 # Disposable Rex server smoke test for the stateless Lua plugin.
 #   cargo build -p ws-cli
 #   nu --no-config-file tests/rust_rex_smoke.nu
-# Spins up a throwaway Rex server (temp HOME/XDG/socket), renders the
-# plugin via the real `ws rex setup` (embedded template, bound ws
-# path — the exercise PATH deliberately excludes the build dir),
-# exercises always-create opens (duplicates accepted), unknown
-# session_id option rejection, and plain `ws rm` leaving sessions
+# Spins up a throwaway Rex server (temp HOME/XDG/socket), symlinks
+# the pure-Lua plugin beside a sandbox init.lua (the exercise PATH
+# deliberately excludes the build dir; the plugin finds ws via
+# $WS_BIN), exercises always-create opens (duplicates accepted),
+# unknown session_id option rejection, an arg-driven worktree
+# create, and plain `ws rm` leaving sessions
 # alone; restarts the server and
 # verifies opens are still stateless. No registry is ever created.
 use std/assert
@@ -82,6 +83,14 @@ def exercise [--restored] {
         checked $env.WS_CLI rm --force $proj | ignore
         assert not ($proj | path exists)
         assert equal (ids) $before
+        # Arg-driven worktree create: exercises the real
+        # `ws worktree add` flag spellings through Lua (the mocked
+        # harness only pins argv shape; list/create flag drift is
+        # accepted risk on stable spellings).
+        let wt = (action worktree_session_create $"repo=($work | path join repo)" "branch=feat/smoke")
+        assert ($wt.session_id in (ids))
+        assert (($wt.path | path exists))
+        assert equal (ids) (($before ++ [$wt.session_id]) | sort)
     } else {
         # After a server restart opens are still stateless: opening
         # proj2 creates a fresh session rather than resuming the
@@ -127,7 +136,6 @@ start
         mkdir ($tmp | path join home)
         mkdir ($tmp | path join cfg rex)
         mkdir ($tmp | path join state)
-        mkdir ($tmp | path join data)
         mkdir ($tmp | path join cache)
         mkdir ($tmp | path join run)
         mkdir ($tmp | path join work proj)
@@ -139,31 +147,30 @@ start
             $"work = \"($tmp | path join work)\""
         ] | str join (char nl)) + (char nl))
             | save --force ($tmp | path join cfg ws.toml)
-        # Real setup path: renders the embedded template with only
-        # the ws path bound, links it beside init.lua. Run under
-        # `env -i` so developer-environment variables cannot leak
-        # into the exercise.
-        let setup_envs = [
-            $"HOME=($tmp | path join home)"
-            'PATH=/usr/bin:/bin:/usr/sbin:/sbin'
-            $"XDG_CONFIG_HOME=($tmp | path join cfg)"
-            $"XDG_DATA_HOME=($tmp | path join data)"
-            $"XDG_STATE_HOME=($tmp | path join state)"
-            $"WS_CONFIG=($tmp | path join cfg ws.toml)"
-        ]
-        let setup = (^/usr/bin/env -i ...$setup_envs $ws_bin rex setup --config ($tmp | path join cfg rex init.lua) | complete)
-        if $setup.exit_code != 0 {
-            error make {msg: $"ws rex setup failed: ($setup.stderr)($setup.stdout)"}
-        }
+        # Git repo fixture for the arg-driven worktree-session
+        # create exercised below.
+        let smoke_repo = ($tmp | path join work repo)
+        mkdir $smoke_repo
+        checked "git" "-C" $smoke_repo "init" "-b" "main" | ignore
+        checked "git" "-C" $smoke_repo "config" "user.email" "smoke@example.com" | ignore
+        checked "git" "-C" $smoke_repo "config" "user.name" "Smoke" | ignore
+        "seed" | save --force ($smoke_repo | path join file.txt)
+        checked "git" "-C" $smoke_repo "add" "." | ignore
+        checked "git" "-C" $smoke_repo "commit" "-m" "smoke seed" | ignore
+        # Pure-Lua install path: symlink the shipped module beside
+        # the sandbox entry file (what `./install.sh --rex` does).
+        # The exercise finds ws via $WS_BIN below; its PATH
+        # deliberately excludes the build dir.
+        ^ln -s ($root | path join integrations rex ws.lua) ($tmp | path join cfg rex ws_rex.lua)
         assert (($tmp | path join cfg rex ws_rex.lua) | path exists)
         let rex_bin = (which rex | where type == external | first | get path)
         let envs = [
             $"HOME=($tmp | path join home)" 'PATH=/usr/bin:/bin:/usr/sbin:/sbin' 'SHELL=/bin/sh' 'TERM=xterm-256color'
-            $"XDG_CONFIG_HOME=($tmp | path join cfg)" $"XDG_DATA_HOME=($tmp | path join data)"
+            $"XDG_CONFIG_HOME=($tmp | path join cfg)"
             $"XDG_CACHE_HOME=($tmp | path join cache)" $"XDG_STATE_HOME=($tmp | path join state)"
             $"REX_RUNTIME_DIR=($tmp | path join run)" 'REX_AUTOSTART=false'
             $"REX_SERVER=unix://($tmp | path join run server.sock)" $"REX_CONFIG=($tmp | path join cfg rex init.lua)"
-            $"WS_CONFIG=($tmp | path join cfg ws.toml)" $"WS_SANDBOX=($tmp)" $"REX_BIN=($rex_bin)" $"WS_CLI=($ws_bin)"
+            $"WS_CONFIG=($tmp | path join cfg ws.toml)" $"WS_SANDBOX=($tmp)" $"REX_BIN=($rex_bin)" $"WS_CLI=($ws_bin)" $"WS_BIN=($ws_bin)"
         ]
         let proc = (^/usr/bin/env -i ...$envs /bin/sh -c $script smoke $nu.current-exe ($env.FILE_PWD | path join rust_rex_smoke.nu) | complete)
         if $proc.exit_code != 0 {

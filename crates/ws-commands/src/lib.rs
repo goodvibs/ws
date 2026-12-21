@@ -41,10 +41,3 @@ pub enum Outcome {
     /// Completion candidates (`complete` command, Nushell only).
     Completions(Vec<String>),
 }
-
-/// Rex installation types, re-exported so CLI front doors render
-/// rex outcomes without depending on `ws-rex` directly. Present
-/// only with the `rex-install` feature (the standalone CLI enables
-/// it; Nushell and code generation do not).
-#[cfg(feature = "rex-install")]
-pub use ws_rex::install::InstallOutcome;

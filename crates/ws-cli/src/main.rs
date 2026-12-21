@@ -1,7 +1,6 @@
 //! Standalone `ws` CLI: parses argv with clap (via `ws-commands`),
 //! builds a core `Context`, executes through the transport
-//! boundary, and renders results. Ordinary commands never touch
-//! Rex and never require Nushell.
+//! boundary, and renders results. Never requires Nushell.
 
 use std::io::{BufRead, IsTerminal, Write};
 use std::process::ExitCode;
@@ -82,10 +81,10 @@ fn pick_interactive(ctx: &Context) -> WsResult<String> {
 }
 
 /// Execute one parsed command: the `path --pick` terminal
-/// interaction is owned here (before dispatch), rex execution gets
-/// this binary's own location, and everything else renders through
-/// the shared outcome formatter. Domain errors return as
-/// [`CliError`] with the parsed root `--json` flag attached.
+/// interaction is owned here (before dispatch), and everything
+/// else renders through the shared outcome formatter. Domain
+/// errors return as [`CliError`] with the parsed root `--json`
+/// flag attached.
 fn run_cmd(json: bool, cmd: &Cmd) -> Result<i32, CliError> {
     let ctx = Context::from_process_env();
     let err = |e: WsError| CliError::from_error(e, json);
@@ -103,30 +102,8 @@ fn run_cmd(json: bool, cmd: &Cmd) -> Result<i32, CliError> {
             return Ok(0);
         }
     }
-    // Only rex execution consumes the binary's own location; the
-    // installer never calls `current_exe`.
-    let exe = if matches!(cmd, Cmd::Rex { .. }) {
-        std::env::current_exe().ok()
-    } else {
-        None
-    };
-    let outcome = cli_parse::execute(&ctx, exe, cmd).map_err(err)?;
-    match outcome {
-        ws_commands::handlers::CliOutcome::Standard(o) => render(&o, json),
-        ws_commands::handlers::CliOutcome::Rex(o) => {
-            // Execution returning Ok means inspection/setup
-            // succeeded and the outcome is the result (stdout,
-            // exit 0) — including a status report describing
-            // broken bindings, whose health is in the payload.
-            // Only execution errors (cannot inspect) take the
-            // diagnostic path in `main`.
-            if json {
-                print_json(&ws_commands::handlers::rex_json_value(&o));
-            } else {
-                println!("{}", format::rex(&o));
-            }
-        }
-    }
+    let outcome = cli_parse::execute(&ctx, cmd).map_err(err)?;
+    render(&outcome, json);
     Ok(0)
 }
 

@@ -577,9 +577,11 @@ mod tests {
         let a = parse_cmd_attr(&d).expect("parses");
         assert_eq!(a.name, "complete");
         assert!(!a.cli && a.nu);
-        let d = input("#[nu_command(name = \"rex\", description = \"d\", nu = false)] struct X {}");
+        let d = input(
+            "#[nu_command(name = \"cli_only\", description = \"d\", nu = false)] struct X {}",
+        );
         let a = parse_cmd_attr(&d).expect("parses");
-        assert_eq!(a.name, "rex");
+        assert_eq!(a.name, "cli_only");
         assert!(a.cli && !a.nu);
     }
 

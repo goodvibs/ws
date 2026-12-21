@@ -8,7 +8,6 @@ members = [
     "crates/ws-commands",
     "crates/ws-cli",
     "crates/ws-nu",
-    "crates/ws-rex",
 ]
 
 [workspace.package]

@@ -8,23 +8,26 @@
 #   --no-cli        Nushell plugin/module only
 #   --no-autoload   skip the Nushell autoload shim
 #   --skip-build    reuse existing target/release binaries
+#   --rex           also symlink the Rex Lua plugin (opt-in)
 #
-# Plugin registration and Rex linking stay explicit: this script
-# prints the commands, it does not run them or edit your shell/Rex
-# configuration. The plugin binary is protocol-locked to
+# Plugin registration stays explicit: this script prints the
+# command, it does not run it or edit your Nushell configuration.
+# --rex only symlinks the plugin module; it never edits your Rex
+# entry file. The plugin binary is protocol-locked to
 # Nushell 0.117.0 (see crates/ws-nu/Cargo.toml).
 # shellcheck disable=SC2016 # $nu.* inside single quotes is Nushell syntax, not shell expansion
 set -eu
 
 usage() {
     printf '%s\n' \
-        "usage: ./install.sh [--no-nu] [--no-cli] [--no-autoload] [--skip-build]" \
-        "  (default installs the CLI and the Nushell plugin/module)"
+        "usage: ./install.sh [--no-nu] [--no-cli] [--no-autoload] [--skip-build] [--rex]" \
+        "  (default installs the CLI and the Nushell plugin/module; --rex also links the Rex plugin)"
 }
 
 want_cli=1
 want_nu=1
 want_autoload=1
+want_rex=0
 skip_build=0
 for arg in "$@"; do
     case "$arg" in
@@ -32,12 +35,13 @@ for arg in "$@"; do
         --no-cli) want_cli=0 ;;
         --no-autoload) want_autoload=0 ;;
         --skip-build) skip_build=1 ;;
+        --rex) want_rex=1 ;;
         -h | --help) usage; exit 0 ;;
         *) printf 'install.sh: unknown argument: %s\n' "$arg" >&2; usage >&2; exit 2 ;;
     esac
 done
-if [ "$want_cli" = 0 ] && [ "$want_nu" = 0 ]; then
-    printf 'install.sh: nothing to install (--no-cli and --no-nu)\n' >&2
+if [ "$want_cli" = 0 ] && [ "$want_nu" = 0 ] && [ "$want_rex" = 0 ]; then
+    printf 'install.sh: nothing to install (--no-cli and --no-nu, without --rex)\n' >&2
     exit 2
 fi
 
@@ -65,6 +69,30 @@ nu_config_dir() {
     esac
 }
 
+# Rex entry dir, mirroring the old installer's precedence:
+# dirname of $REX_CONFIG, else $XDG_CONFIG_HOME/rex, else
+# ~/.config/rex. Whitespace-only values fall through; ~/ expands;
+# relative paths resolve against $PWD.
+rex_entry_dir() {
+    rex_entry=""
+    if [ -n "${REX_CONFIG:-}" ] && [ -n "$(printf '%s' "$REX_CONFIG" | tr -d '[:space:]')" ]; then
+        rex_entry=$REX_CONFIG
+    elif [ -n "${XDG_CONFIG_HOME:-}" ] && [ -n "$(printf '%s' "$XDG_CONFIG_HOME" | tr -d '[:space:]')" ]; then
+        rex_entry=$XDG_CONFIG_HOME/rex/init.lua
+    else
+        rex_entry=$home/.config/rex/init.lua
+    fi
+    case "$rex_entry" in
+        '~') rex_entry=$home ;;
+        '~/'*) rex_entry=$home/${rex_entry#~/} ;;
+    esac
+    case "$rex_entry" in
+        /*) ;;
+        *) rex_entry=$PWD/$rex_entry ;;
+    esac
+    dirname -- "$rex_entry"
+}
+
 copy_exe() {
     src=$1
     dest=$2
@@ -88,7 +116,7 @@ link_force() {
 packages=""
 [ "$want_cli" = 1 ] && packages="$packages -p ws-cli"
 [ "$want_nu" = 1 ] && packages="$packages -p ws-nu"
-if [ "$skip_build" = 0 ]; then
+if [ "$skip_build" = 0 ] && [ -n "$packages" ]; then
     printf 'Building release binaries (cargo)...\n'
     # Intentional word splitting: $packages is a flag list.
     # shellcheck disable=SC2086
@@ -106,9 +134,6 @@ fi
 # 2. Standalone CLI.
 if [ "$want_cli" = 1 ]; then
     copy_exe "$release/ws" "$local_bin/ws"
-    # The Rex Lua module is rendered from the template embedded in
-    # the ws binary by `ws rex setup`; there is nothing to copy.
-    printf 'Rex integration: run `ws rex setup` to link the Rex plugin\n'
 fi
 
 # 3. Nushell module + plugin binary.
@@ -133,7 +158,35 @@ if [ "$want_nu" = 1 ]; then
     fi
 fi
 
-# 4. Existing config is kept untouched and never seeded. Same
+# 4. Rex plugin (opt-in: --rex). Symlink only; the Rex entry file
+# itself is never edited.
+if [ "$want_rex" = 1 ]; then
+    rex_dir=$(rex_entry_dir)
+    rex_link=$rex_dir/ws_rex.lua
+    if [ -d "$rex_link" ]; then
+        printf 'install.sh: refusing to replace directory: %s\n' "$rex_link" >&2
+        exit 1
+    fi
+    link_force "$repo_root/integrations/rex/ws.lua" "$rex_link"
+    if [ "$want_cli" = 1 ]; then
+        ws_hint_path=$local_bin/ws
+    elif command -v ws >/dev/null 2>&1; then
+        ws_hint_path=$(command -v ws)
+    else
+        printf 'Warning: ws not found on PATH; the Rex plugin needs an installed ws binary.\n'
+        ws_hint_path=$local_bin/ws
+    fi
+    printf '\nRex plugin linked. Next steps:\n'
+    printf '  1. Add to %s/init.lua (not modified by ws):\n' "$rex_dir"
+    printf '       require("ws_rex").setup({ ws_bin = "%s" })\n' "$ws_hint_path"
+    printf '     (ws_bin is required when Rex launches without your shell PATH, e.g.\n'
+    printf '      from Finder; $WS_BIN or bare `ws` on PATH are the fallbacks.)\n'
+    printf '  2. Check and reload Rex: rex config check && rex config reload\n'
+    printf '  Note: the link targets this checkout - keep it in place, or copy\n'
+    printf '  ws.lua beside init.lua instead. Uninstall: rm %s\n' "$rex_link"
+fi
+
+# 5. Existing config is kept untouched and never seeded. Same
 # selection as ws-core, used only for the hint below.
 if [ -n "${WS_CONFIG:-}" ]; then
     cfg_path=$WS_CONFIG

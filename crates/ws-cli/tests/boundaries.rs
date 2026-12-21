@@ -12,12 +12,7 @@
 //! ws-commands ─────────── transport: argv parsing, descriptors,
 //!     ^                    diagnostics projection, codegen sources.
 //! ws-cli / ws-nu / ws-gen  front doors (thin rendering/dispatch).
-//! ws-rex ──────────────── sibling: depends on ws-core only; the
-//!                          Rex module installer. The ws-commands
-//!                          edge to it is optional (behind
-//!                          `rex-install`, enabled by ws-cli alone)
-//!                          — never direct from a front door.
-//!                          Likewise clap: ws-commands' edge is
+//!                          Clap likewise: ws-commands' edge is
 //!                          optional (behind `cli`, enabled by
 //!                          ws-cli alone), so ws-nu/ws-gen never
 //!                          compile it.
@@ -44,7 +39,7 @@ fn root() -> PathBuf {
 /// One declared dependency edge's shape, from `cargo metadata`:
 /// the features it requests, whether default features are on, and
 /// whether it is optional. The graph test ignores these fields;
-/// the `rex-install`/`cli` pins below assert them exactly.
+/// the `cli` pin below asserts them exactly.
 #[derive(Debug, Clone, PartialEq)]
 struct DepEdge {
     features: Vec<String>,
@@ -153,7 +148,6 @@ fn core_depends_on_no_transport_or_front_door() {
         "ws-commands",
         "ws-cli",
         "ws-nu",
-        "ws-rex",
         "ws-gen",
         "nu-bridge",
         "nu-bridge-derive",
@@ -173,55 +167,10 @@ fn commands_sits_between_core_and_front_doors() {
         deps.contains("ws-core"),
         "ws-commands builds on ws-core: {deps:?}"
     );
-    // `ws-rex` is the one deliberate exception above core: the
-    // optional installer edge pinned by
-    // `commands_rex_edge_is_installer_only` below.
     for banned in ["ws-cli", "ws-nu", "ws-gen"] {
         assert!(
             !deps.contains(banned),
             "ws-commands must not depend on {banned}: {deps:?}"
-        );
-    }
-}
-
-#[test]
-fn commands_rex_edge_is_installer_only() {
-    // The rex installer lives in ws-rex. ws-commands may depend on
-    // it only optionally and must request no features on the edge
-    // (ws-rex has none: it is installer-only). The `rex-install`
-    // feature that activates the edge is enabled by ws-cli alone
-    // (asserted below; front doors also have no direct ws-rex
-    // edge — see `front_doors_do_not_depend_on_each_other`).
-    let edges = dep_edges();
-    let edge = edges
-        .get(&("ws-commands".to_string(), "ws-rex".to_string()))
-        .expect("ws-commands must declare its ws-rex edge");
-    assert!(
-        edge.optional,
-        "ws-commands -> ws-rex must be optional (rex-install feature): {edge:?}"
-    );
-    assert_eq!(
-        edge.features,
-        Vec::<String>::new(),
-        "ws-commands -> ws-rex must request no features: {edge:?}"
-    );
-    assert!(
-        edge.uses_default_features,
-        "ws-commands -> ws-rex keeps default features (ws-rex has none to add): {edge:?}"
-    );
-    // Exclusive activation: only ws-cli turns the edge on (via
-    // `ws-commands/rex-install`); the Nu plugin and the generator
-    // must not carry the feature, so their builds never compile
-    // the installer.
-    for (front_door, enabled) in [("ws-cli", true), ("ws-nu", false), ("ws-gen", false)] {
-        let edge = edges
-            .get(&(front_door.to_string(), "ws-commands".to_string()))
-            .unwrap_or_else(|| panic!("{front_door} -> ws-commands edge must exist"));
-        assert_eq!(
-            edge.features.iter().any(|f| f == "rex-install"),
-            enabled,
-            "{front_door} -> ws-commands must {}rex-install: {edge:?}",
-            if enabled { "enable " } else { "not enable " }
         );
     }
 }
@@ -263,7 +212,7 @@ fn commands_cli_edge_is_clap_only() {
         "ws-commands -> clap must request exactly the headless feature set: {edge:?}"
     );
     // Exclusive activation: only ws-cli turns the edge on (via
-    // `ws-commands/cli`), mirroring `rex-install` above.
+    // `ws-commands/cli`).
     for (front_door, enabled) in [("ws-cli", true), ("ws-nu", false), ("ws-gen", false)] {
         let edge = edges
             .get(&(front_door.to_string(), "ws-commands".to_string()))
@@ -278,31 +227,6 @@ fn commands_cli_edge_is_clap_only() {
 }
 
 #[test]
-fn rex_depends_on_core_only() {
-    let graph = normal_dep_names();
-    let deps = deps_of(&graph, "ws-rex");
-    assert!(
-        deps.contains("ws-core"),
-        "ws-rex builds on ws-core: {deps:?}"
-    );
-    // ws-rex is installer-only: no SQLite store, no helper deps.
-    for banned in [
-        "ws-commands",
-        "ws-cli",
-        "ws-nu",
-        "ws-gen",
-        "rusqlite",
-        "uuid",
-        "libsqlite3-sys",
-    ] {
-        assert!(
-            !deps.contains(banned),
-            "ws-rex must not depend on {banned}: {deps:?}"
-        );
-    }
-}
-
-#[test]
 fn front_doors_do_not_depend_on_each_other() {
     let graph = normal_dep_names();
     for (krate, banned) in [
@@ -310,12 +234,7 @@ fn front_doors_do_not_depend_on_each_other() {
         ("ws-cli", "ws-nu"),
         ("ws-gen", "ws-cli"),
         ("ws-gen", "ws-nu"),
-        // Front doors reach the rex installer only through
-        // ws-commands' optional rex-install edge, never directly.
-        ("ws-cli", "ws-rex"),
-        ("ws-nu", "ws-rex"),
-        ("ws-gen", "ws-rex"),
-        // Likewise clap: only ws-commands declares it (optionally,
+        // Clap: only ws-commands declares it (optionally,
         // behind `cli`); front doors never depend on it directly.
         ("ws-cli", "clap"),
         ("ws-nu", "clap"),

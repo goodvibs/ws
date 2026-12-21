@@ -1,7 +1,6 @@
 //! Deterministic projection of the command registry into the
 //! checked-in generated regions:
 //!   ws-gen mod-nu    print the `nu/ws/mod.nu` wrapper region
-//!   ws-gen rex-lua   print the Rex Lua argv region
 //!   ws-gen check     exit nonzero if any checked-in region/file is stale
 //!   ws-gen write     splice fresh regions and rewrite generated files
 //!
@@ -17,9 +16,6 @@ use std::path::PathBuf;
 const MOD_NU_PATH: &str = "nu/ws/mod.nu";
 const MOD_NU_BEGIN: &str = "# GENERATED-BEGIN";
 const MOD_NU_END: &str = "# GENERATED-END";
-const REX_LUA_PATH: &str = "integrations/rex/ws.lua";
-const REX_LUA_BEGIN: &str = "-- GENERATED-BEGIN";
-const REX_LUA_END: &str = "-- GENERATED-END";
 
 fn root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -37,21 +33,13 @@ fn spliced(text: &str, begin: &str, end: &str, region: &str) -> String {
     out
 }
 
-fn regions() -> [(&'static str, &'static str, &'static str, String); 2] {
-    [
-        (
-            MOD_NU_PATH,
-            MOD_NU_BEGIN,
-            MOD_NU_END,
-            ws_commands::codegen::mod_nu_region(),
-        ),
-        (
-            REX_LUA_PATH,
-            REX_LUA_BEGIN,
-            REX_LUA_END,
-            ws_commands::codegen::rex_lua_region(),
-        ),
-    ]
+fn regions() -> [(&'static str, &'static str, &'static str, String); 1] {
+    [(
+        MOD_NU_PATH,
+        MOD_NU_BEGIN,
+        MOD_NU_END,
+        ws_commands::codegen::mod_nu_region(),
+    )]
 }
 
 fn generated_files() -> [(&'static str, String); 4] {
@@ -138,11 +126,10 @@ fn main() {
     let arg = std::env::args().nth(1).unwrap_or_default();
     match arg.as_str() {
         "mod-nu" => println!("{}", ws_commands::codegen::mod_nu_region()),
-        "rex-lua" => println!("{}", ws_commands::codegen::rex_lua_region()),
         "check" => std::process::exit(check()),
         "write" => write(),
         other => {
-            eprintln!("usage: ws-gen <mod-nu|rex-lua|check|write> (got '{other}')");
+            eprintln!("usage: ws-gen <mod-nu|check|write> (got '{other}')");
             std::process::exit(2);
         }
     }
