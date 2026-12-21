@@ -69,11 +69,11 @@ nu_config_dir() {
     esac
 }
 
-# Rex entry dir, mirroring the old installer's precedence:
-# dirname of $REX_CONFIG, else $XDG_CONFIG_HOME/rex, else
-# ~/.config/rex. Whitespace-only values fall through; ~/ expands;
-# relative paths resolve against $PWD.
-rex_entry_dir() {
+# Rex entry file, by precedence:
+# $REX_CONFIG, else $XDG_CONFIG_HOME/rex/init.lua, else
+# ~/.config/rex/init.lua. Whitespace-only values fall through;
+# ~/ expands; relative paths resolve against $PWD.
+rex_entry_file() {
     rex_entry=""
     if [ -n "${REX_CONFIG:-}" ] && [ -n "$(printf '%s' "$REX_CONFIG" | tr -d '[:space:]')" ]; then
         rex_entry=$REX_CONFIG
@@ -84,13 +84,13 @@ rex_entry_dir() {
     fi
     case "$rex_entry" in
         '~') rex_entry=$home ;;
-        '~/'*) rex_entry=$home/${rex_entry#~/} ;;
+        \~/*) rex_entry=$home/${rex_entry#\~/} ;;
     esac
     case "$rex_entry" in
         /*) ;;
         *) rex_entry=$PWD/$rex_entry ;;
     esac
-    dirname -- "$rex_entry"
+    printf '%s\n' "$rex_entry"
 }
 
 copy_exe() {
@@ -161,7 +161,8 @@ fi
 # 4. Rex plugin (opt-in: --rex). Symlink only; the Rex entry file
 # itself is never edited.
 if [ "$want_rex" = 1 ]; then
-    rex_dir=$(rex_entry_dir)
+    rex_entry=$(rex_entry_file)
+    rex_dir=$(dirname -- "$rex_entry")
     rex_link=$rex_dir/ws_rex.lua
     if [ -d "$rex_link" ]; then
         printf 'install.sh: refusing to replace directory: %s\n' "$rex_link" >&2
@@ -172,18 +173,20 @@ if [ "$want_rex" = 1 ]; then
         ws_hint_path=$local_bin/ws
     elif command -v ws >/dev/null 2>&1; then
         ws_hint_path=$(command -v ws)
+    elif [ -x "$local_bin/ws" ]; then
+        ws_hint_path=$local_bin/ws
     else
-        printf 'Warning: ws not found on PATH; the Rex plugin needs an installed ws binary.\n'
+        printf 'Warning: ws not found on PATH or at %s; the Rex plugin needs an installed ws binary.\n' "$local_bin/ws"
         ws_hint_path=$local_bin/ws
     fi
     printf '\nRex plugin linked. Next steps:\n'
-    printf '  1. Add to %s/init.lua (not modified by ws):\n' "$rex_dir"
+    printf '  1. Add to %s (not modified by ws):\n' "$rex_entry"
     printf '       require("ws_rex").setup({ ws_bin = "%s" })\n' "$ws_hint_path"
     printf '     (ws_bin is required when Rex launches without your shell PATH, e.g.\n'
     printf '      from Finder; $WS_BIN or bare `ws` on PATH are the fallbacks.)\n'
     printf '  2. Check and reload Rex: rex config check && rex config reload\n'
     printf '  Note: the link targets this checkout - keep it in place, or copy\n'
-    printf '  ws.lua beside init.lua instead. Uninstall: rm %s\n' "$rex_link"
+    printf '  ws.lua beside %s instead. Uninstall: rm %s\n' "$(basename "$rex_entry")" "$rex_link"
 fi
 
 # 5. Existing config is kept untouched and never seeded. Same

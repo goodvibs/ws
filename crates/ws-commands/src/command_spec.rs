@@ -133,7 +133,6 @@ macro_rules! collect_specs {
 /// typed argument structs in `crate::args` by `#[derive(NuArgs)]`.
 pub const COMMANDS: &[CommandSpec] = command_inventory!(collect_specs);
 
-/// Look up a command by CLI name.
 /// One leaf of the command tree: hierarchy is data (the path), assembled
 /// once here from each args struct's derived `PATH`. Groups (`child`,
 /// `worktree`) are prefixes, not rows — their children are the leaves

@@ -1193,7 +1193,7 @@ dependencies = [
 
 [[package]]
 name = "nu-bridge"
-version = "0.2.0"
+version = "0.1.0-alpha.0"
 dependencies = [
  "nu-plugin",
  "nu-protocol",
@@ -1201,7 +1201,7 @@ dependencies = [
 
 [[package]]
 name = "nu-bridge-derive"
-version = "0.2.0"
+version = "0.1.0-alpha.0"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -2651,7 +2651,7 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
 name = "ws-cli"
-version = "0.2.0"
+version = "0.1.0-alpha.0"
 dependencies = [
  "nu-bridge",
  "serde",
@@ -2664,7 +2664,7 @@ dependencies = [
 
 [[package]]
 name = "ws-commands"
-version = "0.2.0"
+version = "0.1.0-alpha.0"
 dependencies = [
  "clap",
  "nu-bridge",
@@ -2676,7 +2676,7 @@ dependencies = [
 
 [[package]]
 name = "ws-core"
-version = "0.2.0"
+version = "0.1.0-alpha.0"
 dependencies = [
  "globset",
  "libc",
@@ -2689,14 +2689,14 @@ dependencies = [
 
 [[package]]
 name = "ws-gen"
-version = "0.2.0"
+version = "0.1.0-alpha.0"
 dependencies = [
  "ws-commands",
 ]
 
 [[package]]
 name = "ws-nu"
-version = "0.2.0"
+version = "0.1.0-alpha.0"
 dependencies = [
  "chrono",
  "nu-bridge",

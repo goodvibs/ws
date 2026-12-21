@@ -385,10 +385,9 @@ pub fn doctor(ctx: &Context) -> WsResult<Vec<Check>> {
         ));
     }
     // Workspace-check roots, in snapshot enumeration order: group
-    // entries as enumerated (the snapshot already applied the old
-    // dir-or-symlink filter), pins only when they resolve to a
-    // directory — exactly the roots the previous hand-rolled
-    // enumeration collected, minus any duplicate spellings.
+    // entries as enumerated (the snapshot enumeration already
+    // applied the dir-or-symlink filter), pins only when they
+    // resolve to a directory — minus any duplicate spellings.
     let mut roots: Vec<PathBuf> = Vec::new();
     if let Some(disc) = &disc {
         for e in disc.entries() {

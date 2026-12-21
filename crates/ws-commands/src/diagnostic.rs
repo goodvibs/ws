@@ -42,7 +42,7 @@ impl Diagnostic {
 }
 
 /// The `details` object for one error. Empty details render `{}`
-/// (the historical shape adapters and Lua already handle).
+/// (the shape adapters and Lua handle).
 pub fn details_value(err: &WsError) -> Value {
     match &err.details {
         Details::Empty => json!({}),
@@ -55,10 +55,9 @@ pub fn details_value(err: &WsError) -> Value {
     }
 }
 
-/// Bridge argument-collection failures are usage failures: same
-/// code, same message mapping the former core conversion produced,
-/// so CLI diagnostics and exit codes are unchanged. The mapping
-/// lives at this transport boundary, not in `ws-core`.
+/// Bridge argument-collection failures are usage failures carrying
+/// the bridge message; the mapping lives at this transport boundary,
+/// not in `ws-core`.
 pub fn bridge_error(err: nu_bridge::Error) -> WsError {
     WsError::usage(err.message().to_string())
 }

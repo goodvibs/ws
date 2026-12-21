@@ -514,7 +514,7 @@ impl AcquisitionLedger {
 }
 
 /// Missing directories on the way to `dest` (lexical), resolved against the
-/// canonical existing ancestor, mirroring the legacy reservation scheme.
+/// canonical existing ancestor.
 fn missing_directories(dest_lexical: &Path) -> WsResult<Vec<PathBuf>> {
     if paths::entry_exists(dest_lexical)? {
         return Err(WsError::already_exists(format!(

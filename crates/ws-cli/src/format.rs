@@ -340,8 +340,7 @@ mod tests {
         }
     }
 
-    /// Byte-exact pins for the `Workspace` detail rendering,
-    /// captured from the pre-refactor field-table implementation.
+    /// Byte-exact pins for the `Workspace` detail rendering.
     /// `demo_workspace` deliberately carries both children and a
     /// manifest error: the error stays hidden while children render.
     #[test]

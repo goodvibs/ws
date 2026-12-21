@@ -151,12 +151,21 @@ start
         # create exercised below.
         let smoke_repo = ($tmp | path join work repo)
         mkdir $smoke_repo
-        checked "git" "-C" $smoke_repo "init" "-b" "main" | ignore
-        checked "git" "-C" $smoke_repo "config" "user.email" "smoke@example.com" | ignore
-        checked "git" "-C" $smoke_repo "config" "user.name" "Smoke" | ignore
-        "seed" | save --force ($smoke_repo | path join file.txt)
-        checked "git" "-C" $smoke_repo "add" "." | ignore
-        checked "git" "-C" $smoke_repo "commit" "-m" "smoke seed" | ignore
+        # Isolate git config (signing/hooks) from the developer
+        # environment, mirroring tests/fixture.nu.
+        with-env {
+            GIT_CONFIG_NOSYSTEM: "1"
+            GIT_CONFIG_GLOBAL: "/dev/null"
+            GIT_TERMINAL_PROMPT: "0"
+        } {
+            hide-env ...($env | columns | where $it =~ '^GIT_')
+            checked "git" "-C" $smoke_repo "init" "-b" "main" | ignore
+            checked "git" "-C" $smoke_repo "config" "user.email" "smoke@example.com" | ignore
+            checked "git" "-C" $smoke_repo "config" "user.name" "Smoke" | ignore
+            "seed" | save --force ($smoke_repo | path join file.txt)
+            checked "git" "-C" $smoke_repo "add" "." | ignore
+            checked "git" "-C" $smoke_repo "commit" "-m" "smoke seed" | ignore
+        }
         # Pure-Lua install path: symlink the shipped module beside
         # the sandbox entry file (what `./install.sh --rex` does).
         # The exercise finds ws via $WS_BIN below; its PATH
@@ -171,6 +180,7 @@ start
             $"REX_RUNTIME_DIR=($tmp | path join run)" 'REX_AUTOSTART=false'
             $"REX_SERVER=unix://($tmp | path join run server.sock)" $"REX_CONFIG=($tmp | path join cfg rex init.lua)"
             $"WS_CONFIG=($tmp | path join cfg ws.toml)" $"WS_SANDBOX=($tmp)" $"REX_BIN=($rex_bin)" $"WS_CLI=($ws_bin)" $"WS_BIN=($ws_bin)"
+            'GIT_CONFIG_NOSYSTEM=1' 'GIT_CONFIG_GLOBAL=/dev/null' 'GIT_TERMINAL_PROMPT=0'
         ]
         let proc = (^/usr/bin/env -i ...$envs /bin/sh -c $script smoke $nu.current-exe ($env.FILE_PWD | path join rust_rex_smoke.nu) | complete)
         if $proc.exit_code != 0 {

@@ -4,7 +4,7 @@
 
 ## Install
 
-Requires Rust (to build) and Git. The CLI alone needs neither Nushell nor Rex. Install whichever components you want — from a checkout with `install.sh` (plain `sh`, no Nushell interpreter needed), or from the Homebrew tap, which tracks `main` until the first tagged release:
+Requires Rust (to build) and Git. The CLI alone needs neither Nushell nor Rex. Install whichever components you want — from a checkout with `install.sh` (plain `sh`, no Nushell interpreter needed), or from the Homebrew tap (built from `main`; `ws` reports a pre-release version):
 
 ```sh
 # From a clone:
@@ -97,7 +97,7 @@ Use `.worktreeinclude` in the source repo to copy local files such as ignored do
 
 ## Rex integration (optional)
 
-With Rex installed, link the pure-Lua plugin beside your Rex entry file with `./install.sh --rex` (opt-in; or symlink `integrations/rex/ws.lua` to `ws_rex.lua` there yourself — the entry file itself is never edited). Add `require("ws_rex").setup({ ws_bin = "/absolute/path/to/ws" })` there; an absolute `ws_bin` matters when Rex launches without your shell `PATH` (e.g. from Finder), with `$WS_BIN` and bare `ws` on `PATH` as fallbacks. There are deliberately no `ws rex` commands — the plugin just execs an installed `ws`. The plugin is stateless: picking a workspace starts one shell at the workspace root (custom layouts run at creation), and opening the same workspace again creates another session — use Rex's own UI to switch between sessions. There is no close/associate/remove action; plain `ws rm` never touches Rex sessions.
+With Rex installed, link the pure-Lua plugin beside your Rex entry file with `./install.sh --rex` (opt-in; or symlink `integrations/rex/ws.lua` to `ws_rex.lua` there yourself — the entry file itself is never edited). Add `require("ws_rex").setup({ ws_bin = "/absolute/path/to/ws" })` there; an absolute `ws_bin` matters when Rex launches without your shell `PATH` (e.g. from Finder), with `$WS_BIN` and bare `ws` on `PATH` as fallbacks. The plugin is stateless: picking a workspace starts one shell at the workspace root (custom layouts run at creation), and opening the same workspace again creates another session — use Rex's own UI to switch between sessions. There is no close/associate/remove action; plain `ws rm` never touches Rex sessions.
 
 ## Architecture
 

@@ -155,9 +155,9 @@ impl ExpectedGitCall {
 /// in order, any unexpected invocation (including calls past the end
 /// of the queue) panics, and mismatched directory/argv/locks-flag
 /// expectations panic with both sides shown. Recording remains
-/// available for assertions after the fact. This replaces the old
-/// exhausted-queue-implicit-success behavior, under which an
-/// unexpected Git mutation could silently pass a test.
+/// available for assertions after the fact. Calls past the end
+/// of the queue panic rather than implicitly succeeding, so an
+/// unexpected Git mutation cannot silently pass a test.
 pub struct FakeGitRunner {
     expectations: Mutex<VecDeque<ExpectedGitCall>>,
     calls: Arc<Mutex<Vec<RecordedGitCall>>>,

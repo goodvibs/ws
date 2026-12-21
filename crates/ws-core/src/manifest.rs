@@ -193,12 +193,11 @@ pub(crate) fn child_record(
     })
 }
 
-/// Validate an owned child exactly as the legacy implementation did:
-/// contained as selected, no symlink intermediates granting authority,
-/// and contained after resolution. The typed path roles keep the
-/// selected spelling (`EntryPath`, authority) apart from the
-/// canonical observation (`CanonicalPath`, time-bound) it is checked
-/// against.
+/// Validate an owned child: contained as selected, no symlink
+/// intermediates granting authority, and contained after
+/// resolution. The typed path roles keep the selected spelling
+/// (`EntryPath`, authority) apart from the canonical observation
+/// (`CanonicalPath`, time-bound) it is checked against.
 pub fn assert_owned(
     home: &Path,
     parent_entry: &paths::EntryPath,

@@ -293,8 +293,8 @@ fn expand(input: &DeriveInput) -> syn::Result<TokenStream2> {
     }
     let positionals: Vec<&FInfo> = fields.iter().filter(|f| f.attr.positional).collect();
     let flags: Vec<&FInfo> = fields.iter().filter(|f| !f.attr.positional).collect();
-    // An unrecognized shape previously fell through to `Str` silently;
-    // refuse it so a typo cannot quietly drop path completion.
+    // An unrecognized shape must be refused, not silently treated as
+    // `Str`: a typo cannot quietly drop path completion.
     for f in &fields {
         if let Some(shape) = &f.attr.shape {
             if shape != "path" && shape != "str" {

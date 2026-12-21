@@ -671,18 +671,32 @@ check(
 )
 
 -- 14. bare-name fallback: no opts.ws_bin, no $WS_BIN -> "ws" on PATH,
---     and exec_env prepends no directory for a non-absolute binary
+--     and exec_env deduplicates PATH without prepending a directory
+--     for a non-absolute binary. os.getenv is stubbed for WS_BIN/PATH
+--     so the case is deterministic whatever the host env holds
+--     (duplicate/empty PATH entries, WS_BIN set/empty/whitespace).
 reset()
-if os.getenv("WS_BIN") == nil then
-  state.ws_queue = { { stdout = "/ws1\n" } }
-  local bare_opened = M.open(nil, "/ws1", {}, {})
-  check(bare_opened.session_id == "s-auto-1", "bare fallback opens")
-  check(state.ws_calls[1][1] == "ws", "bare fallback argv[1] is ws")
-  local base_path = os.getenv("PATH") or "/usr/bin:/bin"
-  check(state.exec_envs[1].PATH == base_path, "bare fallback PATH is unchanged")
-else
-  print("skip - bare fallback (WS_BIN set in test env)")
+local real_getenv = os.getenv
+rawset(os, "getenv", function(key)
+  if key == "WS_BIN" then
+    return nil
+  elseif key == "PATH" then
+    return "/usr/bin:/bin:/usr/bin:"
+  end
+  return real_getenv(key)
+end)
+state.ws_queue = { { stdout = "/ws1\n" } }
+local bare_ok, bare_result = pcall(M.open, nil, "/ws1", {}, {})
+rawset(os, "getenv", real_getenv)
+check(bare_ok, "bare fallback opens")
+if bare_ok then
+  check(bare_result.session_id == "s-auto-1", "bare fallback returns the session")
 end
+check(state.ws_calls[1] ~= nil and state.ws_calls[1][1] == "ws", "bare fallback argv[1] is ws")
+check(
+  state.exec_envs[1] ~= nil and state.exec_envs[1].PATH == "/usr/bin:/bin",
+  "bare fallback PATH is deduplicated with no prepend"
+)
 
 if failures > 0 then
   print(failures .. " check(s) failed")

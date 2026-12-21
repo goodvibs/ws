@@ -424,7 +424,7 @@ pub fn health_error(ctx: &Context, dir: &Path, kind: Kind) -> Option<String> {
         Err(BacklinkProblem::Mismatch(text)) => {
             Some(format!("worktree backlink points elsewhere: {text}"))
         }
-        // Read failures after the is_file gate reported nothing before.
+        // Read failures after the is_file gate report nothing.
         Err(_) => None,
     }
 }

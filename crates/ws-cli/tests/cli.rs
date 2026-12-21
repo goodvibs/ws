@@ -232,8 +232,7 @@ fn cli_parser_edge_cases() {
     assert!(usage(&["create", "--json", "x", "--group"]).contains("a value is required"));
     assert!(usage(&["list", "--json", "-g"]).contains("a value is required"));
     // Duplicate occurrences are refused by clap — value options and
-    // switches alike (the former custom tokenizer silently accepted
-    // duplicate switches).
+    // switches alike.
     assert!(usage(&["list", "-g", "work", "--group", "work", "--json"])
         .contains("cannot be used multiple times"));
     assert!(usage(&["create", "x", "--git", "--git", "--json"])
@@ -380,8 +379,7 @@ fn cli_help_surface() {
     assert!(stderr.contains("<KIND>"), "{stderr}");
     // Accepted divergence: clap's suggestion engine does not
     // exclude hidden subcommands, so a typo of `complete` gets a
-    // tip naming it (the former custom suggester never suggested
-    // hidden leaves). `complete` stays out of every listing.
+    // tip naming it. `complete` stays out of every listing.
     let out = fx.run(&["complet"]);
     assert_eq!(out.status.code(), Some(2));
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -421,9 +419,8 @@ fn cli_help_surface() {
 
 #[test]
 fn cli_invalid_config_diagnostic_shape_is_pinned() {
-    // Phase 0 baseline: the invalid_config details object is a frozen
-    // external contract ({path, errors}) even though later phases type
-    // it internally.
+    // Pinned contract: the invalid_config details object is a frozen
+    // external contract ({path, errors}).
     let fx = Fixture::new();
     let bad = fx.root.join("broken.toml");
     std::fs::write(&bad, "[groups]\nwork = 3\n").unwrap();

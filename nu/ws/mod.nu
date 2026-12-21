@@ -52,7 +52,7 @@ def run-in-workspace [rec: record, action: closure] {
 }
 
 # GENERATED-BEGIN: mechanical wrappers from the ws-core registry (codegen.rs). Do not edit by hand; regenerate with: cargo run -p ws-gen -- mod-nu
-const WS_VERSION = "0.2.0"
+const WS_VERSION = "0.1.0-alpha.0"
 
 # List discovered workspaces
 export def list [

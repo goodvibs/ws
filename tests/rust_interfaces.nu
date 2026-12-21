@@ -2,7 +2,7 @@
 #
 # Run from the repo root after `cargo build -p ws-nu -p ws-cli`:
 #   nu --no-config-file --plugins target/debug/nu_plugin_ws tests/rust_interfaces.nu
-# (The explicit ../nu/ws path avoids resolving `ws` to the legacy ./ws module.)
+# (The explicit ../nu/ws path resolves this repo's module, not an installed one.)
 
 use std/assert
 use fixture.nu isolated

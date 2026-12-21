@@ -241,8 +241,8 @@ impl EntryType {
 
     /// Classify a `FileType` for contexts whose policy has no symlink
     /// category (the non-unix identity arm and include destinations):
-    /// symlinks collapse into `Other`, exactly as the former
-    /// string checks (`is_dir`/`is_file`/else) classified them.
+    /// symlinks collapse into `Other`, matching the collapsing
+    /// dir/file classification.
     pub fn from_file_type_collapsing_symlink(ft: &std::fs::FileType) -> Self {
         if ft.is_dir() {
             EntryType::Dir
@@ -307,7 +307,7 @@ pub fn identity_of(p: &Path) -> Option<Identity> {
         dev: 0,
         ino: 0,
         // No symlink category on this arm (preserved policy): links
-        // collapse into Other, as the former is_dir/is_file checks did.
+        // collapse into Other, matching the collapsing classification.
         ty: EntryType::from_file_type_collapsing_symlink(&md.file_type()),
         link_target: None,
     })
