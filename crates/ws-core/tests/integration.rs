@@ -895,25 +895,27 @@ fn removal_unregistered_clone_is_ordinary_content() {
 #[test]
 fn removal_protected_roots_refused() {
     let fx = Fixture::new();
-    // Each protected root is registered as a pin so it can be named
-    // by a qualified target; removal as target-or-ancestor of `/`,
-    // home, or a group root is refused regardless of spelling.
-    for (name, path) in [
-        ("fsroot", PathBuf::from("/")),
-        ("homepin", fx.home.clone()),
-        ("workroot", fx.work.clone()),
-        ("rootpin", fx.root.clone()),
-    ] {
-        let cfg_dir = fx.home.join(".config").join("ws");
-        std::fs::write(
-            cfg_dir.join("config.toml"),
-            format!(
-                "[pins]\n{name} = \"{}\"\n[groups]\nwork = \"{}\"\n",
-                path.display(),
-                fx.work.display()
-            ),
-        )
-        .unwrap();
+    // Each protected root is named by an explicit-entry target;
+    // removal as target-or-ancestor of home or a group root is
+    // refused regardless of spelling. (`/` itself has no basename
+    // so it can never be an explicit entry; the ancestor case
+    // below exercises the same protected-root branch.)
+    let outer = fx.root.join("outer");
+    let grp = outer.join("grp");
+    std::fs::create_dir_all(&grp).unwrap();
+    let cfg_dir = fx.home.join(".config").join("ws");
+    std::fs::write(
+        cfg_dir.join("config.toml"),
+        format!(
+            "[groups]\nwork = \"{}\"\npins = [\"{}\", \"{}\", \"{}\"]\n",
+            grp.display(),
+            fx.home.display(),
+            outer.display(),
+            grp.display()
+        ),
+    )
+    .unwrap();
+    for name in ["home", "outer", "grp"] {
         let e = remove_workspace(
             &fx.ctx,
             &RmArgs {
@@ -924,13 +926,9 @@ fn removal_protected_roots_refused() {
             },
         )
         .unwrap_err();
-        assert_eq!(
-            e.code.as_str(),
-            "protected",
-            "pin {name} -> {}",
-            path.display()
-        );
+        assert_eq!(e.code.as_str(), "protected", "explicit entry {name}");
     }
+    assert!(fx.home.exists() && outer.exists() && grp.exists());
 }
 
 #[test]
@@ -1492,17 +1490,15 @@ fn child_delete_partial_when_detach_fails_then_retry_detaches() {
 }
 
 fn add_pin(fx: &Fixture, pin: &Path) {
+    // Pinned workspaces are an explicit group named `pins`;
+    // the entry name is the path's basename.
     let cfg_dir = fx.home.join(".config").join("ws");
-    let name = pin
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "pin".to_string());
     std::fs::write(
         cfg_dir.join("config.toml"),
         format!(
-            "[pins]\n{name} = \"{}\"\n[groups]\nwork = \"{}\"\n",
-            pin.display(),
-            fx.work.display()
+            "[groups]\nwork = \"{}\"\npins = [\"{}\"]\n",
+            fx.work.display(),
+            pin.display()
         ),
     )
     .unwrap();
@@ -1594,7 +1590,7 @@ fn removal_refuses_when_a_pin_cannot_be_inspected() {
     std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
     let e = result.unwrap_err();
     assert_eq!(e.code.as_str(), "io", "{}", e.message);
-    assert!(e.message.contains("pinned"), "{}", e.message);
+    assert!(e.message.contains("explicit"), "{}", e.message);
     assert!(proj.exists(), "nothing was deleted");
 }
 

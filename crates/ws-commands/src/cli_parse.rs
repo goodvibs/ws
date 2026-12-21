@@ -156,7 +156,7 @@ pub fn execute(ctx: &Context, cmd: Cmd) -> WsResult<Outcome> {
             // cwd default.
             let Some(target) = args.target else {
                 return Err(WsError::usage(
-                    "path requires a target (group:name or pins:name) or --pick",
+                    "path requires a target (group:name) or --pick",
                 ));
             };
             let request = TargetRequest { target };

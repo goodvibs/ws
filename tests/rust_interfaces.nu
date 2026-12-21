@@ -125,7 +125,7 @@ def main [] {
         let other = ($root | path join other)
         mkdir ($other | path join task)
         assert equal (error-code { ws info task }) invalid_path
-        rejects 'group:name or pins:name' { ws info task }
+        rejects 'qualified group:name' { ws info task }
         assert equal (error-code { ws info 'g:ghost' }) not_found
 
         # recursive removal: worktree then task; repo and branch survive

@@ -376,13 +376,12 @@ end
 
 function M.empty_picker_guidance()
   local cfg = tilde_path(M.ws_config_path())
-  return "No workspaces found. Add a group or pin to "
+  return "No workspaces found. Add a group to "
     .. cfg
     .. ", for example:\n\n"
     .. "[groups]\n"
-    .. 'projects = "~/Projects"\n\n'
-    .. "[pins]\n"
-    .. 'dotfiles = "~/dotfiles"\n\n'
+    .. 'projects = "~/Projects"\n'
+    .. 'pins = ["~/dotfiles"]\n\n'
     .. "Then run `ws list` to verify."
 end
 
@@ -630,8 +629,18 @@ function M.create_worktree(ctx, repo, branch, base, parent, agent_opts, setup_op
     target = trim(parent) .. "/" .. basename(created.path)
   elseif created.group ~= nil and trim(created.group) ~= "" and created.name ~= nil and trim(created.name) ~= "" then
     target = created.group .. ":" .. created.name
-  elseif repo_ns ~= nil and repo_ns ~= "pins" and created.name ~= nil and trim(created.name) ~= "" then
-    target = repo_ns .. ":" .. created.name
+  elseif repo_ns ~= nil and created.name ~= nil and trim(created.name) ~= "" then
+    -- Fallback (core returned no group for the sibling): it
+    -- resolves under the repo's namespace only when that group
+    -- is a scan group whose root holds the sibling. An explicit
+    -- group (conventionally `pins`) lists fixed paths and does
+    -- not contain the new sibling. Probe resolvability instead
+    -- of special-casing any group name.
+    local candidate = repo_ns .. ":" .. created.name
+    local probe_ok, resolved = pcall(workspace_path, candidate, setup_opts)
+    if probe_ok and resolved == created.path then
+      target = candidate
+    end
   end
   local result, failure = attempt_open(ctx, target, { agent = agent_opts }, setup_opts, created.path)
   if not result then

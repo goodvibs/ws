@@ -106,16 +106,16 @@ complete -c ws -n '_ws_at_path create' -f
 complete -c ws -n '_ws_at_path create' -l git -d 'Initialize a git repository' -f
 complete -c ws -n '_ws_first_positional child add -- --parent -p' -a '(ws complete targets)' -f
 complete -c ws -n '_ws_at_path child add' -f
-complete -c ws -n '_ws_at_path child add' -l parent -s p -d 'Parent workspace (group:name or pins:name)' -r -f -a '(ws complete targets)'
+complete -c ws -n '_ws_at_path child add' -l parent -s p -d 'Parent workspace (group:name)' -r -f -a '(ws complete targets)'
 complete -c ws -n '_ws_first_positional child rm -- --parent -p' -a '(ws complete targets)' -f
 complete -c ws -n '_ws_at_path child rm' -f
-complete -c ws -n '_ws_at_path child rm' -l parent -s p -d 'Parent workspace (group:name or pins:name)' -r -f -a '(ws complete targets)'
+complete -c ws -n '_ws_at_path child rm' -l parent -s p -d 'Parent workspace (group:name)' -r -f -a '(ws complete targets)'
 complete -c ws -n '_ws_at_path child rm' -l delete -d 'Also remove the child directory on disk' -f
 complete -c ws -n '_ws_at_path child rm' -l force -s f -d 'Force removal of a dirty worktree or git repository' -f
 complete -c ws -n '_ws_at_path child rm' -l dry-run -d 'Preview the removal without mutating anything' -f
-complete -c ws -n '_ws_at_path worktree add' -l repo -s r -d 'Source repository (group:name or pins:name)' -r -f -a '(ws complete targets)'
+complete -c ws -n '_ws_at_path worktree add' -l repo -s r -d 'Source repository (group:name)' -r -f -a '(ws complete targets)'
 complete -c ws -n '_ws_at_path worktree add' -l base -s b -d 'Base ref for new branches' -r
-complete -c ws -n '_ws_at_path worktree add' -l parent -s p -d 'Parent workspace (group:name or pins:name) to place the worktree inside as a contained child' -r -f -a '(ws complete targets)'
+complete -c ws -n '_ws_at_path worktree add' -l parent -s p -d 'Parent workspace (group:name) to place the worktree inside as a contained child' -r -f -a '(ws complete targets)'
 complete -c ws -n '_ws_first_positional worktree rm --' -a '(ws complete targets)' -f
 complete -c ws -n '_ws_at_path worktree rm' -f
 complete -c ws -n '_ws_at_path worktree rm' -l force -s f -d 'Remove even with uncommitted changes' -f

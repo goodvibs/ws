@@ -7,7 +7,7 @@
 //! result types — never an erased dispatch outcome.
 //!
 //! Every workspace target is a required qualified spelling
-//! (`group:name` or `pins:name`, optional nested suffix): there is
+//! (`group:name`, optional nested suffix): there is
 //! no cwd default anywhere, so an operation means the same thing
 //! from every directory. The one exception is `rm`, whose target
 //! stays optional here so its handler owns the usage diagnostic

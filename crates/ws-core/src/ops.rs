@@ -85,9 +85,10 @@ pub fn create_workspace(ctx: &Context, args: &CreateRequest) -> WsResult<Workspa
         ));
     }
     // Creation is group-qualified only: a workspace outside a configured
-    // group would be undiscoverable (discovery enumerates group entries
-    // and pins, and create never registers a pin), so bare names and
-    // paths are rejected rather than treated as literal directories.
+    // scan group would be undiscoverable (discovery enumerates scan
+    // group children and explicit config listings, and create never
+    // edits config), so bare names and paths are rejected rather than
+    // treated as literal directories.
     let Some((group, name)) = split_group_qualified(clean) else {
         let available = cfg.group_names();
         return Err(WsError::invalid_path(if available.is_empty() {
@@ -104,13 +105,14 @@ pub fn create_workspace(ctx: &Context, args: &CreateRequest) -> WsResult<Workspa
             "malformed group:name target (empty group): {clean}"
         )));
     }
-    if group == crate::config::PINS_NAMESPACE {
-        return Err(WsError::invalid_path(format!(
-            "cannot create a pinned workspace ({clean}); pins register existing directories in config ([pins] name = \"path\") — create under a group:name target instead"
-        )));
-    }
-    let Some(root) = cfg.group_root(group) else {
-        return Err(WsError::unknown_group(group, cfg.namespaces()));
+    let root = match cfg.group_kind(group) {
+        Some(crate::config::GroupKind::Explicit(_)) => {
+            return Err(WsError::invalid_path(format!(
+                "cannot create into explicit group '{group}' ({clean}); explicit groups list existing directories in config — create under a scan group:name target instead"
+            )));
+        }
+        Some(crate::config::GroupKind::Scan(root)) => root.clone(),
+        None => return Err(WsError::unknown_group(group, cfg.namespaces())),
     };
     if !paths::is_direct_name(name) {
         return Err(WsError::invalid_path(format!(
@@ -184,7 +186,7 @@ fn cleanup_created_workspace_dir(target: &Path, reserved_id: Option<(u64, u64)>)
 /// Resolve a `child add` candidate to its entry/canonical/name.
 ///
 /// Two spellings, both cwd-free: a qualified target
-/// (`group:name` / `pins:name`, optional nested suffix) that lies
+/// (`group:name`, optional nested suffix) that lies
 /// inside the parent, or a path relative to the parent entry
 /// (`api`, `sub/api`). Registration is contained-only, so either
 /// way the entry must sit strictly inside the parent spelling;
@@ -202,7 +204,7 @@ fn resolve_child_candidate(
     }
     if !manifest::valid_child_path(target) {
         return Err(WsError::invalid_path(format!(
-            "child must be a path relative to the parent or a qualified group:name/pins:name inside it: {target}"
+            "child must be a path relative to the parent or a qualified group:name inside it: {target}"
         )));
     }
     let entry = paths::normalize_lexical(&parent_entry.join(target));
@@ -416,45 +418,54 @@ pub fn doctor(ctx: &Context) -> WsResult<Vec<Check>> {
     // enumeration cannot fail here (no filter), so a build error would
     // only mean an unreadable config — already reported above.
     let disc = Discovery::from_config(insp.config.clone(), None).ok();
-    for (name, root) in &cfg.groups {
-        let target = format!("{name} -> {}", root.display());
-        let canonical = std::fs::canonicalize(root).unwrap_or_else(|_| root.clone());
-        if !canonical.is_dir() {
-            checks.push(check(
-                "group",
-                target,
-                false,
-                "group directory missing".to_string(),
-            ));
-            continue;
+    for (name, kind) in &cfg.groups {
+        match kind {
+            crate::config::GroupKind::Scan(root) => {
+                let target = format!("{name} -> {}", root.display());
+                let canonical = std::fs::canonicalize(root).unwrap_or_else(|_| root.clone());
+                if !canonical.is_dir() {
+                    checks.push(check(
+                        "group",
+                        target,
+                        false,
+                        "group directory missing".to_string(),
+                    ));
+                    continue;
+                }
+                checks.push(check("group", target, true, "directory exists".to_string()));
+            }
+            crate::config::GroupKind::Explicit(paths) => {
+                for path in paths {
+                    let entry_name = crate::config::explicit_entry_name(path).unwrap_or_default();
+                    let resolved = disc
+                        .as_ref()
+                        .and_then(|d| d.lookup(path))
+                        .and_then(|e| e.canonical.clone());
+                    let is_dir = resolved.as_ref().is_some_and(|c| c.as_path().is_dir());
+                    checks.push(check(
+                        "entry",
+                        format!("{name}:{entry_name} -> {}", path.display()),
+                        is_dir,
+                        if is_dir {
+                            "directory exists".to_string()
+                        } else {
+                            "entry directory missing".to_string()
+                        },
+                    ));
+                }
+            }
         }
-        checks.push(check("group", target, true, "directory exists".to_string()));
     }
-    for (_pin_name, pin) in &cfg.pins {
-        let resolved = disc
-            .as_ref()
-            .and_then(|d| d.lookup(pin))
-            .and_then(|e| e.canonical.clone());
-        let is_dir = resolved.as_ref().is_some_and(|c| c.as_path().is_dir());
-        checks.push(check(
-            "pin",
-            pin.to_string_lossy().into_owned(),
-            is_dir,
-            if is_dir {
-                "directory exists".to_string()
-            } else {
-                "pin directory missing".to_string()
-            },
-        ));
-    }
-    // Workspace-check roots, in snapshot enumeration order: group
+    // Workspace-check roots, in snapshot enumeration order: scan
     // entries as enumerated (the snapshot enumeration already
-    // applied the dir-or-symlink filter), pins only when they
-    // resolve to a directory — minus any duplicate spellings.
+    // applied the dir-or-symlink filter), explicit entries only
+    // when they resolve to a directory — minus duplicate spellings.
+    // (Missing explicit entries already failed their "entry" check
+    // above; re-reporting them here would double-count.)
     let mut roots: Vec<PathBuf> = Vec::new();
     if let Some(disc) = &disc {
         for e in disc.entries() {
-            let is_pin = cfg.pins.iter().any(|(_, p)| p == &e.entry.entry);
+            let is_pin = cfg.explicit_group_of(&e.entry.entry).is_some();
             if is_pin && !e.is_dir() {
                 continue;
             }

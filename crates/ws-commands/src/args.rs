@@ -48,13 +48,13 @@ pub struct ListArgs {
 
 #[derive(Debug, Clone, PartialEq, clap::Args)]
 pub struct InfoArgs {
-    #[arg(help = "Workspace target (group:name or pins:name)")]
+    #[arg(help = "Workspace target (group:name)")]
     pub target: String,
 }
 
 #[derive(Debug, Clone, PartialEq, clap::Args)]
 pub struct PathArgs {
-    #[arg(help = "Workspace target (group:name or pins:name)")]
+    #[arg(help = "Workspace target (group:name)")]
     pub target: Option<String>,
     #[arg(
         long,
@@ -80,11 +80,9 @@ pub struct CreateArgs {
 
 #[derive(Debug, Clone, PartialEq, clap::Args)]
 pub struct ChildAddArgs {
-    #[arg(
-        help = "Child directory inside the parent (path relative to parent, or group:name/pins:name)"
-    )]
+    #[arg(help = "Child directory inside the parent (path relative to parent, or group:name)")]
     pub target: String,
-    #[arg(long, short = 'p', help = "Parent workspace (group:name or pins:name)")]
+    #[arg(long, short = 'p', help = "Parent workspace (group:name)")]
     pub parent: String,
 }
 
@@ -95,7 +93,7 @@ pub struct ChildRmArgs {
         help = "Child path relative to the parent (or its name)"
     )]
     pub target: String,
-    #[arg(long, short = 'p', help = "Parent workspace (group:name or pins:name)")]
+    #[arg(long, short = 'p', help = "Parent workspace (group:name)")]
     pub parent: String,
     #[arg(long, help = "Also remove the child directory on disk")]
     pub delete: bool,
@@ -113,11 +111,7 @@ pub struct ChildRmArgs {
 pub struct WorktreeAddArgs {
     #[arg(help = "Branch name to check out or create")]
     pub branch: String,
-    #[arg(
-        long,
-        short = 'r',
-        help = "Source repository (group:name or pins:name)"
-    )]
+    #[arg(long, short = 'r', help = "Source repository (group:name)")]
     pub repo: String,
     #[arg(
         long,
@@ -129,14 +123,14 @@ pub struct WorktreeAddArgs {
     #[arg(
         long,
         short = 'p',
-        help = "Parent workspace (group:name or pins:name) to place the worktree inside as a contained child"
+        help = "Parent workspace (group:name) to place the worktree inside as a contained child"
     )]
     pub parent: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, clap::Args)]
 pub struct WorktreeRmArgs {
-    #[arg(help = "Worktree target (group:name or pins:name)")]
+    #[arg(help = "Worktree target (group:name)")]
     pub target: String,
     #[arg(long, short = 'f', help = "Remove even with uncommitted changes")]
     pub force: bool,
@@ -166,7 +160,7 @@ pub struct RmArgs {
 
 #[derive(Debug, Clone, PartialEq, clap::Args)]
 pub struct StatusArgs {
-    #[arg(help = "Workspace target (group:name or pins:name)")]
+    #[arg(help = "Workspace target (group:name)")]
     pub target: String,
 }
 

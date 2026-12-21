@@ -40,17 +40,23 @@ Subcommands and flags are static; workspace targets and group names are fetched 
 Create `~/.config/ws/config.toml` (or set `WS_CONFIG` / `XDG_CONFIG_HOME`):
 
 ```toml
-[pins]
-notes = "~/notes"
-
 [groups]
 work = "~/Developer/Work"
 personal = "~/Developer/Personal"
+pins = ["~/notes", "~/dotfiles"]
 
 [worktree]
 separator = "--"
 include_file = ".worktreeinclude"
 ```
+
+A group value is either a string — a root directory whose direct
+children are the group's workspaces — or an array of paths, an
+*explicit* group whose listed directories are its workspaces,
+each named by its basename (`pins = ["~/notes"]` gives
+`pins:notes`). Explicit groups are how you register scattered
+single workspaces; `pins` is just the conventional name for one.
+Group and explicit paths must be absolute or `~`.
 
 ## Usage
 
@@ -74,13 +80,13 @@ ws cd personal:notes
 ws status work:backend | where role == 'self' | ws exec --children {|w| $w.name }
 ```
 
-Targets are always qualified: `group:name` selects a direct entry in a configured group, `pins:name` selects a pinned workspace (pins are named single workspaces in `[pins]` config; the `pins` namespace is reserved — a group may not be named `pins`). A target may append a nested path with `/` (`work:cli/subdir`) — that is the only path-like spelling: bare names, absolute paths, `~` paths, and relative paths are rejected, so a target means the same thing from every working directory. `ws create` takes only a `group:name` target — there is no `--group` flag and no arbitrary-path creation; to register a directory outside a group, name it under `[pins]` in config. `ws path` requires a qualified target (or `--pick`). `ws path` prints the canonical directory; `ws info` and `ws list` retain the selected alias name. In Nushell, `ws exec` passes the workspace record as both `$in` and the closure argument. Piped status rows marked `missing` are skipped. `cd` and `exec` are module-only commands.
+Targets are always qualified: `group:name` selects an entry of a configured group — a direct child of a scan root, or a listed path of an explicit group (conventionally `pins:name`). A target may append a nested path with `/` (`work:cli/subdir`) — that is the only path-like spelling: bare names, absolute paths, `~` paths, and relative paths are rejected, so a target means the same thing from every working directory. `ws create` takes only a `group:name` target into a scan group — there is no `--group` flag and no arbitrary-path creation; to register a directory outside a group root, list it in an explicit group in config. `ws path` requires a qualified target (or `--pick`). `ws path` prints the canonical directory; `ws info` and `ws list` retain the selected alias name. In Nushell, `ws exec` passes the workspace record as both `$in` and the closure argument. Piped status rows marked `missing` are skipped. `cd` and `exec` are module-only commands.
 
 A new worktree branch starts from the selected checkout's local HEAD unless `--base` is given (an existing local branch is reused; an existing same-name remote branch is the alternative source). There is no implicit fetch.
 
 ## Children and safe removal
 
-Children are contained-only: every child lives strictly inside its parent workspace, addressed by a relative path in the parent's `.ws.toml` (`api`, `tools/cli`). `ws child add <relative-path> --parent group:name` registers one; containment is derived from the manifest structure and re-checked at parse, registration, removal, and `ws doctor` time — there is no external or "non-owned" child and no stored `owned` flag on records. Manifests written by earlier versions may carry an absolute `path` and/or an `owned = ...` key: the `owned` key is ignored by the parser, but an absolute or escaping path loads as `invalid_manifest`. Rewrite the entry as a relative path inside the parent (or remove it if the directory is genuinely external — pin it instead), then re-run; `ws doctor` names the offending manifest. Reads never rewrite manifests.
+Children are contained-only: every child lives strictly inside its parent workspace, addressed by a relative path in the parent's `.ws.toml` (`api`, `tools/cli`). `ws child add <relative-path> --parent group:name` registers one; containment is derived from the manifest structure and re-checked at parse, registration, removal, and `ws doctor` time — there is no external or "non-owned" child and no stored `owned` flag on records. Manifests written by earlier versions may carry an absolute `path` and/or an `owned = ...` key: the `owned` key is ignored by the parser, but an absolute or escaping path loads as `invalid_manifest`. Rewrite the entry as a relative path inside the parent (or remove it if the directory is genuinely external — list it in an explicit group instead), then re-run; `ws doctor` names the offending manifest. Reads never rewrite manifests.
 
 Removal is planned, checked, then executed once per invocation (`ws rm --dry-run` prints the same plan without touching anything). Contained descendants are removed first. An unregistered clone inside a removed directory is ordinary content and is consumed with it (the preview says so via `consumes_contents`). `--force` permits deleting a repo or dirty worktree, not a protected path. A repo cannot be removed while it still has linked worktrees outside the plan.
 

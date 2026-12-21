@@ -2,21 +2,27 @@ use crate::context::Context;
 use crate::error::{WsError, WsResult};
 use crate::paths;
 use std::path::PathBuf;
-use toml_edit::{DocumentMut, Item};
+use toml_edit::{DocumentMut, Item, Value};
 
-/// The reserved target namespace for named pins (`pins:name`): a
-/// configured group may not use this name, so a qualified target's
-/// namespace is never ambiguous between a group and the pins.
-pub const PINS_NAMESPACE: &str = "pins";
+/// How a configured group obtains its entries. Either way every
+/// entry is addressed uniformly as `group:name` (with an optional
+/// `/nested/path` suffix); there is no second namespace for
+/// individually listed workspaces — a "pins" group is simply an
+/// explicit group conventionally named `pins`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum GroupKind {
+    /// Scan a root directory: each direct child is an entry.
+    /// The root is absolute (`~` expanded at load).
+    Scan(PathBuf),
+    /// Explicit member list: each listed path (absolute, `~`
+    /// expanded at load) is an entry, named by its basename.
+    Explicit(Vec<PathBuf>),
+}
 
 #[derive(Debug, Clone)]
 pub struct Config {
-    /// (name, root) in file order. Roots are absolute (`~` expanded).
-    pub groups: Vec<(String, PathBuf)>,
-    /// (name, path) in file order: named pins, addressed as
-    /// `pins:name`. Names are stable aliases — renaming the target
-    /// path in config does not rename the workspace.
-    pub pins: Vec<(String, PathBuf)>,
+    /// (name, kind) in file order.
+    pub groups: Vec<(String, GroupKind)>,
     pub separator: String,
     pub include_file: String,
 }
@@ -25,7 +31,6 @@ impl Default for Config {
     fn default() -> Self {
         Config {
             groups: Vec::new(),
-            pins: Vec::new(),
             separator: "--".to_string(),
             include_file: ".worktreeinclude".to_string(),
         }
@@ -33,32 +38,51 @@ impl Default for Config {
 }
 
 impl Config {
+    pub fn group_kind(&self, name: &str) -> Option<&GroupKind> {
+        self.groups.iter().find(|(n, _)| n == name).map(|(_, k)| k)
+    }
+    /// The scan root of a group: `Some` only for scan groups.
+    /// Explicit groups have no root directory — `ws create`
+    /// cannot place new workspaces in them.
     pub fn group_root(&self, name: &str) -> Option<PathBuf> {
-        self.groups
-            .iter()
-            .find(|(n, _)| n == name)
-            .map(|(_, r)| r.clone())
+        match self.group_kind(name) {
+            Some(GroupKind::Scan(root)) => Some(root.clone()),
+            _ => None,
+        }
     }
     pub fn group_names(&self) -> Vec<String> {
         self.groups.iter().map(|(n, _)| n.clone()).collect()
     }
-    pub fn pin_path(&self, name: &str) -> Option<PathBuf> {
-        self.pins
-            .iter()
-            .find(|(n, _)| n == name)
-            .map(|(_, p)| p.clone())
+    pub fn is_explicit_group(&self, name: &str) -> bool {
+        matches!(self.group_kind(name), Some(GroupKind::Explicit(_)))
     }
-    pub fn pin_names(&self) -> Vec<String> {
-        self.pins.iter().map(|(n, _)| n.clone()).collect()
-    }
-    /// Every namespace a qualified target may start with: the
-    /// configured groups, plus `pins` when any pin is registered.
-    pub fn namespaces(&self) -> Vec<String> {
-        let mut names = self.group_names();
-        if !self.pins.is_empty() {
-            names.push(PINS_NAMESPACE.to_string());
+    /// Every explicitly listed entry as `(group, path)`, in file
+    /// order. Explicit entries are known workspaces by spelling
+    /// alone, even when the path does not currently exist.
+    pub fn explicit_entries(&self) -> Vec<(String, PathBuf)> {
+        let mut out = Vec::new();
+        for (name, kind) in &self.groups {
+            if let GroupKind::Explicit(paths) = kind {
+                for path in paths {
+                    out.push((name.clone(), path.clone()));
+                }
+            }
         }
-        names
+        out
+    }
+    /// The explicit group listing `path`, if any.
+    pub fn explicit_group_of(&self, path: &std::path::Path) -> Option<String> {
+        for (name, p) in self.explicit_entries() {
+            if p == path {
+                return Some(name);
+            }
+        }
+        None
+    }
+    /// Every namespace a qualified target may start with: exactly
+    /// the configured group names.
+    pub fn namespaces(&self) -> Vec<String> {
+        self.group_names()
     }
 }
 
@@ -77,7 +101,6 @@ fn valid_group_name(name: &str) -> bool {
         && !name.contains('\0')
         && name != "."
         && name != ".."
-        && name != PINS_NAMESPACE
         && !name.starts_with('~')
         && !name.contains('/')
         && !name.contains('\\')
@@ -125,6 +148,94 @@ fn absolute_path(ctx: &Context, raw: &str) -> Option<PathBuf> {
     }
 }
 
+/// The entry name of an explicitly listed path: its basename.
+/// Config load validates it with `paths::is_direct_name`, so a
+/// listed path always yields a usable `group:name` spelling.
+pub(crate) fn explicit_entry_name(path: &std::path::Path) -> Option<String> {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| n.to_string())
+}
+
+/// Parse one `[groups]` value: a string is a scan root, an array
+/// of strings is an explicit entry list (entry name = basename).
+fn parse_group(ctx: &Context, name: &str, item: &Item, cfg: &mut Config, errors: &mut Vec<String>) {
+    if !valid_group_name(name) {
+        errors.push(format!("invalid group name: '{name}'"));
+        return;
+    }
+    match item.as_value() {
+        Some(Value::Array(arr)) => {
+            let mut paths: Vec<PathBuf> = Vec::new();
+            for el in arr.iter() {
+                let Value::String(s) = el else {
+                    errors.push(format!(
+                        "groups.{name} must contain only nonempty directory path strings"
+                    ));
+                    continue;
+                };
+                let raw = s.value();
+                if raw.trim().is_empty() || raw.contains('\0') {
+                    errors.push(format!(
+                        "groups.{name} must contain only nonempty directory path strings"
+                    ));
+                    continue;
+                }
+                let Some(abs) = absolute_path(ctx, raw) else {
+                    errors.push(format!(
+                        "groups.{name} entry '{raw}' must be an absolute or ~ directory path"
+                    ));
+                    continue;
+                };
+                let Some(entry_name) = explicit_entry_name(&abs) else {
+                    errors.push(format!(
+                        "groups.{name} entry '{raw}' has no usable entry name (basename must be a simple directory name)"
+                    ));
+                    continue;
+                };
+                if !paths::is_direct_name(&entry_name) {
+                    errors.push(format!(
+                        "groups.{name} entry '{raw}' has no usable entry name (basename must be a simple directory name)"
+                    ));
+                    continue;
+                }
+                if let Some(existing) = paths
+                    .iter()
+                    .find(|p| explicit_entry_name(p).as_deref() == Some(entry_name.as_str()))
+                {
+                    errors.push(format!(
+                        "groups.{name} entries '{}' and '{raw}' share the entry name '{entry_name}'",
+                        existing.display()
+                    ));
+                    continue;
+                }
+                paths.push(abs);
+            }
+            if arr.is_empty() {
+                errors.push(format!(
+                    "groups.{name} must be a nonempty directory path string or array of directory paths"
+                ));
+            } else if !paths.is_empty() {
+                cfg.groups
+                    .push((name.to_string(), GroupKind::Explicit(paths)));
+            }
+        }
+        _ => match item.as_str() {
+            Some(root) if !root.trim().is_empty() && !root.contains('\0') => {
+                match absolute_path(ctx, root) {
+                    Some(abs) => cfg.groups.push((name.to_string(), GroupKind::Scan(abs))),
+                    None => errors.push(format!(
+                        "groups.{name} must be an absolute or ~ directory path"
+                    )),
+                }
+            }
+            _ => errors.push(format!(
+                "groups.{name} must be a nonempty directory path string"
+            )),
+        },
+    }
+}
+
 fn validate(ctx: &Context, doc: &DocumentMut) -> (Config, Vec<String>) {
     let mut cfg = Config::default();
     let mut errors: Vec<String> = Vec::new();
@@ -133,65 +244,19 @@ fn validate(ctx: &Context, doc: &DocumentMut) -> (Config, Vec<String>) {
         None => {}
         Some(Item::Table(groups)) => {
             for (name, item) in groups.iter() {
-                let root = match item.as_str() {
-                    Some(s) if !s.trim().is_empty() && !s.contains('\0') => Some(s.to_string()),
-                    _ => None,
-                };
-                if !valid_group_name(name) {
-                    errors.push(format!("invalid group name: '{name}'"));
-                } else if let Some(root) = root {
-                    match absolute_path(ctx, &root) {
-                        Some(abs) => cfg.groups.push((name.to_string(), abs)),
-                        None => errors.push(format!(
-                            "groups.{name} must be an absolute or ~ directory path"
-                        )),
-                    }
-                } else {
-                    errors.push(format!(
-                        "groups.{name} must be a nonempty directory path string"
-                    ));
-                }
+                parse_group(ctx, name, item, &mut cfg, &mut errors);
             }
         }
-        Some(_) => errors.push("groups must be a table of directory paths".to_string()),
+        Some(_) => errors
+            .push("groups must be a table of directory paths or explicit path arrays".to_string()),
     }
 
-    match doc.get("pins") {
-        None => {}
-        Some(Item::Table(pins)) => {
-            for (name, item) in pins.iter() {
-                if !valid_group_name(name) {
-                    errors.push(format!("invalid pin name: '{name}'"));
-                    continue;
-                }
-                match item.as_str() {
-                    Some(s) if !s.trim().is_empty() && !s.contains('\0') => {
-                        match absolute_path(ctx, s) {
-                            Some(abs) => {
-                                if let Some((existing, _)) =
-                                    cfg.pins.iter().find(|(_, p)| *p == abs)
-                                {
-                                    errors.push(format!(
-                                        "pins.{name} duplicates the path of pins.{existing}"
-                                    ));
-                                } else {
-                                    cfg.pins.push((name.to_string(), abs));
-                                }
-                            }
-                            None => errors.push(format!(
-                                "pins.{name} must be an absolute or ~ directory path"
-                            )),
-                        }
-                    }
-                    _ => errors.push(format!(
-                        "pins.{name} must be a nonempty directory path string"
-                    )),
-                }
-            }
-        }
-        Some(_) => errors.push(
-            "pins must be a table of named directory paths (pins.<name> = \"<path>\")".to_string(),
-        ),
+    if doc.get("pins").is_some() {
+        errors.push(
+            "top-level pins is no longer supported; list pinned workspaces as an explicit \
+             group under [groups], e.g. pins = [\"~/notes\"]"
+                .to_string(),
+        );
     }
 
     match doc.get("worktree") {
@@ -321,10 +386,7 @@ mod tests {
         for good in ["work", "a b", "a.b", ".hidden", "123"] {
             assert!(valid_group_name(good), "{good:?} should be valid");
         }
-        // "pins" is the reserved pin namespace, never a group/pin name.
-        for bad in [
-            "", "  ", ".", "..", "~x", "a/b", "a\\b", "a\0b", "a:b", "pins",
-        ] {
+        for bad in ["", "  ", ".", "..", "~x", "a/b", "a\\b", "a\0b", "a:b"] {
             assert!(!valid_group_name(bad), "{bad:?} should be invalid");
         }
     }
@@ -362,12 +424,10 @@ mod tests {
     #[test]
     fn validate_accepts_well_formed_doc() {
         let (cfg, errors) = validate_str(
-            "[pins]\n\
-             pin1 = \"~/pin1\"\n\
-             pin2 = \"/abs/pin2\"\n\
-             [groups]\n\
+            "[groups]\n\
              work = \"~/git\"\n\
              plain = \"/srv/ws\"\n\
+             pins = [\"~/pin1\", \"/abs/pin2\"]\n\
              [worktree]\n\
              separator = \"--wt--\"\n\
              include_file = \"sub/.env\"\n",
@@ -376,15 +436,21 @@ mod tests {
         assert_eq!(
             cfg.groups,
             vec![
-                ("work".to_string(), PathBuf::from("/home/u/git")),
-                ("plain".to_string(), PathBuf::from("/srv/ws")),
-            ]
-        );
-        assert_eq!(
-            cfg.pins,
-            vec![
-                ("pin1".to_string(), PathBuf::from("/home/u/pin1")),
-                ("pin2".to_string(), PathBuf::from("/abs/pin2")),
+                (
+                    "work".to_string(),
+                    GroupKind::Scan(PathBuf::from("/home/u/git"))
+                ),
+                (
+                    "plain".to_string(),
+                    GroupKind::Scan(PathBuf::from("/srv/ws"))
+                ),
+                (
+                    "pins".to_string(),
+                    GroupKind::Explicit(vec![
+                        PathBuf::from("/home/u/pin1"),
+                        PathBuf::from("/abs/pin2"),
+                    ]),
+                ),
             ]
         );
         assert_eq!(cfg.separator, "--wt--");
@@ -402,24 +468,31 @@ mod tests {
             ),
             (
                 "pins = [\"/x\"]\n",
-                "pins must be a table of named directory paths",
+                "top-level pins is no longer supported",
             ),
             (
-                "[pins]\nnotes = 3\n",
-                "pins.notes must be a nonempty directory path string",
+                "[pins]\nnotes = \"/x\"\n",
+                "top-level pins is no longer supported",
             ),
             (
-                "[pins]\nnotes = \"relative/path\"\n",
-                "pins.notes must be an absolute or ~ directory path",
+                "[groups]\npins = [\"relative/path\"]\n",
+                "must be an absolute or ~ directory path",
             ),
             (
                 "[groups]\nwork = \"relative/path\"\n",
                 "groups.work must be an absolute or ~ directory path",
             ),
-            ("[groups]\npins = \"/srv\"\n", "invalid group name: 'pins'"),
             (
-                "[pins]\na = \"/same\"\nb = \"/same\"\n",
-                "pins.b duplicates the path of pins.a",
+                "[groups]\npins = [\"/a/notes\", \"/b/notes\"]\n",
+                "share the entry name 'notes'",
+            ),
+            (
+                "[groups]\npins = [\"/same\", \"/same\"]\n",
+                "share the entry name 'same'",
+            ),
+            (
+                "[groups]\npins = []\n",
+                "must be a nonempty directory path string or array of directory paths",
             ),
             (
                 "[worktree]\nseparator = \"a/b\"\n",
@@ -442,12 +515,15 @@ mod tests {
 
     #[test]
     fn validate_keeps_valid_subset_alongside_errors() {
-        let (cfg, errors) = validate_str(
-            "[pins]\ngood = \"/good\"\nbad = 3\n[groups]\nwork = \"/srv\"\nbad = \"\"\n",
-        );
+        let (cfg, errors) =
+            validate_str("[groups]\npins = [\"/good\"]\nbad = 3\nwork = \"/srv\"\nempty = \"\"\n");
         assert_eq!(errors.len(), 2, "{errors:?}");
-        assert_eq!(cfg.pins, vec![("good".to_string(), PathBuf::from("/good"))]);
-        assert_eq!(cfg.groups.len(), 1);
-        assert_eq!(cfg.groups[0].0, "work");
+        assert_eq!(
+            cfg.explicit_entries(),
+            vec![("pins".to_string(), PathBuf::from("/good"))]
+        );
+        assert_eq!(cfg.groups.len(), 2);
+        assert_eq!(cfg.groups[0].0, "pins");
+        assert_eq!(cfg.groups[1].0, "work");
     }
 }

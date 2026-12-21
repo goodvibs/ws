@@ -81,10 +81,15 @@ fn protect(ctx: &Context, cfg: &Config, entry: &Path) -> WsResult<()> {
     let link = paths::is_symlink_entry(entry);
     if !link {
         let mut roots: Vec<PathBuf> = vec![PathBuf::from("/"), ctx.home().to_path_buf()];
-        for (_, root) in &cfg.groups {
-            roots.push(
-                std::fs::canonicalize(root).unwrap_or_else(|_| paths::normalize_lexical(root)),
-            );
+        for (_, kind) in &cfg.groups {
+            // Only scan roots are protected roots: an explicit
+            // group's listed entries are ordinary workspaces
+            // (protected individually while known, like pins were).
+            if let crate::config::GroupKind::Scan(root) = kind {
+                roots.push(
+                    std::fs::canonicalize(root).unwrap_or_else(|_| paths::normalize_lexical(root)),
+                );
+            }
         }
         for root in &roots {
             if paths::contains(entry, root) {
@@ -300,13 +305,18 @@ fn enumeration_canonical(entry: &Path) -> WsResult<Option<PathBuf>> {
 }
 
 /// Fallible removal-specific enumeration of every known workspace
-/// entry: direct group entries plus every pin, aliases preserved
+/// entry: direct scan entries plus every explicit entry, aliases preserved
 /// (never deduped by canonical target). Unlike discovery's lenient
 /// enumeration, any enumeration or canonicalization error refuses —
 /// callers must not plan a destructive removal over unknown entries.
 fn known_workspace_entries(cfg: &Config) -> WsResult<Vec<KnownEntry>> {
     let mut out = Vec::new();
-    for (_name, root) in &cfg.groups {
+    for (_name, kind) in &cfg.groups {
+        // Explicit entries are known by spelling (loop below);
+        // only scan roots enumerate from the filesystem.
+        let crate::config::GroupKind::Scan(root) = kind else {
+            continue;
+        };
         let rd = match std::fs::read_dir(root) {
             Ok(rd) => rd,
             // An absent group root enumerates no entries.
@@ -346,22 +356,22 @@ fn known_workspace_entries(cfg: &Config) -> WsResult<Vec<KnownEntry>> {
             }
         }
     }
-    for (_pin_name, pin) in &cfg.pins {
-        // Pins are explicit: a missing pin target is still a known
-        // entry by spelling (the spelling containment check below
-        // decides), never a skipped enumeration.
-        let canonical = match std::fs::symlink_metadata(pin) {
-            Ok(_) => enumeration_canonical(pin)?,
+    for (_group, entry) in cfg.explicit_entries() {
+        // Explicit entries are known by spelling alone: a missing
+        // target is still a known entry (the spelling containment
+        // check below decides), never a skipped enumeration.
+        let canonical = match std::fs::symlink_metadata(&entry) {
+            Ok(_) => enumeration_canonical(&entry)?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => {
                 return Err(WsError::io(format!(
-                    "cannot inspect pinned workspace entry ({}): {e}",
-                    pin.display()
+                    "cannot inspect explicit workspace entry ({}): {e}",
+                    entry.display()
                 )))
             }
         };
         out.push(KnownEntry {
-            entry: pin.clone(),
+            entry: entry.clone(),
             canonical,
         });
     }

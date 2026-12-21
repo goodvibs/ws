@@ -31,7 +31,7 @@ def pick-workspace []: nothing -> record {
     $chosen
 }
 
-# Derive the qualified target (`group:name` / `pins:name`) for a
+# Derive the qualified target (`group:name`) for a
 # record carrying `group` + `name`, verified against the record's
 # canonical `path` so a nested record (leaf name only) never
 # resolves to a same-named direct entry by accident. Returns
@@ -95,13 +95,13 @@ export def list [
 }
 # Inspect a workspace and its children
 export def info [
-    target: string@complete-targets  # Workspace target (group:name or pins:name)
+    target: string@complete-targets  # Workspace target (group:name)
 ]: nothing -> record {
     ws-core-info $target
 }
 # Resolve a workspace target to its canonical path (noninteractive surface; the shell composes interactive overrides on it)
 def ws-core-path-value [
-    target?: string@complete-targets  # Workspace target (group:name or pins:name)
+    target?: string@complete-targets  # Workspace target (group:name)
 ]: nothing -> string {
     ws-core-path $target
 }
@@ -114,15 +114,15 @@ export def create [
 }
 # Attach an existing directory as a child
 export def "child add" [
-    target: string@complete-targets         # Child directory inside the parent (path relative to parent, or group:name/pins:name)
-    --parent (-p): string@complete-targets  # Parent workspace (group:name or pins:name)
+    target: string@complete-targets         # Child directory inside the parent (path relative to parent, or group:name)
+    --parent (-p): string@complete-targets  # Parent workspace (group:name)
 ]: nothing -> record {
     ws-core-child-add $target --parent=$parent
 }
 # Detach (and optionally delete) a child workspace
 export def "child rm" [
     target: string@complete-targets         # Child path relative to the parent (or its name)
-    --parent (-p): string@complete-targets  # Parent workspace (group:name or pins:name)
+    --parent (-p): string@complete-targets  # Parent workspace (group:name)
     --delete                                # Also remove the child directory on disk
     --force (-f)                            # Force removal of a dirty worktree or git repository
     --dry-run                               # Preview the removal without mutating anything
@@ -132,15 +132,15 @@ export def "child rm" [
 # Create a linked git worktree
 export def "worktree add" [
     branch: string                          # Branch name to check out or create
-    --repo (-r): string@complete-targets    # Source repository (group:name or pins:name)
+    --repo (-r): string@complete-targets    # Source repository (group:name)
     --base (-b): string                     # Base ref for new branches
-    --parent (-p): string@complete-targets  # Parent workspace (group:name or pins:name) to place the worktree inside as a contained child
+    --parent (-p): string@complete-targets  # Parent workspace (group:name) to place the worktree inside as a contained child
 ]: nothing -> record {
     ws-core-worktree-add $branch --repo=$repo --base=$base --parent=$parent
 }
 # Remove a linked git worktree (branch kept)
 export def "worktree rm" [
-    target: string@complete-targets  # Worktree target (group:name or pins:name)
+    target: string@complete-targets  # Worktree target (group:name)
     --force (-f)                     # Remove even with uncommitted changes
     --dry-run                        # Preview the removal without mutating anything
 ]: nothing -> record {
@@ -157,7 +157,7 @@ export def rm [
 }
 # Show structured git status for a workspace and children
 export def status [
-    target: string@complete-targets  # Workspace target (group:name or pins:name)
+    target: string@complete-targets  # Workspace target (group:name)
 ]: nothing -> list<record> {
     ws-core-status $target
 }
@@ -225,7 +225,7 @@ export def path [
 # Change directory into a workspace (or fuzzy-pick when target is omitted).
 # The one command that operates on the shell itself — and, like every
 # other `ws` command, it takes only qualified workspace targets
-# (`group:name` / `pins:name`), never paths relative to PWD.
+# (`group:name`), never paths relative to PWD.
 def --env ws-cd [
     target?: string@complete-targets  # Workspace target (group:name or pins:name)
 ] {
@@ -242,14 +242,14 @@ export alias cd = ws-cd
 # Execute a closure at a workspace, its children, or a piped table of workspaces.
 export def exec [
     action: closure                   # Closure to execute (receives workspace record as $in and arg)
-    target?: string@complete-targets  # Workspace target (group:name or pins:name; required unless piping workspaces)
+    target?: string@complete-targets  # Workspace target (group:name; required unless piping workspaces)
     --children (-c)                   # Execute across explicit .ws.toml children
 ] {
     let piped = $in
 
     let parents = if $piped == null {
         if $target == null {
-            error make {msg: 'exec requires a target (group:name or pins:name) or piped workspaces', code: 'usage'}
+            error make {msg: 'exec requires a target (group:name) or piped workspaces', code: 'usage'}
         }
         [ (ws-core-info $target) ]
     } else {
