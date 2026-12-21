@@ -29,12 +29,19 @@ fn is_dir_or_symlink(p: &Path) -> bool {
 
 pub fn infer_group(entry: &Path, cfg: &Config) -> Option<String> {
     let parent = entry.parent()?;
-    let parent_norm = paths::normalize_lexical(parent);
+    // Compare canonical identities (falling back to lexical when a
+    // side does not exist): a scan root spelled through a symlink
+    // (`/tmp/...` vs `/private/tmp/...`) must still match entries
+    // spelled canonically, e.g. a fresh worktree sibling.
+    let parent_id =
+        std::fs::canonicalize(parent).unwrap_or_else(|_| paths::normalize_lexical(parent));
     for (name, kind) in &cfg.groups {
         // Only scan groups have a root an entry can sit under;
         // explicit entries are enumerated (and grouped) directly.
         if let crate::config::GroupKind::Scan(root) = kind {
-            if paths::normalize_lexical(root) == parent_norm {
+            let root_id =
+                std::fs::canonicalize(root).unwrap_or_else(|_| paths::normalize_lexical(root));
+            if root_id == parent_id {
                 return Some(name.clone());
             }
         }
@@ -317,6 +324,13 @@ pub fn parse_qualified_target(cfg: &Config, raw: &str) -> WsResult<QualifiedTarg
             "malformed qualified target (expected group:name): {raw}"
         )));
     }
+    if !crate::config::valid_group_name(ns) {
+        // A path-like spelling containing `:` (e.g. `/tmp/a:b`)
+        // must fail as a malformed target, not as an unknown group.
+        return Err(invalid(format!(
+            "workspace target must be a qualified group:name: {raw}"
+        )));
+    }
     let segments: Vec<&str> = rest.split('/').collect();
     if segments.iter().any(|s| !paths::is_direct_name(s)) {
         return Err(invalid(format!(
@@ -435,7 +449,7 @@ fn leaf_component(path: &str) -> String {
 /// Canonical identity of an entry path that may not exist:
 /// canonicalize the longest surviving ancestor and re-append the
 /// missing tail lexically.
-fn absent_entry_identity(entry: &Path) -> Option<PathBuf> {
+pub(crate) fn absent_entry_identity(entry: &Path) -> Option<PathBuf> {
     if let Ok(c) = std::fs::canonicalize(entry) {
         return Some(c);
     }
@@ -558,10 +572,24 @@ pub fn target_completions(ctx: &Context) -> Vec<String> {
 /// Configured group names, sorted (completion source for the `list`
 /// group filter and the `create` group:name prefix).
 pub fn group_completions(ctx: &Context) -> Vec<String> {
+    group_completions_filtered(ctx, false)
+}
+
+/// Groups `ws create` can actually target: scan groups only.
+pub fn scan_group_completions(ctx: &Context) -> Vec<String> {
+    group_completions_filtered(ctx, true)
+}
+
+fn group_completions_filtered(ctx: &Context, scan_only: bool) -> Vec<String> {
     let Ok(cfg) = crate::config::load_config(ctx) else {
         return Vec::new();
     };
-    let mut names = cfg.group_names();
+    let mut names: Vec<String> = cfg
+        .groups
+        .iter()
+        .filter(|(_, kind)| !scan_only || matches!(kind, crate::config::GroupKind::Scan(_)))
+        .map(|(name, _)| name.clone())
+        .collect();
     names.sort();
     names
 }
@@ -675,6 +703,21 @@ mod tests {
         std::fs::create_dir_all(&odd).unwrap();
         let (_, sel) = resolve_target(&f.ctx, "ga:a:b", false).unwrap();
         assert_eq!(sel.entry, odd);
+        let _ = std::fs::remove_dir_all(&f.root);
+    }
+
+    #[test]
+    fn scan_group_completions_exclude_explicit_groups() {
+        let f = fixture();
+        let cfg_path = f.ctx.home().join(".config").join("ws").join("config.toml");
+        let body = std::fs::read_to_string(&cfg_path).unwrap();
+        std::fs::write(
+            &cfg_path,
+            format!("{body}pins = [\"{}\"]\n", f.ga.join("shared").display()),
+        )
+        .unwrap();
+        assert_eq!(scan_group_completions(&f.ctx), vec!["ga", "gb"]);
+        assert_eq!(group_completions(&f.ctx), vec!["ga", "gb", "pins"]);
         let _ = std::fs::remove_dir_all(&f.root);
     }
 

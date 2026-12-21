@@ -179,7 +179,7 @@ _ws() {
             if [[ $pos == 0 ]]; then _ws_complete_dynamic targets "$lcur"; fi
             ;;
         "create")
-            if [[ $pos == 0 ]]; then _ws_complete_dynamic groups "$lcur"; fi
+            if [[ $pos == 0 ]]; then _ws_complete_dynamic scan-groups "$lcur"; fi
             ;;
         "child add")
             if [[ $pos == 0 ]]; then _ws_complete_dynamic targets "$lcur"; fi

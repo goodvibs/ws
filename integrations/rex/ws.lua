@@ -196,7 +196,7 @@ local function exec_json(cmd, stdin, opts)
   return decoded
 end
 
--- The qualified `group:name` / `pins:name` spelling of a listed
+-- The qualified `group:name` spelling of a listed
 -- workspace row: the only target syntax the `ws` CLI accepts.
 local function qualified_target(entry)
   if entry.group ~= nil and trim(entry.group) ~= "" and entry.name ~= nil and trim(entry.name) ~= "" then
@@ -218,15 +218,16 @@ local function workspace_path(target, opts)
   return (out:gsub("\n$", ""))
 end
 
--- Configured group names straight from the binary, independent of
+-- Scan-group names straight from the binary, independent of
 -- whether any group already has entries (unlike deriving them from
 -- `list`), so creating the first workspace in a group works.
+-- Scan groups only: `ws create` cannot target explicit groups.
 local function configured_groups(opts)
   local cmd = { ws_bin(opts) }
   for _, a in ipairs(argv_for("complete")) do
     table.insert(cmd, a)
   end
-  table.insert(cmd, "groups")
+  table.insert(cmd, "scan-groups")
   local groups = {}
   for name in exec(cmd, nil, opts):gmatch("[^\r\n]+") do
     local cleaned = trim(name)
@@ -562,7 +563,7 @@ local function attempt_open(ctx, target, open_opts, setup_opts, resolved_path)
   end
   if err ~= nil then
     if rejected(err) then
-      return nil, { kind = "rejected", path = path, message = reason_of(err) }
+      return nil, { kind = "rejected", path = path, target = target, message = reason_of(err) }
     end
     return nil, uncertain_create(path, reason_of(err))
   end
@@ -691,7 +692,7 @@ function M.setup(opts)
   rex.action {
     name = "workspace_session_open",
     title = "Open Workspace Session (Target)",
-    description = "Create a new Rex session for the given workspace target (group:name or pins:name; always creates; duplicates allowed).",
+    description = "Create a new Rex session for the given workspace target (group:name; always creates; duplicates allowed).",
     args = {
       path = "string",
       agent_model = "string?",
@@ -763,7 +764,7 @@ function M.setup(opts)
         table.insert(group_items, { id = gname, title = gname, icon = "folder" })
       end
       if #group_items == 0 then
-        error("No ws groups configured; add a [groups] entry to your ws config before creating a workspace", 0)
+        error("No ws scan groups configured; add a [groups] scan root to your ws config before creating a workspace", 0)
       end
 
       local group_choice, why, detail = rex.ui.pick {
@@ -839,7 +840,7 @@ function M.setup(opts)
 
   rex.action {
     name = "worktree_session_create",
-    title = "Create Worktree Session (Path)",
+    title = "Create Worktree Session (Target)",
     description = "Create a git worktree via ws and open a Rex session for it.",
     args = {
       repo = "string",

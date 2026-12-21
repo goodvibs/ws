@@ -1767,3 +1767,311 @@ fn err_code_helper_sanity() {
     );
     assert_eq!(err_code(&e), "not_found");
 }
+
+// ---------------------------------------------------------------------------
+// Explicit-group regressions: create rejection, doctor checks, footprint
+// protection for missing entries, symlink authorization, cwd independence.
+
+#[test]
+fn create_rejects_explicit_group() {
+    let fx = Fixture::new();
+    add_pin(&fx, &fx.work.join("pinned-one"));
+    let e = create_workspace(
+        &fx.ctx,
+        &CreateArgs {
+            target: "pins:newplace".into(),
+            git: false,
+        },
+    )
+    .unwrap_err();
+    assert_eq!(e.code.as_str(), "invalid_path", "{e:?}");
+    assert!(e.message.contains("explicit"), "{}", e.message);
+    assert!(!fx.work.join("newplace").exists());
+}
+
+#[test]
+fn doctor_reports_explicit_entries_without_double_reporting() {
+    let fx = Fixture::new();
+    let present = fx.work.join("here");
+    std::fs::create_dir_all(&present).unwrap();
+    let ghost = fx.root.join("ghost");
+    let cfg_dir = fx.home.join(".config").join("ws");
+    std::fs::write(
+        cfg_dir.join("config.toml"),
+        format!(
+            "[groups]\nwork = \"{}\"\npins = [\"{}\", \"{}\"]\n",
+            fx.work.display(),
+            present.display(),
+            ghost.display()
+        ),
+    )
+    .unwrap();
+    let checks = doctor(&fx.ctx);
+    let here = checks
+        .iter()
+        .find(|c| c.check == "entry" && c.target.contains("pins:here"))
+        .expect("present explicit entry check");
+    assert!(here.ok, "{here:?}");
+    let ghost_checks: Vec<_> = checks
+        .iter()
+        .filter(|c| c.target.contains("ghost"))
+        .collect();
+    assert_eq!(ghost_checks.len(), 1, "{checks:?}");
+    assert!(!ghost_checks[0].ok, "{:?}", ghost_checks[0]);
+    assert!(
+        ghost_checks[0].message.contains("missing"),
+        "{}",
+        ghost_checks[0].message
+    );
+}
+
+#[test]
+fn removal_from_inside_workspace_succeeds() {
+    let fx = Fixture::new();
+    let proj = fx.work.join("proj");
+    std::fs::create_dir_all(&proj).unwrap();
+    std::fs::write(proj.join("file.txt"), "x\n").unwrap();
+    // The cwd guard is gone: removal behaves the same from inside
+    // the workspace being removed.
+    let inside = fx.ctx.with_cwd(proj.clone());
+    let outcome = remove_workspace(
+        &inside,
+        &RmArgs {
+            target: Some("work:proj".into()),
+            recursive: false,
+            force: false,
+            dry_run: false,
+        },
+    )
+    .unwrap();
+    assert!(matches!(outcome, RemovalOutcome::Done(_)), "{outcome:?}");
+    assert!(!proj.exists());
+}
+
+#[test]
+fn worktree_parent_collision_is_already_exists() {
+    let fx = Fixture::new();
+    let (repo, parent, _wt) = make_task_with_contained_worktree(&fx);
+    let e = worktree_add(
+        &fx.ctx,
+        &WorktreeAddArgs {
+            branch: "feat/task".into(),
+            repo: fx.q(&repo),
+            base: None,
+            placement: WorktreePlacement::Parent(fx.q(&parent)),
+        },
+    )
+    .unwrap_err();
+    assert_eq!(e.code.as_str(), "already_exists", "{e:?}");
+}
+
+#[test]
+fn removal_blocked_by_missing_explicit_entry_in_footprint() {
+    let fx = Fixture::new();
+    let proj = fx.work.join("proj");
+    std::fs::create_dir_all(&proj).unwrap();
+    let ghost = proj.join("ghost");
+    // Spell the missing entry through the /var -> /private/var
+    // symlink so only canonical-identity comparison can catch it.
+    let spelled = ghost
+        .to_string_lossy()
+        .strip_prefix("/private")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| ghost.clone());
+    let cfg_dir = fx.home.join(".config").join("ws");
+    std::fs::write(
+        cfg_dir.join("config.toml"),
+        format!(
+            "[groups]\nwork = \"{}\"\npins = [\"{}\"]\n",
+            fx.work.display(),
+            spelled.display()
+        ),
+    )
+    .unwrap();
+    let e = remove_workspace(
+        &fx.ctx,
+        &RmArgs {
+            target: Some("work:proj".into()),
+            recursive: false,
+            force: false,
+            dry_run: false,
+        },
+    )
+    .unwrap_err();
+    assert_eq!(e.code.as_str(), "protected", "{e:?}");
+    assert!(proj.exists());
+}
+
+#[test]
+fn symlink_child_does_not_authorize_its_explicit_target() {
+    let fx = Fixture::new();
+    let parent = fx.work.join("parent");
+    let secret = parent.join("secret");
+    std::fs::create_dir_all(&secret).unwrap();
+    std::fs::write(secret.join("sentinel.txt"), "keep\n").unwrap();
+    std::os::unix::fs::symlink("secret", parent.join("link")).unwrap();
+    child_add(
+        &fx.ctx,
+        &ChildAddArgs {
+            target: "link".into(),
+            parent: fx.q(&parent),
+        },
+    )
+    .unwrap();
+    add_pin(&fx, &secret);
+    let e = remove_workspace(
+        &fx.ctx,
+        &RmArgs {
+            target: Some(fx.q(&parent)),
+            recursive: true,
+            force: true,
+            dry_run: false,
+        },
+    )
+    .unwrap_err();
+    assert_eq!(e.code.as_str(), "protected", "{e:?}");
+    assert!(secret.join("sentinel.txt").exists());
+}
+
+#[test]
+fn child_readd_via_symlink_alias_keeps_stored_spelling() {
+    let fx = Fixture::new();
+    let parent = fx.work.join("parent");
+    let real = parent.join("real_kid");
+    std::fs::create_dir_all(&real).unwrap();
+    std::os::unix::fs::symlink("real_kid", parent.join("link")).unwrap();
+    let first = child_add(
+        &fx.ctx,
+        &ChildAddArgs {
+            target: "real_kid".into(),
+            parent: fx.q(&parent),
+        },
+    )
+    .unwrap();
+    assert_eq!(first.raw_path, "real_kid");
+    let second = child_add(
+        &fx.ctx,
+        &ChildAddArgs {
+            target: "link".into(),
+            parent: fx.q(&parent),
+        },
+    )
+    .unwrap();
+    assert_eq!(second.raw_path, "real_kid");
+    let text = fx.manifest_text(&parent);
+    assert_eq!(text.matches("real_kid").count(), 1, "{text}");
+    assert!(!text.contains("\"link\""), "{text}");
+}
+
+#[test]
+fn legacy_owned_true_relative_entry_parses_and_is_preserved() {
+    let fx = Fixture::new();
+    let parent = fx.work.join("task");
+    std::fs::create_dir_all(parent.join("x")).unwrap();
+    std::fs::create_dir_all(parent.join("y")).unwrap();
+    std::fs::write(
+        parent.join(".ws.toml"),
+        "[[children]]\npath = \"x\"\nowned = true\n",
+    )
+    .unwrap();
+    let rec = info(
+        &fx.ctx,
+        &InfoArgs {
+            target: fx.q(&parent),
+        },
+    )
+    .unwrap();
+    assert_eq!(rec.children.as_ref().unwrap().len(), 1);
+    child_add(
+        &fx.ctx,
+        &ChildAddArgs {
+            target: "y".into(),
+            parent: fx.q(&parent),
+        },
+    )
+    .unwrap();
+    let text = fx.manifest_text(&parent);
+    assert!(text.contains("owned = true"), "{text}");
+    assert!(text.contains("path = \"x\""), "{text}");
+}
+
+#[test]
+fn worktree_sibling_of_explicit_repo_requires_parent() {
+    let fx = Fixture::new();
+    // A repo outside every scan root, listed in an explicit group.
+    let outside = fx.root.join("outside-api");
+    std::fs::create_dir_all(&outside).unwrap();
+    fx.git(&outside, &["init", "-q", "-b", "main"]);
+    std::fs::write(outside.join("file.txt"), "content\n").unwrap();
+    fx.git(&outside, &["add", "."]);
+    fx.git(&outside, &["commit", "-qm", "init"]);
+    add_pin(&fx, &outside);
+    let e = worktree_add(
+        &fx.ctx,
+        &WorktreeAddArgs {
+            branch: "feat/x".into(),
+            repo: "pins:outside-api".into(),
+            base: None,
+            placement: WorktreePlacement::Default,
+        },
+    )
+    .unwrap_err();
+    assert_eq!(e.code.as_str(), "invalid_path", "{e:?}");
+    assert!(e.message.contains("--parent"), "{}", e.message);
+    // Nothing was created: no sibling directory, no branch.
+    assert!(!fx.root.join("outside-api--feat-x").exists());
+    // The --parent placement the error guides to works.
+    let parent = fx.work.join("task");
+    std::fs::create_dir_all(&parent).unwrap();
+    let rec = worktree_add(
+        &fx.ctx,
+        &WorktreeAddArgs {
+            branch: "feat/x".into(),
+            repo: "pins:outside-api".into(),
+            base: None,
+            placement: WorktreePlacement::Parent(fx.q(&parent)),
+        },
+    )
+    .unwrap();
+    assert!(parent.join("outside-api").exists());
+    assert_eq!(
+        rec.path,
+        resolve_path(
+            &fx.ctx,
+            &PathArgs {
+                target: fx.q(&parent.join("outside-api"))
+            }
+        )
+        .unwrap()
+        .to_string_lossy()
+    );
+}
+
+#[test]
+fn worktree_sibling_of_scan_rooted_explicit_entry_is_allowed() {
+    let fx = Fixture::new();
+    // Explicit entry that also lives directly under a scan root:
+    // its sibling lands in the scan root and stays addressable.
+    let repo = fx.make_repo("api2");
+    add_pin(&fx, &repo);
+    let rec = worktree_add(
+        &fx.ctx,
+        &WorktreeAddArgs {
+            branch: "feat/two".into(),
+            repo: "pins:api2".into(),
+            base: None,
+            placement: WorktreePlacement::Default,
+        },
+    )
+    .unwrap();
+    let sibling = fx.work.join("api2--feat-two");
+    assert!(sibling.exists());
+    assert_eq!(rec.group.as_deref(), Some("work"));
+    info(
+        &fx.ctx,
+        &InfoArgs {
+            target: "work:api2--feat-two".into(),
+        },
+    )
+    .unwrap();
+}

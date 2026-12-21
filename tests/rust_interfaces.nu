@@ -76,6 +76,16 @@ def main [] {
         ws cd 'g:task'
         assert equal (ws exec {|w| $w.name } 'g:task') task
         assert equal (ws exec --children {|w| $w.name } 'g:task' | first) src
+        # piped status rows exec through the same normalization; child
+        # rows pass through without a children column
+        assert equal (ws status 'g:task' | ws exec --children {|w| $w.name } | first) src
+        rejects 'exec requires a target' { ws exec {|w| $w.name } }
+        # a workspace with an invalid manifest lists with children:
+        # null; --children expansion must not crash on it
+        mkdir ($group | path join broken)
+        '[bad' | save --force ($group | path join broken .ws.toml)
+        let listed = (ws list | ws exec --children {|w| $w.name })
+        assert ($listed | any {|n| $n == src })
         assert equal ($env.PWD) $task.path
 
         # status rows are structured, with git data for the worktree child

@@ -96,7 +96,7 @@ pub struct ConfigInspection {
     pub errors: Vec<String>,
 }
 
-fn valid_group_name(name: &str) -> bool {
+pub(crate) fn valid_group_name(name: &str) -> bool {
     !name.trim().is_empty()
         && !name.contains('\0')
         && name != "."
@@ -230,7 +230,7 @@ fn parse_group(ctx: &Context, name: &str, item: &Item, cfg: &mut Config, errors:
                 }
             }
             _ => errors.push(format!(
-                "groups.{name} must be a nonempty directory path string"
+                "groups.{name} must be a nonempty directory path string or array of directory paths"
             )),
         },
     }

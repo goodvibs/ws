@@ -1,4 +1,4 @@
-# Workspace manager for Nushell: discovered groups and named pins,
+# Workspace manager for Nushell: discovered groups (scan and explicit),
 # contained `.ws.toml` children, git worktrees, and guarded removal —
 # returned as structured
 # values by the native plugin for Nushell itself to render.
@@ -12,12 +12,12 @@
 # commands (`child`, `worktree`) are generated from the command tree
 # like every leaf.
 
-use complete.nu [complete-targets complete-groups complete-kinds]
+use complete.nu [complete-targets complete-groups complete-kinds complete-scan-groups]
 
 def pick-workspace []: nothing -> record {
     let items = (ws-core-list)
     if ($items | is-empty) {
-        error make {msg: 'no workspaces discovered from configured groups or pins'}
+        error make {msg: 'no workspaces discovered from configured groups'}
     }
     let chosen = (
         $items | input list --fuzzy --display {|w|
@@ -36,7 +36,7 @@ def pick-workspace []: nothing -> record {
 # canonical `path` so a nested record (leaf name only) never
 # resolves to a same-named direct entry by accident. Returns
 # nothing when no verified spelling exists.
-def qualified-for-record [rec]: nothing -> string {
+def qualified-for-record [rec]: nothing -> any {
     let grp = ($rec.group? | default null)
     if $grp == null or not ('name' in $rec) {
         return null
@@ -107,8 +107,8 @@ def ws-core-path-value [
 }
 # Create a new workspace directory
 export def create [
-    target: string@complete-groups  # New workspace as group:name
-    --git                           # Initialize a git repository
+    target: string@complete-scan-groups  # New workspace as group:name
+    --git                                # Initialize a git repository
 ]: nothing -> record {
     ws-core-create $target --git=$git
 }
@@ -121,7 +121,7 @@ export def "child add" [
 }
 # Detach (and optionally delete) a child workspace
 export def "child rm" [
-    target: string@complete-targets         # Child path relative to the parent (or its name)
+    target: string@complete-targets         # Child path relative to the parent (or a qualified group:name target)
     --parent (-p): string@complete-targets  # Parent workspace (group:name)
     --delete                                # Also remove the child directory on disk
     --force (-f)                            # Force removal of a dirty worktree or git repository
@@ -210,7 +210,7 @@ export def help [...topic: string] {
 # (`ws-core-path-value` above): --pick is shell-owned, so it lives only
 # here; every other flag/param comes from the generated helper's spec.
 export def path [
-    target?: string@complete-targets  # Workspace target (group:name or pins:name)
+    target?: string@complete-targets  # Workspace target (group:name)
     --pick (-p)                       # Interactively fuzzy-pick a workspace
 ]: nothing -> string {
     if $pick {
@@ -227,7 +227,7 @@ export def path [
 # other `ws` command, it takes only qualified workspace targets
 # (`group:name`), never paths relative to PWD.
 def --env ws-cd [
-    target?: string@complete-targets  # Workspace target (group:name or pins:name)
+    target?: string@complete-targets  # Workspace target (group:name)
 ] {
     let dest = if $target == null {
         pick-workspace | get path
@@ -266,16 +266,18 @@ export def exec [
         # the parent's qualified spelling + the child's stored
         # relative path (`<parent>/api`); when no verified parent
         # spelling exists the child record passes through as-is.
+        # Wrapped in records: `each` drops null results, which
+        # would misalign targets with parent indices.
         let parent_targets = if $piped == null {
-            [ $target ]
+            [ {target: $target} ]
         } else {
-            $parents | each {|p| qualified-for-record $p }
+            $parents | each {|p| {target: (qualified-for-record $p)} }
         }
         $parents
         | enumerate
         | each {|pair|
-            let parent_target = ($parent_targets | get $pair.index)
-            $pair.item.children
+            let parent_target = ($parent_targets | get $pair.index).target
+            ($pair.item.children? | default [])
             | where {|child| not $child.missing }
             | each {|child|
                 if $parent_target == null {

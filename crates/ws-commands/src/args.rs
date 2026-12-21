@@ -90,7 +90,7 @@ pub struct ChildAddArgs {
 pub struct ChildRmArgs {
     #[arg(
         value_name = "CHILD",
-        help = "Child path relative to the parent (or its name)"
+        help = "Child path relative to the parent (or a qualified group:name target)"
     )]
     pub target: String,
     #[arg(long, short = 'p', help = "Parent workspace (group:name)")]
@@ -174,7 +174,7 @@ pub struct DoctorArgs {}
 
 #[derive(Debug, Clone, PartialEq, clap::Args)]
 pub struct CompleteArgs {
-    #[arg(help = "Completion kind: targets, groups, or kinds")]
+    #[arg(help = "Completion kind: targets, groups, scan-groups, or kinds")]
     pub kind: CompletionKindArg,
 }
 

@@ -98,7 +98,7 @@ Removal does not depend on your current directory — there is no "can't remove 
 
 ## Worktree setup
 
-`ws worktree add` requires `--repo group:name` (no current-directory inference) and takes no explicit destination: the checkout lands as a sibling of the repo (`<repo>-<slug>`) by default, or inside a parent workspace with `--parent` as a contained child named after the repo (`<parent>/<repo>`, erroring if taken).
+`ws worktree add` requires `--repo group:name` (no current-directory inference) and takes no explicit destination: the checkout lands as a sibling of the repo (`<repo>-<slug>`) by default, or inside a parent workspace with `--parent` as a contained child named after the repo (`<parent>/<repo>`, erroring if taken). Sibling placement requires the repo's main checkout to be a direct entry of a scan group root — for a repo listed in an explicit group (or nested deeper), use `--parent`, since an unaddressable sibling would have no qualified target.
 
 Use `.worktreeinclude` in the source repo to copy local files such as ignored dotfiles into a new worktree. Safe leaf symlinks are copied as links; symlinks escaping the checkout are skipped. A copy or parent-registration error fails the add; `ws` cleans up the worktree and unchanged branch it created, or reports what still needs attention.
 

@@ -114,7 +114,7 @@ _ws() {
             (( pos == 0 )) && _ws_dynamic targets
             ;;
         "create")
-            (( pos == 0 )) && _ws_dynamic groups
+            (( pos == 0 )) && _ws_dynamic scan-groups
             ;;
         "child add")
             (( pos == 0 )) && _ws_dynamic targets

@@ -759,6 +759,14 @@ pub fn register_child(
     assert_contained(parent_entry, parent_canonical, &synthetic)?;
     let prior = snapshot.registration_for(child_entry.as_path())?;
     let match_idx = prior.map(|r| r.index);
+    // Re-registering an already-registered child keeps its stored
+    // spelling (apply_registration is a no-op then), so the
+    // returned record must be built from that spelling, not the
+    // caller's alias for the same directory.
+    let raw_string = match match_idx {
+        Some(idx) => snapshot.entries()[idx].raw_path.clone(),
+        None => raw_string,
+    };
     // The record exactly as it will be stored.
     let result = child_record(parent_entry.as_path(), &raw_string)?;
     if result.child.path != paths::path_to_string(child_canonical.as_path())?

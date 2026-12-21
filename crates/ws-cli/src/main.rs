@@ -48,7 +48,7 @@ fn pick_interactive(ctx: &Context) -> WsResult<String> {
     )?;
     if rows.is_empty() {
         return Err(WsError::not_found(
-            "no workspaces discovered from configured groups or pins",
+            "no workspaces discovered from configured groups",
         ));
     }
     let mut err = std::io::stderr();

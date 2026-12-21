@@ -171,8 +171,8 @@ pub struct StatusRow {
     pub ahead: Option<i64>,
     pub behind: Option<i64>,
     pub error: Option<String>,
-    /// Namespace of the workspace the row describes (`group` name
-    /// or `pins`): lets shell pipelines re-derive the row's
+    /// Namespace of the workspace the row describes (its group
+    /// name): lets shell pipelines re-derive the row's
     /// qualified target (`group:name`) without a path spelling.
     pub group: Option<String>,
 }
@@ -327,6 +327,10 @@ pub enum ChildRmOutcome {
 pub enum CompletionKind {
     Targets,
     Groups,
+    /// Scan groups only: the groups `ws create` can target.
+    /// Explicit groups complete for `list`/targets but creating
+    /// into them always fails, so create flows must not offer them.
+    ScanGroups,
     Kinds,
 }
 
@@ -335,6 +339,7 @@ impl CompletionKind {
         match self {
             CompletionKind::Targets => "targets",
             CompletionKind::Groups => "groups",
+            CompletionKind::ScanGroups => "scan-groups",
             CompletionKind::Kinds => "kinds",
         }
     }
@@ -343,6 +348,7 @@ impl CompletionKind {
         match s {
             "targets" => Some(CompletionKind::Targets),
             "groups" => Some(CompletionKind::Groups),
+            "scan-groups" => Some(CompletionKind::ScanGroups),
             "kinds" => Some(CompletionKind::Kinds),
             _ => None,
         }
@@ -359,11 +365,11 @@ impl std::str::FromStr for CompletionKind {
     type Err = String;
 
     /// Strict parse for user-supplied spellings (transport-owned
-    /// wrappers delegate here): only the three documented
-    /// selectors accept, never a silent fall-through.
+    /// wrappers delegate here): only the documented selectors
+    /// accept, never a silent fall-through.
     fn from_str(s: &str) -> Result<Self, String> {
         CompletionKind::parse(s).ok_or_else(|| {
-            format!("invalid completion kind '{s}' (expected: targets, groups, kinds)")
+            format!("invalid completion kind '{s}' (expected: targets, groups, scan-groups, kinds)")
         })
     }
 }
@@ -421,7 +427,7 @@ mod tests {
         }
         assert_eq!(
             "bogus".parse::<CompletionKind>().unwrap_err(),
-            "invalid completion kind 'bogus' (expected: targets, groups, kinds)"
+            "invalid completion kind 'bogus' (expected: targets, groups, scan-groups, kinds)"
         );
     }
 

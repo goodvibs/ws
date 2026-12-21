@@ -16,7 +16,7 @@ use crate::types::{Check, Child, CompletionKind, Kind, StatusRole, StatusRow, Wo
 use std::path::{Path, PathBuf};
 
 /// Deduplicated workspace rows: first representative by group order, then
-/// entry name, then pins; final sort by case-insensitive name, then path.
+/// entry name; final sort by case-insensitive name, then path.
 pub fn list_workspaces(ctx: &Context, args: &ListRequest) -> WsResult<Vec<Workspace>> {
     let disc = Discovery::build(ctx, args.group.as_deref())?;
     let mut seen: std::collections::HashSet<paths::CanonicalPath> =
@@ -442,15 +442,18 @@ pub fn doctor(ctx: &Context) -> WsResult<Vec<Check>> {
                         .and_then(|d| d.lookup(path))
                         .and_then(|e| e.canonical.clone());
                     let is_dir = resolved.as_ref().is_some_and(|c| c.as_path().is_dir());
+                    let message = if is_dir {
+                        "directory exists".to_string()
+                    } else if std::fs::symlink_metadata(path).is_ok() {
+                        "entry is not a directory".to_string()
+                    } else {
+                        "entry directory missing".to_string()
+                    };
                     checks.push(check(
                         "entry",
                         format!("{name}:{entry_name} -> {}", path.display()),
                         is_dir,
-                        if is_dir {
-                            "directory exists".to_string()
-                        } else {
-                            "entry directory missing".to_string()
-                        },
+                        message,
                     ));
                 }
             }
@@ -465,7 +468,11 @@ pub fn doctor(ctx: &Context) -> WsResult<Vec<Check>> {
     let mut roots: Vec<PathBuf> = Vec::new();
     if let Some(disc) = &disc {
         for e in disc.entries() {
-            let is_pin = cfg.explicit_group_of(&e.entry.entry).is_some();
+            let is_pin = e
+                .entry
+                .group
+                .as_deref()
+                .is_some_and(|g| cfg.is_explicit_group(g));
             if is_pin && !e.is_dir() {
                 continue;
             }
@@ -481,6 +488,7 @@ pub fn doctor(ctx: &Context) -> WsResult<Vec<Check>> {
 pub fn complete(ctx: &Context, args: &crate::requests::CompleteRequest) -> WsResult<Vec<String>> {
     let items = match args.kind {
         CompletionKind::Groups => crate::discovery::group_completions(ctx),
+        CompletionKind::ScanGroups => crate::discovery::scan_group_completions(ctx),
         CompletionKind::Kinds => Kind::ALL.iter().map(|k| k.as_str().to_string()).collect(),
         CompletionKind::Targets => crate::discovery::target_completions(ctx),
     };

@@ -80,7 +80,11 @@ fn protect(ctx: &Context, cfg: &Config, entry: &Path) -> WsResult<()> {
     // are refused as targets or ancestors regardless.
     let link = paths::is_symlink_entry(entry);
     if !link {
-        let mut roots: Vec<PathBuf> = vec![PathBuf::from("/"), ctx.home().to_path_buf()];
+        let mut roots: Vec<PathBuf> = vec![
+            PathBuf::from("/"),
+            std::fs::canonicalize(ctx.home())
+                .unwrap_or_else(|_| paths::normalize_lexical(ctx.home())),
+        ];
         for (_, kind) in &cfg.groups {
             // Only scan roots are protected roots: an explicit
             // group's listed entries are ordinary workspaces
@@ -398,15 +402,11 @@ fn forbid_known_entries_in_footprints(cfg: &Config, nodes: &[Node]) -> WsResult<
     let mut authorized_canonicals: std::collections::HashSet<PathBuf> =
         std::collections::HashSet::new();
     for n in nodes {
-        match n.kind {
-            Kind::Symlink => {
-                if let Ok(c) = std::fs::canonicalize(&n.path) {
-                    authorized_canonicals.insert(c);
-                }
-            }
-            _ => {
-                authorized_canonicals.insert(n.path.clone());
-            }
+        // A symlink node's spelling is authorized (unlinking the
+        // alias), but its canonical *target* is not: unlinking an
+        // alias never authorizes consuming what it points at.
+        if n.kind != Kind::Symlink {
+            authorized_canonicals.insert(n.path.clone());
         }
     }
     for known in known_workspace_entries(cfg)? {
@@ -419,13 +419,22 @@ fn forbid_known_entries_in_footprints(cfg: &Config, nodes: &[Node]) -> WsResult<
             }
         }
         for fp in &footprints {
+            // Missing entries have no canonical path: compare by
+            // canonical identity of the longest surviving ancestor
+            // plus the missing tail, so a config spelling through
+            // a symlinked ancestor (`/tmp/...` vs `/private/tmp/...`)
+            // cannot slip past the footprint check.
             let inside = match &known.canonical {
                 Some(c) => paths::strictly_contains(&fp.path, c),
-                None => paths::strictly_contains(&fp.path, &known.entry),
+                None => {
+                    let identity = crate::discovery::absent_entry_identity(&known.entry)
+                        .unwrap_or_else(|| known.entry.clone());
+                    paths::strictly_contains(&fp.path, &identity)
+                }
             };
             if inside {
                 return Err(WsError::protected(format!(
-                    "refusing to remove ({}) containing known workspace entry ({}); remove or unpin it first",
+                    "refusing to remove ({}) containing known workspace entry ({}); remove or unlist it first",
                     fp.path.display(),
                     known.entry.display()
                 )));
@@ -554,6 +563,9 @@ fn find_child(cfg: &Config, parent_canonical: &Path, reference: &str) -> WsResul
     let qualified_canonical = qualified_entry
         .as_ref()
         .and_then(|e| std::fs::canonicalize(e).ok());
+    let qualified_id = qualified_entry
+        .as_deref()
+        .and_then(crate::discovery::absent_entry_identity);
     let tiers: Vec<Vec<usize>> = vec![
         records
             .iter()
@@ -571,6 +583,8 @@ fn find_child(cfg: &Config, parent_canonical: &Path, reference: &str) -> WsResul
                             == qualified_canonical
                                 .as_ref()
                                 .map(|c| c.to_string_lossy().into_owned()))
+                    || (qualified_id.is_some()
+                        && qualified_id == crate::discovery::absent_entry_identity(&r.entry))
             })
             .map(|(i, _)| i)
             .collect(),

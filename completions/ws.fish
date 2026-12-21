@@ -101,7 +101,7 @@ complete -c ws -n '_ws_first_positional path --' -a '(ws complete targets)' -f
 complete -c ws -n '_ws_at_path path' -f
 complete -c ws -n '_ws_at_path path' -l pick -s p -d 'Interactively pick a workspace' -f
 complete -c ws -n '_ws_at_path path' -l lenient -d 'Resolve allowing a missing tail under a canonical prefix (for close-after-delete)' -f
-complete -c ws -n '_ws_first_positional create --' -a '(ws complete groups)' -f
+complete -c ws -n '_ws_first_positional create --' -a '(ws complete scan-groups)' -f
 complete -c ws -n '_ws_at_path create' -f
 complete -c ws -n '_ws_at_path create' -l git -d 'Initialize a git repository' -f
 complete -c ws -n '_ws_first_positional child add -- --parent -p' -a '(ws complete targets)' -f

@@ -152,18 +152,6 @@ pub fn absolutize_lexical(p: &Path, cwd: &Path) -> PathBuf {
     normalize_lexical(&joined)
 }
 
-/// Join `raw` onto `base` keeping the original components (including `..`)
-/// for later validation, expanding `~` lexically. No normalization.
-pub fn absolute_spelling(base: &Path, raw: &str, home: &Path) -> PathBuf {
-    if raw.starts_with('/') {
-        PathBuf::from(raw)
-    } else if raw == "~" || raw.starts_with("~/") {
-        expand_tilde(raw, home)
-    } else {
-        base.join(raw)
-    }
-}
-
 /// Component-aware `a` is `b` or strictly below `b`.
 pub fn contains(parent: &Path, entry: &Path) -> bool {
     let mut pc = parent.components();

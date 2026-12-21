@@ -638,6 +638,42 @@ check(contains(uwt_err, "Worktree was created at: /wt1"), "uncertain failure sti
 check(not contains(uwt_err, "retry with:"), "uncertain failure does not unconditionally recommend reopening")
 check(rpc_count("session.create") == 1, "uncertain worktree open creates at most once")
 
+reset()
+state.ws_queue = {
+  { stdout = '{"path":"/wt1","name":"api--feat-x","group":"g","kind":"worktree"}' },
+}
+state.create_queue = { { err = { code = "conflict", message = "session conflict" } } }
+local rej_wt_ok, rej_wt_err = pcall(M.create_worktree, nil, "g:api", "feat/x", nil, nil, nil, OPTS)
+check(not rej_wt_ok and contains(rej_wt_err, "retry with:"), "rejected worktree open recommends retrying")
+check(
+  contains(rej_wt_err, "rex do workspace_session_open path=g:api--feat-x"),
+  "rejected retry guidance carries the qualified target"
+)
+
+reset()
+state.ws_queue = {
+  { stdout = '{"path":"/wt1","name":"api--feat-x","kind":"worktree"}' },
+  { stdout = "/wt1\n" },
+}
+local probe_wt = M.create_worktree(nil, "g:api", "feat/x", nil, nil, nil, OPTS)
+check(probe_wt.session_id == "s-auto-1", "group-less created record probes resolvability and opens")
+check(
+  argv_eq(state.ws_calls[2], { "/fake/ws", "path", "g:api--feat-x" }),
+  "fallback probes ws path for the derived target"
+)
+
+reset()
+state.ws_queue = {
+  { stdout = '{"path":"/wt1","name":"api--feat-x","kind":"worktree"}' },
+  { code = 1, stderr = "error: workspace not found: pins:api--feat-x" },
+}
+local pins_wt = M.create_worktree(nil, "pins:api", "feat/x", nil, nil, nil, OPTS)
+check(pins_wt.session_id == "s-auto-1", "explicit-repo sibling opens by path when the derived target does not resolve")
+check(
+  argv_eq(state.ws_calls[2], { "/fake/ws", "path", "pins:api--feat-x" }),
+  "explicit-repo fallback probes before falling back to path"
+)
+
 -- 12. picker: creates on pick, detail without session indicators, cancel ------
 
 reset()
@@ -712,7 +748,7 @@ check(
   "bare fallback PATH is deduplicated with no prepend"
 )
 
--- 15. create session: groups come from `ws complete groups` (not from
+-- 15. create session: groups come from `ws complete scan-groups` (not from
 --     existing entries), and creation argv is the qualified group:name.
 reset()
 M.setup(OPTS)
@@ -729,8 +765,8 @@ check(create_action ~= nil, "create action registered by setup")
 local create_result = create_action.run(nil)
 check(create_result.session_id == "s-auto-1", "create session opens after creation")
 check(
-  argv_eq(state.ws_calls[1], { "/fake/ws", "complete", "groups" }),
-  "create session lists configured groups via complete groups"
+  argv_eq(state.ws_calls[1], { "/fake/ws", "complete", "scan-groups" }),
+  "create session lists configured scan groups via complete scan-groups"
 )
 check(
   argv_eq(state.ws_calls[2], { "/fake/ws", "create", "personal:my-idea", "--git", "--json" }),
@@ -750,7 +786,7 @@ M.setup(OPTS)
 state.ws_queue = { { stdout = "" } }
 local no_groups_ok, no_groups_err = pcall(state.actions.workspace_session_create.run, nil)
 check(
-  not no_groups_ok and contains(no_groups_err, "No ws groups configured"),
+  not no_groups_ok and contains(no_groups_err, "No ws scan groups configured"),
   "create session with no configured groups fails with guidance"
 )
 check(rpc_count("session.create") == 0, "no-groups create session creates nothing")

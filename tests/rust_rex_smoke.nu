@@ -51,21 +51,21 @@ def exercise [--restored] {
     let proj = ($work | path join proj)
     let proj2 = ($work | path join proj2)
     if not $restored {
-        let first = (action workspace_session_open $"path=($proj)")
+        let first = (action workspace_session_open $"path=work:proj")
         let s1 = $first.session_id
         assert equal (ids) [$s1]
         # Stateless: a second open of the same workspace creates a
         # second (duplicate) session instead of resuming the first.
-        let again = (action workspace_session_open $"path=($proj)")
+        let again = (action workspace_session_open $"path=work:proj")
         assert not ($again.session_id == $s1)
-        let other = (action workspace_session_open $"path=($proj2)")
+        let other = (action workspace_session_open $"path=work:proj2")
         assert not ($other.session_id == $s1)
         assert not ($other.session_id == $again.session_id)
         assert equal (ids) ([$s1 $again.session_id $other.session_id] | sort)
         $other.session_id | save --force ($env.WS_SANDBOX | path join proj2.session)
         # An undeclared session_id option is rejected, creating nothing.
         let before = (ids)
-        let rej = (rx_result do workspace_session_open $"path=($proj2)" $"session_id=($other.session_id)" -- --json)
+        let rej = (rx_result do workspace_session_open $"path=work:proj2" $"session_id=($other.session_id)" -- --json)
         assert ($rej.exit_code != 0)
         assert (($rej.stderr | str contains "session_id") or ($rej.stdout | str contains "session_id"))
         assert equal (ids) $before
@@ -80,14 +80,14 @@ def exercise [--restored] {
         assert not (($env.XDG_STATE_HOME | path join workspace-sessions registry.sqlite3) | path exists)
         # Plain `ws rm` removes the directory and never touches
         # sessions: all three terminals stay open.
-        checked $env.WS_CLI rm --force $proj | ignore
+        checked $env.WS_CLI rm --force work:proj | ignore
         assert not ($proj | path exists)
         assert equal (ids) $before
         # Arg-driven worktree create: exercises the real
         # `ws worktree add` flag spellings through Lua (the mocked
         # harness only pins argv shape; list/create flag drift is
         # accepted risk on stable spellings).
-        let wt = (action worktree_session_create $"repo=($work | path join repo)" "branch=feat/smoke")
+        let wt = (action worktree_session_create $"repo=work:repo" "branch=feat/smoke")
         assert ($wt.session_id in (ids))
         assert (($wt.path | path exists))
         assert equal (ids) (($before ++ [$wt.session_id]) | sort)
@@ -96,7 +96,7 @@ def exercise [--restored] {
         # proj2 creates a fresh session rather than resuming the
         # pre-restart one.
         let s2 = (open --raw ($env.WS_SANDBOX | path join proj2.session) | str trim)
-        let reopened = (action workspace_session_open $"path=($proj2)")
+        let reopened = (action workspace_session_open $"path=work:proj2")
         assert not ($reopened.session_id == $s2)
         assert ($reopened.session_id in (ids))
         assert ($s2 in (ids))
