@@ -9,7 +9,7 @@
 //! the small [`HOST_TABLE`] below, validated exhaustively against
 //! the inspected leaves on every generation run.
 
-use nu_bridge_build::{IrAction, IrShape, LeafSpec, TreeSpec};
+use nu_bridge_build::{LeafSpec, PlanAction, SigShape, TreeSpec};
 use ws_commands::cli::PLUGIN_PREFIX;
 
 /// Host-side per-leaf policy the clap tree does not carry.
@@ -188,13 +188,13 @@ fn direct_children<'a>(tree: &'a TreeSpec, prefix: &[&str]) -> Vec<&'a LeafSpec>
         .collect()
 }
 
-fn shape_type(shape: IrShape) -> &'static str {
+fn shape_type(shape: SigShape) -> &'static str {
     match shape {
-        IrShape::Path => "path",
-        IrShape::Str => "string",
-        IrShape::Int => "int",
-        IrShape::Float => "float",
-        IrShape::Bool => "bool",
+        SigShape::Path => "path",
+        SigShape::Str => "string",
+        SigShape::Int => "int",
+        SigShape::Float => "float",
+        SigShape::Bool => "bool",
     }
 }
 
@@ -309,7 +309,10 @@ fn sig_params(leaf: &LeafSpec) -> (Vec<(String, String)>, Vec<String>) {
             None => String::new(),
         };
         let comp = completion_suffix(f.completion.as_deref());
-        let head = if matches!(f.action, IrAction::Set | IrAction::Append | IrAction::Count) {
+        let head = if matches!(
+            f.action,
+            PlanAction::Set | PlanAction::Append | PlanAction::Count
+        ) {
             let ty = shape_type(f.shape);
             let full = if f.is_list {
                 format!("list<{ty}>")
@@ -458,9 +461,9 @@ fn completion_leaves(tree: &TreeSpec) -> Vec<CompletionLeaf> {
             .map(|f| CompletionFlag {
                 long: f.cli_long.clone(),
                 short: f.cli_short,
-                takes_value: matches!(f.action, IrAction::Set | IrAction::Append),
+                takes_value: matches!(f.action, PlanAction::Set | PlanAction::Append),
                 completion: completion_kind_tag(f.completion.as_deref()),
-                is_path: f.shape == IrShape::Path,
+                is_path: f.shape == SigShape::Path,
                 description: f.description.clone(),
             })
             .collect();

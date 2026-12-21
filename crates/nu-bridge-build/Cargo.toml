@@ -7,6 +7,11 @@ description = "Compile-time inspector: turn a built clap Command tree into Nushe
 
 [dependencies]
 clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context", "suggestions", "env"] }
+# Shared SigMeta/ArgPlan vocabulary (sigmeta/argplan compile with no
+# features and name no nu-protocol types), so inspector and runtime
+# cannot drift. default-features = false keeps nu-plugin/nu-protocol
+# out of every build script that depends on this crate.
+nu-bridge = { path = "../nu-bridge", default-features = false }
 
 [lints]
 workspace = true

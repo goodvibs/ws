@@ -5,7 +5,7 @@
 use crate::context::Context;
 use crate::error::{WsError, WsResult};
 use std::ffi::OsString;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use super::exec::run;
 use super::parse::{parse_worktree_list, WorktreeRegistration};

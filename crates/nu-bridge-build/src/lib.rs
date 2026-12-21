@@ -19,6 +19,35 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
+/// Signature/plan vocabulary shared with the runtime bridge: the
+/// inspector produces the very types the plugin consumes, so the
+/// two sides cannot drift (generated literals name these variants).
+pub use nu_bridge::{OutputKind, PlanAction, SigShape};
+
+/// Variant name of a shape, for splicing into generated literals.
+/// Exhaustive over the shared enum — a new variant fails to compile
+/// here until its emitted name is added.
+fn shape_emitted(shape: SigShape) -> &'static str {
+    match shape {
+        SigShape::Str => "Str",
+        SigShape::Path => "Path",
+        SigShape::Int => "Int",
+        SigShape::Float => "Float",
+        SigShape::Bool => "Bool",
+    }
+}
+
+/// Variant name of a plan action; see [`shape_emitted`].
+fn action_emitted(action: PlanAction) -> &'static str {
+    match action {
+        PlanAction::Set => "Set",
+        PlanAction::SetTrue => "SetTrue",
+        PlanAction::SetFalse => "SetFalse",
+        PlanAction::Count => "Count",
+        PlanAction::Append => "Append",
+    }
+}
+
 /// A build-time failure: the clap surface cannot be represented
 /// faithfully (or an overlay does not match it). Surfaced as a
 /// build-script error by hosts.
@@ -34,14 +63,6 @@ impl std::error::Error for BuildError {}
 
 fn err<T>(msg: impl Into<String>) -> Result<T, BuildError> {
     Err(BuildError(msg.into()))
-}
-
-/// Per-leaf structured-output kind (mirrors `nu_bridge::OutputKind`;
-/// emitted by name into generated code).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OutputKind {
-    Any,
-    Text,
 }
 
 /// Nushell-only adjustments, keyed by space-joined CLI command path
@@ -64,44 +85,42 @@ pub struct Overlays {
     pub output_kinds: Vec<(String, OutputKind)>,
 }
 
-/// Argument syntax shape, mirroring `nu_bridge::SigShape`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum IrShape {
-    Str,
-    Path,
-    Int,
-    Float,
-    Bool,
-}
-impl IrShape {
-    fn emitted(self) -> &'static str {
-        match self {
-            IrShape::Str => "Str",
-            IrShape::Path => "Path",
-            IrShape::Int => "Int",
-            IrShape::Float => "Float",
-            IrShape::Bool => "Bool",
-        }
-    }
-}
-
-/// Occurrence kind, mirroring `nu_bridge::PlanAction`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum IrAction {
-    Set,
-    SetTrue,
-    SetFalse,
-    Count,
-    Append,
-}
-impl IrAction {
-    fn emitted(self) -> &'static str {
-        match self {
-            IrAction::Set => "Set",
-            IrAction::SetTrue => "SetTrue",
-            IrAction::SetFalse => "SetFalse",
-            IrAction::Count => "Count",
-            IrAction::Append => "Append",
+impl Overlays {
+    /// Build from the static slice tables a host declares in plain
+    /// data (see `ws_commands::cli::NuOverlayData`): the one place
+    /// that materializes owned strings and maps the boolean
+    /// text-output flag onto [`OutputKind`].
+    pub fn from_static(
+        exclude_global_flags: &[&str],
+        exclude_flags: &[(&str, &str)],
+        exclude_commands: &[&str],
+        completions: &[(&str, &str, &str)],
+        output_kinds: &[(&str, bool)],
+    ) -> Self {
+        Overlays {
+            exclude_global_flags: exclude_global_flags.iter().map(|s| s.to_string()).collect(),
+            exclude_flags: exclude_flags
+                .iter()
+                .map(|(p, i)| (p.to_string(), i.to_string()))
+                .collect(),
+            exclude_commands: exclude_commands.iter().map(|s| s.to_string()).collect(),
+            completions: completions
+                .iter()
+                .map(|(p, i, t)| (p.to_string(), i.to_string(), t.to_string()))
+                .collect(),
+            output_kinds: output_kinds
+                .iter()
+                .map(|(p, text)| {
+                    (
+                        p.to_string(),
+                        if *text {
+                            OutputKind::Text
+                        } else {
+                            OutputKind::Any
+                        },
+                    )
+                })
+                .collect(),
         }
     }
 }
@@ -112,7 +131,7 @@ pub struct PosSpec {
     /// Required in the Nushell signature (after clap-aware downgrade).
     pub sig_required: bool,
     pub description: String,
-    pub shape: IrShape,
+    pub shape: SigShape,
     pub is_rest: bool,
     pub is_list: bool,
     pub completion: Option<String>,
@@ -129,10 +148,10 @@ pub struct FlagSpec {
     pub cli_long: Option<String>,
     pub cli_short: Option<char>,
     pub nu_name: String,
-    pub action: IrAction,
+    pub action: PlanAction,
     pub sig_required: bool,
     pub description: String,
-    pub shape: IrShape,
+    pub shape: SigShape,
     pub is_list: bool,
     pub completion: Option<String>,
     pub env: Option<String>,
@@ -161,22 +180,22 @@ pub struct TreeSpec {
     pub leaves: Vec<LeafSpec>,
 }
 
-fn shape_of(arg: &Arg) -> IrShape {
+fn shape_of(arg: &Arg) -> SigShape {
     match arg.get_value_hint() {
         ValueHint::AnyPath
         | ValueHint::FilePath
         | ValueHint::DirPath
-        | ValueHint::ExecutablePath => return IrShape::Path,
+        | ValueHint::ExecutablePath => return SigShape::Path,
         _ => {}
     }
     let tid = arg.get_value_parser().type_id();
     let is = |t: TypeId| tid == t;
     if is(TypeId::of::<PathBuf>()) || is(TypeId::of::<std::ffi::OsString>()) {
-        IrShape::Path
+        SigShape::Path
     } else if is(TypeId::of::<bool>()) {
-        IrShape::Bool
+        SigShape::Bool
     } else if is(TypeId::of::<f32>()) || is(TypeId::of::<f64>()) {
-        IrShape::Float
+        SigShape::Float
     } else if is(TypeId::of::<i8>())
         || is(TypeId::of::<i16>())
         || is(TypeId::of::<i32>())
@@ -188,9 +207,9 @@ fn shape_of(arg: &Arg) -> IrShape {
         || is(TypeId::of::<u64>())
         || is(TypeId::of::<usize>())
     {
-        IrShape::Int
+        SigShape::Int
     } else {
-        IrShape::Str
+        SigShape::Str
     }
 }
 
@@ -427,7 +446,7 @@ impl Walk<'_> {
             } else {
                 let action = action_of(arg);
                 match action {
-                    IrAction::Append => {
+                    PlanAction::Append => {
                         if min_v > 1 || max_v > 1 {
                             return err(format!(
                                 "flag '{id}' of '{cli_path}' is Append with num_args {min_v}..={max_v}; \
@@ -441,7 +460,7 @@ impl Walk<'_> {
                             ));
                         }
                     }
-                    IrAction::Set => {
+                    PlanAction::Set => {
                         if max_v > 1 {
                             return err(format!(
                                 "flag '{id}' of '{cli_path}' accepts {max_v} values per occurrence; \
@@ -464,9 +483,9 @@ impl Walk<'_> {
                         "duplicate Nushell flag name '{nu_name}' on '{cli_path}'"
                     ));
                 }
-                let is_list = action == IrAction::Append;
-                let shape = if action == IrAction::Count {
-                    IrShape::Int
+                let is_list = action == PlanAction::Append;
+                let shape = if action == PlanAction::Count {
+                    SigShape::Int
                 } else {
                     shape_of(arg)
                 };
@@ -613,13 +632,13 @@ fn is_builtin(arg: &Arg) -> bool {
     )
 }
 
-fn action_of(arg: &Arg) -> IrAction {
+fn action_of(arg: &Arg) -> PlanAction {
     match arg.get_action() {
-        ArgAction::SetTrue => IrAction::SetTrue,
-        ArgAction::SetFalse => IrAction::SetFalse,
-        ArgAction::Count => IrAction::Count,
-        ArgAction::Append => IrAction::Append,
-        _ => IrAction::Set,
+        ArgAction::SetTrue => PlanAction::SetTrue,
+        ArgAction::SetFalse => PlanAction::SetFalse,
+        ArgAction::Count => PlanAction::Count,
+        ArgAction::Append => PlanAction::Append,
+        _ => PlanAction::Set,
     }
 }
 
@@ -685,14 +704,14 @@ fn emit_leaf(out: &mut String, leaf: &LeafSpec) {
             p.id,
             p.sig_required,
             p.description,
-            p.shape.emitted(),
+            shape_emitted(p.shape),
             p.is_rest,
             p.is_list,
         );
     }
     out.push_str("],\n            flags: &[");
     for f in leaf.flags.iter().filter(|f| !f.nu_excluded) {
-        let takes = !matches!(f.action, IrAction::SetTrue | IrAction::SetFalse);
+        let takes = !matches!(f.action, PlanAction::SetTrue | PlanAction::SetFalse);
         let short = match f.cli_short {
             Some(c) => {
                 // Signature short comes from the nu_name synthesis
@@ -709,7 +728,7 @@ fn emit_leaf(out: &mut String, leaf: &LeafSpec) {
             takes,
             f.sig_required,
             f.description,
-            f.shape.emitted(),
+            shape_emitted(f.shape),
             f.is_list,
         );
     }
@@ -735,7 +754,7 @@ fn emit_leaf(out: &mut String, leaf: &LeafSpec) {
                 Some(c) => format!("Some({c:?})"),
                 None => "None".to_string(),
             },
-            f.action.emitted(),
+            action_emitted(f.action),
             opt_str(&f.env),
         );
     }

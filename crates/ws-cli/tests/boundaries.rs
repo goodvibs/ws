@@ -6,6 +6,8 @@
 //! ```text
 //! nu-bridge (generic plugin machinery)   nu-bridge-build (build-time
 //!     ^                                    clap-tree inspector)
+//!     └──────── nu-bridge-build ─────────┘ (default-features = false:
+//!              sigmeta/argplan vocabulary only, no plugin machinery)
 //! ws-core ──────────────── realm of domain truth: typed requests,
 //!     ^                    WsError, manifest, removal/worktree ops.
 //!     │                    Knows nothing of argv, dispatch, or shells.
@@ -344,6 +346,30 @@ fn ws_nu_build_graph_stays_free_of_plugin_machinery() {
             "ws-nu build graph must not contain {banned}:\n{text}"
         );
     }
+}
+
+/// `nu-bridge-build` depends on `nu-bridge` only for the shared
+/// sigmeta/argplan vocabulary, with default features off and no
+/// features requested — so nu-plugin/nu-protocol can never enter
+/// a build script that depends on the inspector.
+#[test]
+fn bridge_build_nu_bridge_edge_is_vocabulary_only() {
+    let edges = dep_edges();
+    let edge = edges
+        .get(&("nu-bridge-build".to_string(), "nu-bridge".to_string()))
+        .expect("nu-bridge-build must declare its nu-bridge edge");
+    assert!(
+        !edge.uses_default_features,
+        "nu-bridge-build -> nu-bridge must disable default features: {edge:?}"
+    );
+    assert!(
+        edge.features.is_empty(),
+        "nu-bridge-build -> nu-bridge must request no features: {edge:?}"
+    );
+    assert!(
+        !edge.optional,
+        "nu-bridge-build -> nu-bridge must be unconditional: {edge:?}"
+    );
 }
 
 /// `nu-bridge-build` inspects clap trees at build/codegen time

@@ -30,10 +30,10 @@ fn simple_leaf_shapes_and_plan() {
     assert_eq!(leaf.positionals.len(), 1);
     assert!(!leaf.positionals[0].sig_required);
     let kind = leaf.flags.iter().find(|f| f.id == "kind").unwrap();
-    assert_eq!(kind.action, IrAction::Set);
+    assert_eq!(kind.action, PlanAction::Set);
     assert_eq!(kind.cli_short, Some('k'));
     let git = leaf.flags.iter().find(|f| f.id == "git").unwrap();
-    assert_eq!(git.action, IrAction::SetTrue);
+    assert_eq!(git.action, PlanAction::SetTrue);
 }
 
 #[test]
@@ -51,11 +51,11 @@ fn append_and_count_transforms() {
     let tree = inspect_ok(cmd);
     let leaf = &tree.leaves[0];
     let tag = leaf.flags.iter().find(|f| f.id == "tag").unwrap();
-    assert_eq!(tag.action, IrAction::Append);
+    assert_eq!(tag.action, PlanAction::Append);
     assert!(tag.is_list);
     let verbose = leaf.flags.iter().find(|f| f.id == "verbose").unwrap();
-    assert_eq!(verbose.action, IrAction::Count);
-    assert_eq!(verbose.shape, IrShape::Int);
+    assert_eq!(verbose.action, PlanAction::Count);
+    assert_eq!(verbose.shape, SigShape::Int);
     assert!(!verbose.is_list);
 }
 
@@ -250,9 +250,9 @@ fn derive_vec_positional_becomes_rest() {
     let files = &leaf.positionals[0];
     assert!(files.is_rest && files.is_list, "{files:?}");
     let opt = leaf.flags.iter().find(|f| f.id == "opt").unwrap();
-    assert_eq!(opt.action, IrAction::Set);
+    assert_eq!(opt.action, PlanAction::Set);
     let tags = leaf.flags.iter().find(|f| f.id == "tags").unwrap();
-    assert_eq!(tags.action, IrAction::Append);
+    assert_eq!(tags.action, PlanAction::Append);
     assert!(tags.is_list);
 }
 

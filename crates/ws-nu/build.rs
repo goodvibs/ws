@@ -12,42 +12,13 @@ fn main() -> Result<(), Box<dyn Error>> {
     println!("cargo::rerun-if-changed=build.rs");
 
     let data = &ws_commands::cli::NU_OVERLAYS;
-    let overlays = nu_bridge_build::Overlays {
-        exclude_global_flags: data
-            .exclude_global_flags
-            .iter()
-            .map(|s| s.to_string())
-            .collect(),
-        exclude_flags: data
-            .exclude_flags
-            .iter()
-            .map(|(path, id)| (path.to_string(), id.to_string()))
-            .collect(),
-        exclude_commands: data
-            .exclude_commands
-            .iter()
-            .map(|s| s.to_string())
-            .collect(),
-        completions: data
-            .completions
-            .iter()
-            .map(|(path, id, tag)| (path.to_string(), id.to_string(), tag.to_string()))
-            .collect(),
-        output_kinds: data
-            .output_kinds
-            .iter()
-            .map(|(path, text)| {
-                (
-                    path.to_string(),
-                    if *text {
-                        nu_bridge_build::OutputKind::Text
-                    } else {
-                        nu_bridge_build::OutputKind::Any
-                    },
-                )
-            })
-            .collect(),
-    };
+    let overlays = nu_bridge_build::Overlays::from_static(
+        data.exclude_global_flags,
+        data.exclude_flags,
+        data.exclude_commands,
+        data.completions,
+        data.output_kinds,
+    );
 
     let mut cmd = ws_commands::cli::Cli::command();
     let tree = nu_bridge_build::inspect(&mut cmd, &overlays)

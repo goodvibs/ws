@@ -21,42 +21,13 @@ mod codegen;
 pub fn tree_spec() -> nu_bridge_build::TreeSpec {
     use clap::CommandFactory;
     let data = &ws_commands::cli::NU_OVERLAYS;
-    let overlays = nu_bridge_build::Overlays {
-        exclude_global_flags: data
-            .exclude_global_flags
-            .iter()
-            .map(|s| s.to_string())
-            .collect(),
-        exclude_flags: data
-            .exclude_flags
-            .iter()
-            .map(|(p, i)| (p.to_string(), i.to_string()))
-            .collect(),
-        exclude_commands: data
-            .exclude_commands
-            .iter()
-            .map(|s| s.to_string())
-            .collect(),
-        completions: data
-            .completions
-            .iter()
-            .map(|(p, i, t)| (p.to_string(), i.to_string(), t.to_string()))
-            .collect(),
-        output_kinds: data
-            .output_kinds
-            .iter()
-            .map(|(p, text)| {
-                (
-                    p.to_string(),
-                    if *text {
-                        nu_bridge_build::OutputKind::Text
-                    } else {
-                        nu_bridge_build::OutputKind::Any
-                    },
-                )
-            })
-            .collect(),
-    };
+    let overlays = nu_bridge_build::Overlays::from_static(
+        data.exclude_global_flags,
+        data.exclude_flags,
+        data.exclude_commands,
+        data.completions,
+        data.output_kinds,
+    );
     let mut cmd = ws_commands::cli::Cli::command();
     nu_bridge_build::inspect(&mut cmd, &overlays).expect("clap tree must be Nu-representable")
 }
