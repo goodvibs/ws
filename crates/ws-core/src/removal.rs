@@ -117,9 +117,9 @@ struct Node {
     path: PathBuf,
     id: paths::Identity,
     kind: Kind,
-    /// Manifest observation: inspected for real directories,
-    /// not-applicable for symlink nodes (never read through the alias).
-    observation: manifest::ManifestObservation,
+    /// Inspected manifest snapshot for real directories; `None`
+    /// for symlink nodes (never read through the alias).
+    manifest: Option<manifest::Snapshot>,
     edges: Vec<ChildEntry>,
     disposable: bool,
     git: Option<git::CheckoutInspection>,
@@ -233,13 +233,16 @@ fn collect_node(
         }
         k
     };
-    let observation = if kind == Kind::Symlink {
-        manifest::ManifestObservation::not_applicable(key)
+    let snapshot = if kind == Kind::Symlink {
+        None
     } else {
-        manifest::ManifestObservation::inspect(key)?
+        Some(manifest::Snapshot::take(key)?)
     };
-    let edges = observation.children(ctx)?;
-    let disposable = observation.disposable();
+    let edges = match &snapshot {
+        Some(s) => s.children(ctx)?,
+        None => Vec::new(),
+    };
+    let disposable = snapshot.as_ref().is_some_and(|s| s.disposable());
     if !recursive && !edges.is_empty() {
         return Err(WsError::has_children(
             format!(
@@ -256,7 +259,7 @@ fn collect_node(
         path: key.to_path_buf(),
         id,
         kind,
-        observation,
+        manifest: snapshot,
         edges,
         disposable,
         git,
@@ -798,7 +801,7 @@ fn revalidate(ctx: &Context, plan: &Plan, done: &[PathBuf]) -> WsResult<()> {
         if !plan.nodes.is_empty() {
             assert_owned_at(ctx, &auth.parent_key, &auth.selected.child)?;
         }
-        let fresh = manifest::Snapshot::take(&auth.parent_key)?.children(ctx)?;
+        let fresh = auth.snapshot.children(ctx)?;
         check_references(&plan.nodes, &fresh)?;
     }
     for node in &plan.nodes {
@@ -822,13 +825,16 @@ fn revalidate(ctx: &Context, plan: &Plan, done: &[PathBuf]) -> WsResult<()> {
         if node.kind == Kind::Symlink {
             continue;
         }
-        if !node.observation.is_current() {
+        let Some(snapshot) = &node.manifest else {
+            continue;
+        };
+        if !snapshot.is_current() {
             return Err(WsError::stale(format!(
                 "manifest changed during removal: ({})",
                 node.path.display()
             )));
         }
-        let fresh_edges = manifest::Snapshot::take(&node.path)?.children(ctx)?;
+        let fresh_edges = snapshot.children(ctx)?;
         check_references(&plan.nodes, &fresh_edges)?;
         for edge in fresh_edges.iter().filter(|e| e.child.owned) {
             let ekey = removal_key(&edge.entry)?;
@@ -1616,12 +1622,12 @@ mod tests {
         }
     }
 
-    fn node_at(dir: &Path, kind: Kind, observation: manifest::ManifestObservation) -> Node {
+    fn node_at(dir: &Path, kind: Kind, manifest: Option<manifest::Snapshot>) -> Node {
         Node {
             path: dir.to_path_buf(),
             id: paths::identity_of(dir).unwrap(),
             kind,
-            observation,
+            manifest,
             edges: Vec::new(),
             disposable: false,
             git: None,
@@ -1647,10 +1653,10 @@ mod tests {
         }
     }
 
-    fn clean_snapshot(dir: &Path) -> manifest::ManifestObservation {
+    fn clean_snapshot(dir: &Path) -> Option<manifest::Snapshot> {
         // Inspected-absent at call time; tests then write a manifest
-        // to make the observation stale.
-        manifest::ManifestObservation::inspect(dir).unwrap()
+        // to make the snapshot stale.
+        Some(manifest::Snapshot::take(dir).unwrap())
     }
 
     /// Both gate halves would fail here — a kind mismatch (check half)
@@ -1922,7 +1928,7 @@ mod tests {
                 link_target: None,
             },
             kind,
-            observation: manifest::ManifestObservation::not_applicable(Path::new(path)),
+            manifest: None,
             edges: Vec::new(),
             disposable: false,
             git,
@@ -2125,7 +2131,10 @@ mod tests {
         // Retarget the reference into the footprint; bytes unchanged.
         std::fs::remove_file(f.node_dir.join("ref")).unwrap();
         std::os::unix::fs::symlink(&inner, f.node_dir.join("ref")).unwrap();
-        assert!(plan.nodes[0].observation.is_current());
+        assert!(plan.nodes[0]
+            .manifest
+            .as_ref()
+            .is_some_and(|s| s.is_current()));
 
         let err = revalidate(&f.ctx, &plan, &[]).unwrap_err();
         assert!(

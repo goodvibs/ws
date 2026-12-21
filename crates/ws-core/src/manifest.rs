@@ -456,98 +456,14 @@ fn registrations_matching(
 ///
 /// A `Snapshot` exists only by inspecting: it can be constructed
 /// solely through [`Snapshot::take`], so holding one is proof the
-/// manifest was read. Nodes whose manifest must never be read (a
-/// symlink workspace) hold a [`ManifestObservation::NotApplicable`]
-/// instead — never a synthetic empty snapshot.
+/// manifest was read. Callers that must never read a node's
+/// manifest (a symlink workspace) hold no snapshot (`None`) instead
+/// — never a synthetic empty snapshot.
 #[derive(Debug, Clone)]
 pub struct Snapshot {
     parent: paths::CanonicalPath,
     content: Option<String>,
     entries: Vec<RawEntry>,
-}
-
-/// What was observed about one node's manifest. Registration and
-/// detachment require the `Inspected` arm (extract it with
-/// [`ManifestObservation::require_inspected`]); `NotApplicable` nodes
-/// (symlinks) contribute no registrations and can never authorize a
-/// manifest mutation.
-#[derive(Debug, Clone)]
-pub enum ManifestObservation {
-    /// No manifest applies: the node is a symlink, whose target's
-    /// manifest must never be read through the alias.
-    NotApplicable { parent: PathBuf },
-    /// The manifest at the parent was read and parsed as one step.
-    Inspected(Snapshot),
-}
-
-impl ManifestObservation {
-    /// Inspect the manifest at `parent` as one step.
-    pub fn inspect(parent: &Path) -> WsResult<Self> {
-        Ok(Self::Inspected(Snapshot::take(parent)?))
-    }
-
-    /// Record that no manifest applies at `parent` (nothing read).
-    pub fn not_applicable(parent: &Path) -> Self {
-        Self::NotApplicable {
-            parent: parent.to_path_buf(),
-        }
-    }
-
-    pub fn is_not_applicable(&self) -> bool {
-        matches!(self, Self::NotApplicable { .. })
-    }
-
-    pub fn parent(&self) -> &Path {
-        match self {
-            Self::NotApplicable { parent } => parent,
-            Self::Inspected(s) => s.parent().as_path(),
-        }
-    }
-
-    /// The inspected snapshot, if one was taken.
-    pub fn snapshot(&self) -> Option<&Snapshot> {
-        match self {
-            Self::NotApplicable { .. } => None,
-            Self::Inspected(s) => Some(s),
-        }
-    }
-
-    /// The inspected snapshot, or an ownership refusal. Mutation
-    /// entry points call this at their boundary so a `NotApplicable`
-    /// observation can never silently authorize an edit.
-    pub fn require_inspected(&self) -> WsResult<&Snapshot> {
-        match self {
-            Self::Inspected(s) => Ok(s),
-            Self::NotApplicable { parent } => Err(WsError::ownership(format!(
-                "manifest was not inspected (not applicable): {}; refusing mutation",
-                parent.display()
-            ))),
-        }
-    }
-
-    /// Registrations as live child records; none when not applicable.
-    pub fn children(&self, ctx: &Context) -> WsResult<Vec<ChildEntry>> {
-        match self {
-            Self::NotApplicable { .. } => Ok(Vec::new()),
-            Self::Inspected(s) => s.children(ctx),
-        }
-    }
-
-    /// Whether the manifest is disposable (see [`Snapshot::disposable`]);
-    /// never for a not-applicable observation.
-    pub fn disposable(&self) -> bool {
-        self.snapshot().is_some_and(|s| s.disposable())
-    }
-
-    /// Whether the observed bytes are still current. Vacuously true
-    /// when not applicable (there are no bytes to go stale); mutation
-    /// APIs still refuse the `NotApplicable` arm outright.
-    pub fn is_current(&self) -> bool {
-        match self {
-            Self::NotApplicable { .. } => true,
-            Self::Inspected(s) => s.is_current(),
-        }
-    }
 }
 
 impl Snapshot {
@@ -715,7 +631,7 @@ impl StagedFailure {
 /// `precheck` runs under the manifest lock after the currency check
 /// and before the edit is prepared; its failure refuses the update.
 /// Failures are stage-classified (see [`MutationStage`]).
-pub fn update_manifest_staged(
+fn update_manifest_staged(
     ctx: &Context,
     guard: &crate::locking::WriterGuard,
     expected: &Snapshot,
@@ -813,7 +729,7 @@ pub fn update_manifest_staged(
 
 /// Apply `mutate` to the manifest under lock (see
 /// [`update_manifest_staged`]), discarding the stage classification.
-pub fn update_manifest(
+fn update_manifest(
     ctx: &Context,
     guard: &crate::locking::WriterGuard,
     expected: &Snapshot,
@@ -1265,20 +1181,11 @@ mod tests {
         let snap = Snapshot::take(&parent).unwrap();
         assert!(!snap.disposable());
 
-        // A not-applicable observation carries no registrations, and
-        // snapshot extraction refuses it outright.
-        let na = ManifestObservation::not_applicable(&parent);
-        assert!(na.is_not_applicable());
-        assert!(na.snapshot().is_none());
-        assert!(na.children(&ctx).unwrap().is_empty());
-        assert!(!na.disposable());
-        let err = na.require_inspected().unwrap_err();
-        assert_eq!(err.code.as_str(), "ownership");
-        // Inspected absence (manifest file missing) is still inspected.
+        // Inspected absence (manifest file missing) is still inspected:
+        // a snapshot exists with no entries.
         std::fs::remove_file(parent.join(".ws.toml")).unwrap();
-        let absent = ManifestObservation::inspect(&parent).unwrap();
-        assert!(!absent.is_not_applicable());
-        assert!(absent.require_inspected().unwrap().entries().is_empty());
+        let absent = Snapshot::take(&parent).unwrap();
+        assert!(absent.entries().is_empty());
         let _ = std::fs::remove_dir_all(&parent);
     }
 }
