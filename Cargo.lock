@@ -1195,18 +1195,16 @@ dependencies = [
 name = "nu-bridge"
 version = "0.1.0-alpha.0"
 dependencies = [
+ "clap",
  "nu-plugin",
  "nu-protocol",
 ]
 
 [[package]]
-name = "nu-bridge-derive"
+name = "nu-bridge-build"
 version = "0.1.0-alpha.0"
 dependencies = [
- "proc-macro-crate",
- "proc-macro2",
- "quote",
- "syn 2.0.119",
+ "clap",
 ]
 
 [[package]]
@@ -1603,16 +1601,6 @@ name = "powerfmt"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4a6394b9e965e73d0a289ee54f589087e2c676aedf60885baf52c76b771e4958"
-
-[[package]]
-name = "proc-macro-crate"
-version = "1.3.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7f4c021e1093a56626774e81216a4ce732a735e5bad4868a03f3ed65ca0c3919"
-dependencies = [
- "once_cell",
- "toml_edit 0.19.15",
-]
 
 [[package]]
 name = "proc-macro-error-attr3"
@@ -2216,17 +2204,6 @@ checksum = "22cddaf88f4fbc13c51aebbf5f8eceb5c7c5a9da2ac40a13519eb5b0a0e8f11c"
 
 [[package]]
 name = "toml_edit"
-version = "0.19.15"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1b5bb770da30e5cbfde35a2d7b9b8a2c4b8ef89548a7a6aeab5c9a576e3e7421"
-dependencies = [
- "indexmap",
- "toml_datetime",
- "winnow 0.5.40",
-]
-
-[[package]]
-name = "toml_edit"
 version = "0.22.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "41fe8c660ae4257887cf66394862d21dbca4a6ddd26f04a3560410406a2f819a"
@@ -2618,15 +2595,6 @@ dependencies = [
 
 [[package]]
 name = "winnow"
-version = "0.5.40"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f593a95398737aeed53e489c785df13f3618e41dbcd6718c6addbf1395aa6876"
-dependencies = [
- "memchr",
-]
-
-[[package]]
-name = "winnow"
 version = "0.7.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "df79d97927682d2fd8adb29682d1140b343be4ac0f08fd68b7765d9c059d3945"
@@ -2653,7 +2621,6 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 name = "ws-cli"
 version = "0.1.0-alpha.0"
 dependencies = [
- "nu-bridge",
  "serde",
  "serde_json",
  "tempfile",
@@ -2667,8 +2634,6 @@ name = "ws-commands"
 version = "0.1.0-alpha.0"
 dependencies = [
  "clap",
- "nu-bridge",
- "nu-bridge-derive",
  "serde",
  "serde_json",
  "ws-core",
@@ -2684,14 +2649,17 @@ dependencies = [
  "serde_json",
  "tempfile",
  "time",
- "toml_edit 0.22.27",
+ "toml_edit",
 ]
 
 [[package]]
 name = "ws-gen"
 version = "0.1.0-alpha.0"
 dependencies = [
+ "clap",
+ "nu-bridge-build",
  "ws-commands",
+ "ws-core",
 ]
 
 [[package]]
@@ -2699,7 +2667,9 @@ name = "ws-nu"
 version = "0.1.0-alpha.0"
 dependencies = [
  "chrono",
+ "clap",
  "nu-bridge",
+ "nu-bridge-build",
  "nu-plugin",
  "nu-protocol",
  "serde",

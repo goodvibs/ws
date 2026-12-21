@@ -1,37 +1,23 @@
 //! Clap adapter for the standalone binary: argv in, parsed command
 //! (or rendered help / version / failure) out, and typed execution
-//! dispatch over the generated tree.
+//! dispatch over the hand-written tree in [`crate::cli`].
 //!
-//! The tree itself is generated (`cli_tree.gen.rs`, byte-pinned by
-//! `ws-gen`); this module owns the two things codegen cannot: the
+//! This module owns the two things the tree cannot: the
 //! error-kind mapping (help/version to stdout exit 0 at the front
 //! door, everything else to the raw clap render on stderr — or one
 //! JSON diagnostic when `--json` appears before `--`) and the
 //! hand-written, exhaustive `execute` match. The match deliberately
-//! has no wildcard arms: adding an inventory leaf regenerates a new
-//! variant and this module fails to compile until its arm is
-//! written, which is the drift alarm between the generated tree and
-//! dispatch.
-//!
-//! Everything here is behind the `cli` feature (the same gate as
-//! the optional clap dependency and the leaf `Args` derives), so
-//! `ws-nu`/`ws-gen` never compile clap — and `ws-gen` can regenerate
-//! the tree without compiling its own output.
+//! has no wildcard arms: adding a `Cmd` variant fails to compile
+//! here until its arm is written.
 
 use clap::error::ErrorKind;
 use clap::Parser;
-use nu_bridge::HandleArgs;
 use ws_core::context::Context;
 use ws_core::error::{ErrorCode, WsResult};
 
 use crate::diagnostic::Diagnostic;
 
-#[rustfmt::skip]
-mod generated {
-    include!("cli_tree.gen.rs");
-}
-
-pub use generated::{ChildCmd, Cli, Cmd, WorktreeCmd};
+pub use crate::cli::{ChildCmd, Cli, Cmd, WorktreeCmd};
 
 /// The outcome of parsing one argv: rendered help text (front door
 /// prints it to stdout, exit 0), a version request (front door
@@ -83,7 +69,7 @@ fn failure_message(err: &clap::Error) -> String {
         .to_string()
 }
 
-/// Parse full argv (including argv[0]) against the generated tree.
+/// Parse full argv (including argv[0]) against the clap tree.
 pub fn parse(argv: &[String]) -> Result<CliParse, CliFailure> {
     match Cli::try_parse_from(argv.iter().cloned()) {
         Ok(cli) => Ok(CliParse::Run {
@@ -108,226 +94,38 @@ pub fn parse(argv: &[String]) -> Result<CliParse, CliFailure> {
     }
 }
 
-/// Execute one parsed command: shared variants go through the same
-/// `HandleArgs` impls the Nushell plugin uses.
+/// Execute one parsed command by calling its handler directly —
+/// the same handler functions the Nushell plugin dispatch reaches
+/// after clap parses the reconstructed argv.
 pub fn execute(ctx: &Context, cmd: &Cmd) -> WsResult<crate::Outcome> {
     match cmd {
-        Cmd::List(args) => args.handle(ctx),
-        Cmd::Info(args) => args.handle(ctx),
-        Cmd::Path(args) => args.handle(ctx),
-        Cmd::Create(args) => args.handle(ctx),
+        Cmd::List(args) => crate::handlers::list_workspaces(ctx, args),
+        Cmd::Info(args) => crate::handlers::info(ctx, args),
+        Cmd::Path(args) => crate::handlers::resolve_path(ctx, args),
+        Cmd::Create(args) => crate::handlers::create_workspace(ctx, args),
         Cmd::Child { cmd } => match cmd {
-            generated::ChildCmd::Add(args) => args.handle(ctx),
-            generated::ChildCmd::Rm(args) => args.handle(ctx),
+            ChildCmd::Add(args) => crate::handlers::child_add(ctx, args),
+            ChildCmd::Rm(args) => crate::handlers::child_remove(ctx, args),
         },
         Cmd::Worktree { cmd } => match cmd {
-            generated::WorktreeCmd::Add(args) => args.handle(ctx),
-            generated::WorktreeCmd::Rm(args) => args.handle(ctx),
+            WorktreeCmd::Add(args) => crate::handlers::worktree_add(ctx, args),
+            WorktreeCmd::Rm(args) => crate::handlers::worktree_remove(ctx, args),
         },
-        Cmd::Rm(args) => args.handle(ctx),
-        Cmd::Status(args) => args.handle(ctx),
-        Cmd::Doctor(args) => args.handle(ctx),
-        Cmd::Complete(args) => args.handle(ctx),
+        Cmd::Rm(args) => crate::handlers::remove_workspace(ctx, args),
+        Cmd::Status(args) => crate::handlers::workspace_status(ctx, args),
+        Cmd::Doctor(args) => crate::handlers::doctor(ctx, args),
+        Cmd::Complete(args) => crate::handlers::complete(ctx, args),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::command_spec::{CommandNode, COMMAND_TREE};
-    use clap::{ArgAction, Command, CommandFactory};
 
     fn argv(parts: &[&str]) -> Vec<String> {
         std::iter::once("ws".to_string())
             .chain(parts.iter().map(|s| s.to_string()))
             .collect()
-    }
-
-    /// The built clap command (built-ins and the help subcommand
-    /// exist only after `build`), debug-asserted clean.
-    fn built_root() -> Command {
-        Cli::command().debug_assert();
-        let mut cmd = Cli::command();
-        cmd.build();
-        cmd
-    }
-
-    struct SeenLeaf {
-        path: Vec<String>,
-        command: Command,
-    }
-
-    fn walk(cmd: &Command, path: &mut Vec<String>, leaves: &mut Vec<SeenLeaf>) {
-        for sub in cmd.get_subcommands() {
-            // The generated `help` subcommand is a clap built-in,
-            // not an inventory leaf.
-            if sub.get_name() == "help" {
-                continue;
-            }
-            path.push(sub.get_name().to_string());
-            if sub.get_subcommands().next().is_some() {
-                walk(sub, path, leaves);
-            } else {
-                leaves.push(SeenLeaf {
-                    path: path.clone(),
-                    command: sub.clone(),
-                });
-            }
-            path.pop();
-        }
-    }
-
-    fn built_ins(id: &str) -> bool {
-        matches!(id, "help" | "version")
-    }
-
-    /// Sorted `(long, short, takes_value)` for one leaf's own flags:
-    /// built-ins and the propagated global `json` are excluded (the
-    /// root assertion pins `json` itself).
-    fn leaf_flags(cmd: &Command) -> Vec<(String, Option<char>, bool)> {
-        let mut flags: Vec<(String, Option<char>, bool)> = cmd
-            .get_arguments()
-            .filter(|a| !built_ins(a.get_id().as_str()) && a.get_id().as_str() != "json")
-            .filter_map(|a| {
-                a.get_long().map(|long| {
-                    (
-                        long.to_string(),
-                        a.get_short(),
-                        matches!(a.get_action(), ArgAction::Set),
-                    )
-                })
-            })
-            .collect();
-        flags.sort();
-        flags
-    }
-
-    fn spec_flags(node: &CommandNode) -> Vec<(String, Option<char>, bool)> {
-        let mut flags: Vec<(String, Option<char>, bool)> = node
-            .spec
-            .flags
-            .iter()
-            .map(|f| (f.long.to_string(), f.short, f.takes_value))
-            .collect();
-        flags.sort();
-        flags
-    }
-
-    /// Sorted `(id, index, required)` for one leaf's positionals.
-    fn leaf_positionals(cmd: &Command) -> Vec<(String, usize, bool)> {
-        let mut positionals: Vec<(String, usize, bool)> = cmd
-            .get_arguments()
-            .filter_map(|a| {
-                a.get_index()
-                    .map(|index| (a.get_id().to_string(), index, a.is_required_set()))
-            })
-            .collect();
-        positionals.sort_by_key(|(_, index, _)| *index);
-        positionals
-    }
-
-    /// The generated clap tree and the inventory must describe the
-    /// same CLI surface: paths (including hidden visibility), leaf
-    /// abouts, flag longs/shorts/arity, positional ids/index/
-    /// requiredness, and mutual-exclusion group membership. Any
-    /// drift in either direction fails here even before the
-    /// exhaustive execute match weighs in.
-    #[test]
-    fn clap_tree_agrees_with_command_tree() {
-        let root = built_root();
-        assert_eq!(root.get_name(), "ws");
-        let json = root
-            .get_arguments()
-            .find(|a| a.get_id().as_str() == "json")
-            .expect("root global json arg");
-        assert_eq!(json.get_long(), Some("json"));
-        assert!(matches!(json.get_action(), ArgAction::SetTrue));
-
-        let mut leaves: Vec<SeenLeaf> = Vec::new();
-        walk(&root, &mut Vec::new(), &mut leaves);
-
-        let expected: Vec<&CommandNode> = COMMAND_TREE.iter().filter(|n| n.spec.cli).collect();
-        assert_eq!(
-            leaves.len(),
-            expected.len(),
-            "clap leaves: {:?}",
-            leaves.iter().map(|l| l.path.join(" ")).collect::<Vec<_>>()
-        );
-        for node in &expected {
-            let display = node.display_name();
-            let leaf = leaves
-                .iter()
-                .find(|l| l.path.join(" ") == display)
-                .unwrap_or_else(|| panic!("clap tree missing leaf {display}"));
-            let sub = &leaf.command;
-            assert_eq!(sub.is_hide_set(), node.spec.hidden, "{display} visibility");
-            assert_eq!(
-                sub.get_about().map(|s| s.to_string()).as_deref(),
-                Some(node.spec.description),
-                "{display} about"
-            );
-            if let Some(note) = node.spec.note {
-                assert_eq!(
-                    sub.get_after_long_help().map(|s| s.to_string()).as_deref(),
-                    Some(note),
-                    "{display} after_long_help"
-                );
-            }
-            assert_eq!(leaf_flags(sub), spec_flags(node), "{display} flags");
-            let positionals = leaf_positionals(sub);
-            assert_eq!(
-                positionals.len(),
-                node.spec.positionals.len(),
-                "{display} positional count"
-            );
-            for ((id, index, required), (expected_index, spec)) in positionals
-                .iter()
-                .zip(node.spec.positionals.iter().enumerate())
-            {
-                assert_eq!(*id, spec.name, "{display} positional id");
-                assert_eq!(*index, expected_index + 1, "{display} positional index");
-                assert_eq!(*required, spec.required, "{display} positional required");
-            }
-            // Group membership: every spec group exists in clap with
-            // exactly its flags as members, and no unexpected groups
-            // survive beyond the implicit per-struct derive groups.
-            let mut spec_groups: Vec<(&str, Vec<String>)> = Vec::new();
-            for flag in node.spec.flags.iter() {
-                if let Some(group) = flag.group {
-                    let pos = match spec_groups.iter().position(|(name, _)| *name == group) {
-                        Some(pos) => pos,
-                        None => {
-                            spec_groups.push((group, Vec::new()));
-                            spec_groups.len() - 1
-                        }
-                    };
-                    spec_groups[pos].1.push(flag.long.to_string());
-                }
-            }
-            let mut clap_groups: Vec<(String, Vec<String>)> = Vec::new();
-            for group in sub.get_groups() {
-                let id = group.get_id().to_string();
-                if id.ends_with("Args") {
-                    continue;
-                }
-                let mut members: Vec<String> = group.get_args().map(|a| a.to_string()).collect();
-                members.sort();
-                clap_groups.push((id, members));
-            }
-            assert_eq!(
-                clap_groups.len(),
-                spec_groups.len(),
-                "{display} groups: {clap_groups:?} vs {spec_groups:?}"
-            );
-            for (name, mut members) in spec_groups {
-                members.sort();
-                let found = clap_groups
-                    .iter()
-                    .find(|(id, _)| id == name)
-                    .unwrap_or_else(|| panic!("{display} missing clap group {name}"));
-                assert_eq!(found.1, members, "{display} group {name} membership");
-            }
-        }
     }
 
     #[test]

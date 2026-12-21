@@ -1,80 +1,161 @@
-//! Generated shell surfaces, derived from the structural descriptors.
+//! Generated shell surfaces, projected from the inspected clap tree
+//! (`nu_bridge_build::TreeSpec` over `ws_commands::cli::Cli`).
 //!
-//! The mechanical `mod.nu` wrappers are emitted from each
-//! descriptor's signature metadata (the same metadata the plugin
-//! builds signatures from) by these functions. `cargo run -p ws-gen`
-//! regenerates the checked-in marked regions; the tests below pin
-//! them byte-for-byte.
+//! The mechanical `mod.nu` wrappers are emitted from the same
+//! leaf specs the plugin builds signatures from. `ws-gen`
+//! regenerates the checked-in regions/files; the tests below pin
+//! them byte-for-byte. Host-only policy that clap cannot carry
+//! (the `mod.nu` return annotation, shell ownership of `path`) is
+//! the small [`HOST_TABLE`] below, validated exhaustively against
+//! the inspected leaves on every generation run.
 
-use crate::args::DESCRIPTORS;
-use crate::command_spec::{
-    tree_children, CommandDescriptor, CommandNode, COMMAND_TREE, PLUGIN_PREFIX,
-};
-use nu_bridge::{SigMeta, SigShape};
+use nu_bridge_build::{IrAction, IrShape, LeafSpec, TreeSpec};
+use ws_commands::cli::PLUGIN_PREFIX;
+
+/// Host-side per-leaf policy the clap tree does not carry.
+pub struct HostLeaf {
+    /// Return-type annotation for generated `mod.nu` wrappers.
+    pub nu_return: &'static str,
+    /// The shell owns the interactive invocation (`path --pick`);
+    /// its generated surface is the noninteractive helper only.
+    pub shell_owned: bool,
+}
+
+/// Exhaustive host table keyed by space-joined CLI path. Every
+/// inspected leaf (hidden included) must have exactly one entry
+/// and every entry must name a leaf — drift fails generation.
+const HOST_TABLE: &[(&str, HostLeaf)] = &[
+    (
+        "list",
+        HostLeaf {
+            nu_return: "list<record>",
+            shell_owned: false,
+        },
+    ),
+    (
+        "info",
+        HostLeaf {
+            nu_return: "record",
+            shell_owned: false,
+        },
+    ),
+    (
+        "path",
+        HostLeaf {
+            nu_return: "string",
+            shell_owned: true,
+        },
+    ),
+    (
+        "create",
+        HostLeaf {
+            nu_return: "record",
+            shell_owned: false,
+        },
+    ),
+    (
+        "child add",
+        HostLeaf {
+            nu_return: "record",
+            shell_owned: false,
+        },
+    ),
+    (
+        "child rm",
+        HostLeaf {
+            nu_return: "record",
+            shell_owned: false,
+        },
+    ),
+    (
+        "worktree add",
+        HostLeaf {
+            nu_return: "record",
+            shell_owned: false,
+        },
+    ),
+    (
+        "worktree rm",
+        HostLeaf {
+            nu_return: "record",
+            shell_owned: false,
+        },
+    ),
+    (
+        "rm",
+        HostLeaf {
+            nu_return: "record",
+            shell_owned: false,
+        },
+    ),
+    (
+        "status",
+        HostLeaf {
+            nu_return: "list<record>",
+            shell_owned: false,
+        },
+    ),
+    (
+        "doctor",
+        HostLeaf {
+            nu_return: "list<record>",
+            shell_owned: false,
+        },
+    ),
+    (
+        "complete",
+        HostLeaf {
+            nu_return: "list<string>",
+            shell_owned: false,
+        },
+    ),
+];
+
+fn host_entry(leaf: &LeafSpec) -> &'static HostLeaf {
+    HOST_TABLE
+        .iter()
+        .find(|(path, _)| *path == leaf.cli_name)
+        .map(|(_, host)| host)
+        .unwrap_or_else(|| panic!("no HOST_TABLE entry for leaf '{}'", leaf.cli_name))
+}
+
+/// Fail generation if the host table and the inspected tree drift.
+pub fn validate_host_table(tree: &TreeSpec) {
+    for leaf in &tree.leaves {
+        host_entry(leaf);
+    }
+    for (path, _) in HOST_TABLE {
+        assert!(
+            tree.leaves.iter().any(|l| l.cli_name == *path),
+            "HOST_TABLE entry '{path}' has no matching leaf in the clap tree"
+        );
+    }
+}
 
 /// Full plugin command name for a wrapper call: registry prefix +
 /// canonical slug (the same rule the bridge applies at registration).
-fn plugin_name(desc: &CommandDescriptor) -> String {
-    format!("{PLUGIN_PREFIX}{}", desc.spec.slug)
+fn plugin_name(leaf: &LeafSpec) -> String {
+    format!("{PLUGIN_PREFIX}{}", leaf.slug)
 }
 
-/// The generated region of `nu/ws/mod.nu`: pass-through wrappers for every
-/// registered command except `complete` (Nu-internal, no public wrapper),
-/// and one command per command group — the full tree, not only its
-/// handler leaves.
-///
-/// Shell-owned commands (`path`, which owns `--pick` in the shell)
-/// contribute their *noninteractive* surface here as a private helper
-/// (`ws-core-path-value`, derived from the signature metadata — the
-/// transport-only `pick`/`lenient` flags are `nu = false`, so they are
-/// absent); the hand-written shell section composes the interactive
-/// override on that helper instead of duplicating flags. Everything
-/// generation needs — exposure, shell ownership, return shape — is
-/// read structurally from each descriptor; no table is joined by name.
-///
-/// Group commands (`child`, `worktree`) exist because Nushell
-/// has no implicit group nodes: a bare `ws child` otherwise falls
-/// through to module `main` and dies in the parser as an extra
-/// positional before any `ws` code runs. Accepted divergence: the
-/// binary's bare-group errors are clap-rendered (stderr, exit 2),
-/// while a generated group def emits this stub's own
-/// `usage: ws <group> a|b ...` message — same `usage` code and
-/// exit posture in Nushell, different text. Nushell's automatic
-/// `--help` lists the subcommands sharing its name prefix.
-pub fn mod_nu_region() -> String {
-    let mut out = format!("const WS_VERSION = \"{}\"\n", env!("CARGO_PKG_VERSION"));
-    for desc in DESCRIPTORS.iter().filter(|d| d.spec.cli && !d.spec.hidden) {
-        if !out.is_empty() {
-            out.push('\n');
-        }
-        let meta = desc.sigmeta.expect("registered commands carry sigmeta");
-        if desc.spec.shell_owned {
-            let head = format!("def {PLUGIN_PREFIX}{}-value", desc.spec.slug);
-            let comment = format!(
-                "{} (noninteractive surface; the shell composes interactive overrides on it)",
-                meta.description
-            );
-            out.push_str(&wrapper_as(desc, meta, &head, &comment));
-        } else {
-            out.push_str(&wrapper(desc, meta));
-        }
-    }
-    for group in tree_groups() {
-        out.push('\n');
-        out.push_str(&group_wrapper(&group));
-    }
-    out
+fn visible_leaves(tree: &TreeSpec) -> Vec<&LeafSpec> {
+    tree.leaves.iter().filter(|l| !l.hidden).collect()
+}
+
+fn path_starts_with(path: &[String], prefix: &[&str]) -> bool {
+    path.len() >= prefix.len() && path[..prefix.len()].iter().zip(prefix).all(|(a, b)| a == b)
 }
 
 /// Tree prefixes that are groups, not leaves (`child`, `worktree`),
 /// in first-appearance order.
-fn tree_groups() -> Vec<Vec<&'static str>> {
-    let leaf_paths: Vec<&[&str]> = COMMAND_TREE.iter().map(|n| n.path).collect();
-    let mut groups: Vec<Vec<&'static str>> = Vec::new();
-    for node in COMMAND_TREE.iter().filter(|n| !n.hidden) {
-        for len in 1..node.path.len() {
-            let prefix = node.path[..len].to_vec();
-            if !leaf_paths.contains(&prefix.as_slice()) && !groups.contains(&prefix) {
+fn tree_groups(tree: &TreeSpec) -> Vec<Vec<String>> {
+    let leaves = visible_leaves(tree);
+    let mut groups: Vec<Vec<String>> = Vec::new();
+    for leaf in &leaves {
+        for len in 1..leaf.path.len() {
+            let prefix = leaf.path[..len].to_vec();
+            let is_leaf = leaves.iter().any(|l| l.path == prefix);
+            if !is_leaf && !groups.contains(&prefix) {
                 groups.push(prefix);
             }
         }
@@ -82,76 +163,175 @@ fn tree_groups() -> Vec<Vec<&'static str>> {
     groups
 }
 
-fn shape_type(shape: SigShape) -> &'static str {
+/// Immediate child segments under a tree prefix, in
+/// first-appearance order. Unlike direct leaves, this also sees
+/// subgroups, so a group containing only subgroups still renders.
+fn child_segments(tree: &TreeSpec, prefix: &[&str]) -> Vec<String> {
+    let mut segments: Vec<String> = Vec::new();
+    for leaf in tree.leaves.iter().filter(|l| !l.hidden) {
+        if leaf.path.len() > prefix.len() && path_starts_with(&leaf.path, prefix) {
+            let segment = leaf.path[prefix.len()].clone();
+            if !segments.contains(&segment) {
+                segments.push(segment);
+            }
+        }
+    }
+    segments
+}
+
+fn direct_children<'a>(tree: &'a TreeSpec, prefix: &[&str]) -> Vec<&'a LeafSpec> {
+    tree.leaves
+        .iter()
+        .filter(|l| {
+            !l.hidden && l.path.len() == prefix.len() + 1 && path_starts_with(&l.path, prefix)
+        })
+        .collect()
+}
+
+fn shape_type(shape: IrShape) -> &'static str {
     match shape {
-        SigShape::Path => "path",
-        SigShape::Str => "string",
+        IrShape::Path => "path",
+        IrShape::Str => "string",
+        IrShape::Int => "int",
+        IrShape::Float => "float",
+        IrShape::Bool => "bool",
     }
 }
 
-fn completion_suffix(completion: Option<&'static str>) -> String {
+fn completion_suffix(completion: Option<&str>) -> String {
     match completion {
-        // Resolve the bridge tag through the one shared
-        // projection; an undeclared vocabulary value fails
-        // generation (and therefore `ws-gen check`) loudly.
+        // Resolve the bridge tag through the core vocabulary; an
+        // undeclared value fails generation (and therefore
+        // `ws-gen check`) loudly.
         Some(key) => {
             let kind: ws_core::types::CompletionKind = key.parse().unwrap_or_else(|_| {
                 panic!("undeclared completion key '{key}' in argument metadata")
             });
-            format!("@complete-{}", crate::command_spec::completion_tag(kind))
+            format!("@complete-{}", kind.as_str())
         }
         None => String::new(),
     }
 }
 
-fn wrapper(desc: &CommandDescriptor, meta: &SigMeta) -> String {
-    let name = if meta.cli_name.contains(' ') {
-        format!("\"{}\"", meta.cli_name)
-    } else {
-        meta.cli_name.to_string()
-    };
-    wrapper_as(desc, meta, &format!("export def {name}"), meta.description)
+/// The generated region of `nu/ws/mod.nu`: pass-through wrappers for
+/// every visible leaf, plus one command per group — the full tree,
+/// not only handler leaves.
+///
+/// Shell-owned commands (`path`, which owns `--pick` in the shell)
+/// contribute their *noninteractive* surface here as a private
+/// helper (`ws-core-path-value`); the hand-written shell section
+/// composes the interactive override on that helper instead of
+/// duplicating flags. Nu-excluded arguments (transport-only flags)
+/// are absent from the wrappers.
+///
+/// Group commands (`child`, `worktree`) exist because Nushell has
+/// no implicit group nodes: a bare `ws child` otherwise falls
+/// through to module `main` and dies in the parser as an extra
+/// positional before any `ws` code runs. Accepted divergence: the
+/// binary's bare-group errors are clap-rendered (stderr, exit 2),
+/// while a generated group def emits this stub's own
+/// `usage: ws <group> a|b ...` message — same `usage` code and exit
+/// posture in Nushell, different text. Nushell's automatic
+/// `--help` lists the subcommands sharing its name prefix.
+pub fn mod_nu_region(tree: &TreeSpec) -> String {
+    validate_host_table(tree);
+    let mut out = format!("const WS_VERSION = \"{}\"\n", env!("CARGO_PKG_VERSION"));
+    for leaf in visible_leaves(tree) {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        let host = host_entry(leaf);
+        if host.shell_owned {
+            let head = format!("def {PLUGIN_PREFIX}{}-value", leaf.slug);
+            let comment = format!(
+                "{} (noninteractive surface; the shell composes interactive overrides on it)",
+                leaf.description
+            );
+            out.push_str(&wrapper_as(leaf, &head, &comment));
+        } else {
+            out.push_str(&wrapper(leaf));
+        }
+    }
+    for group in tree_groups(tree) {
+        out.push('\n');
+        out.push_str(&group_wrapper(tree, &group));
+    }
+    out
 }
 
-/// Signature parameters and the `--long=$var` call arguments for them.
-fn sig_params(meta: &SigMeta) -> (Vec<(String, &'static str)>, Vec<String>) {
-    let mut params: Vec<(String, &str)> = Vec::new();
+fn wrapper(leaf: &LeafSpec) -> String {
+    let name = if leaf.cli_name.contains(' ') {
+        format!("\"{}\"", leaf.cli_name)
+    } else {
+        leaf.cli_name.clone()
+    };
+    wrapper_as(
+        leaf,
+        &format!("export def {name}"),
+        &leaf.description.clone(),
+    )
+}
+
+/// Signature parameters and the `--long=$var` call arguments for
+/// them. Nu-excluded arguments never appear: the plugin surface is
+/// a subset of the CLI surface.
+fn sig_params(leaf: &LeafSpec) -> (Vec<(String, String)>, Vec<String>) {
+    let mut params: Vec<(String, String)> = Vec::new();
     let mut call_args: Vec<String> = Vec::new();
-    for p in meta.positionals {
+    for p in leaf.positionals.iter().filter(|p| !p.nu_excluded) {
         let ty = shape_type(p.shape);
-        let comp = completion_suffix(p.completion);
-        let head = if p.required {
-            format!("{}: {ty}{comp}", p.name)
+        let comp = completion_suffix(p.completion.as_deref());
+        let head = if p.is_rest {
+            format!("...{}: {ty}{comp}", p.id)
         } else {
-            format!("{}?: {ty}{comp}", p.name)
+            let full = if p.is_list {
+                format!("list<{ty}>")
+            } else {
+                ty.to_string()
+            };
+            if p.sig_required {
+                format!("{}: {full}{comp}", p.id)
+            } else {
+                format!("{}?: {full}{comp}", p.id)
+            }
         };
-        params.push((head, p.description));
-        call_args.push(format!("${}", p.name));
+        params.push((head, p.description.clone()));
+        if p.is_rest {
+            call_args.push(format!("...${}", p.id));
+        } else {
+            call_args.push(format!("${}", p.id));
+        }
     }
-    for f in meta.flags {
-        let var = f.long.replace('-', "_");
-        let short = match f.short {
+    for f in leaf.flags.iter().filter(|f| !f.nu_excluded) {
+        let var = f.nu_name.replace('-', "_");
+        let short = match f.cli_short {
             Some(c) => format!(" (-{c})"),
             None => String::new(),
         };
-        let comp = completion_suffix(f.completion);
-        let head = if f.takes_value {
-            format!("--{}{short}: {}{comp}", f.long, shape_type(f.shape))
+        let comp = completion_suffix(f.completion.as_deref());
+        let head = if matches!(f.action, IrAction::Set | IrAction::Append | IrAction::Count) {
+            let ty = shape_type(f.shape);
+            let full = if f.is_list {
+                format!("list<{ty}>")
+            } else {
+                ty.to_string()
+            };
+            format!("--{}{short}: {full}{comp}", f.nu_name)
         } else {
-            format!("--{}{short}", f.long)
+            format!("--{}{short}", f.nu_name)
         };
-        params.push((head, f.description));
-        call_args.push(format!("--{}=${var}", f.long));
+        params.push((head, f.description.clone()));
+        call_args.push(format!("--{}=${var}", f.nu_name));
     }
     (params, call_args)
 }
 
-/// One `export def` block: comment, aligned parameters (or `[]`), and a
-/// single-expression body.
+/// One `export def` block: comment, aligned parameters (or `[]`),
+/// and a single-expression body.
 fn render_def(
     head: &str,
     comment: &str,
-    params: &[(String, &'static str)],
+    params: &[(String, String)],
     nu_return: &str,
     call: &str,
 ) -> String {
@@ -175,31 +355,15 @@ fn render_def(
     out
 }
 
-fn wrapper_as(desc: &CommandDescriptor, meta: &SigMeta, head: &str, comment: &str) -> String {
-    let (params, call_args) = sig_params(meta);
-    let target = plugin_name(desc);
+fn wrapper_as(leaf: &LeafSpec, head: &str, comment: &str) -> String {
+    let (params, call_args) = sig_params(leaf);
+    let target = plugin_name(leaf);
     let call = if call_args.is_empty() {
         target
     } else {
         format!("{} {}", target, call_args.join(" "))
     };
-    render_def(head, comment, &params, desc.nu_return, &call)
-}
-
-/// Immediate child segments under a tree prefix, in first-appearance
-/// order. Unlike `tree_children` (direct leaves only), this also sees
-/// subgroups, so a group containing only subgroups still renders.
-fn child_segments(prefix: &[&str]) -> Vec<&'static str> {
-    let mut segments: Vec<&'static str> = Vec::new();
-    for node in COMMAND_TREE.iter().filter(|n| !n.hidden) {
-        if node.path.len() > prefix.len() && &node.path[..prefix.len()] == prefix {
-            let segment = node.path[prefix.len()];
-            if !segments.contains(&segment) {
-                segments.push(segment);
-            }
-        }
-    }
-    segments
+    render_def(head, comment, &params, host_entry(leaf).nu_return, &call)
 }
 
 /// Group command for one tree prefix: bare invocation emits the
@@ -209,21 +373,22 @@ fn child_segments(prefix: &[&str]) -> Vec<&'static str> {
 /// subcommands sharing the prefix. The description follows the
 /// shared leaf description when every child is the same spec,
 /// else the child list.
-fn group_wrapper(prefix: &[&str]) -> String {
-    let children = tree_children(prefix);
+fn group_wrapper(tree: &TreeSpec, prefix: &[String]) -> String {
+    let prefix_refs: Vec<&str> = prefix.iter().map(String::as_str).collect();
+    let children = direct_children(tree, &prefix_refs);
     let display = prefix.join(" ");
-    let segments = child_segments(prefix);
+    let segments = child_segments(tree, &prefix_refs);
     let shared = !children.is_empty()
         && children
             .iter()
-            .all(|c| c.spec.slug == children[0].spec.slug);
+            .all(|c| c.description == children[0].description);
     let comment = if shared {
-        children[0].spec.description.to_string()
+        children[0].description.clone()
     } else if children.is_empty() {
         let names: Vec<String> = segments.iter().map(|s| format!("{display} {s}")).collect();
         format!("`ws {display}` subcommands: {}.", names.join(", "))
     } else {
-        let names: Vec<String> = children.iter().map(|c| c.display_name()).collect();
+        let names: Vec<String> = children.iter().map(|c| c.cli_name.clone()).collect();
         format!("`ws {display}` subcommands: {}.", names.join(", "))
     };
     let msg = format!("usage: ws {display} {} ...", segments.join("|"));
@@ -239,253 +404,6 @@ fn group_wrapper(prefix: &[&str]) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// Clap CLI tree (`crates/ws-commands/src/cli_tree.gen.rs`)
-//
-// The standalone binary's `clap::Parser`/`Subcommand` enum tree,
-// generated from the CLI-enabled leaves of `COMMAND_TREE` (the same
-// inventory the Nushell surface derives from) and byte-pinned by
-// `ws-gen check` like the completion scripts. Leaf payloads are the
-// shared `crate::args::*Args` structs (which co-derive `clap::Args`
-// under the `cli` feature). The file is included only
-// under the `cli` feature (`crate::cli_parse`), so `ws-gen` builds
-// this crate without clap and regeneration never depends on
-// compiling the generated output.
-
-const CLI_TREE_HEADER: &str = "// Generated by ws-gen from the ws command registry. Do not edit by hand;\n// regenerate with `just gen` (cargo run -p ws-gen -- write).\n";
-
-/// One trie node over `COMMAND_TREE` path segments. `leaf` is set
-/// exactly at terminal (command) nodes; internal nodes are groups.
-struct CliTrie {
-    segment: Option<&'static str>,
-    leaf: Option<&'static CommandNode>,
-    children: Vec<CliTrie>,
-}
-
-impl CliTrie {
-    fn new(segment: Option<&'static str>) -> CliTrie {
-        CliTrie {
-            segment,
-            leaf: None,
-            children: Vec::new(),
-        }
-    }
-
-    fn child_mut(&mut self, segment: &'static str) -> &mut CliTrie {
-        if let Some(pos) = self
-            .children
-            .iter()
-            .position(|c| c.segment == Some(segment))
-        {
-            &mut self.children[pos]
-        } else {
-            self.children.push(CliTrie::new(Some(segment)));
-            self.children.last_mut().expect("just pushed")
-        }
-    }
-}
-
-fn cli_trie_insert(root: &mut CliTrie, node: &'static CommandNode) {
-    let mut cur = root;
-    for segment in node.path {
-        if let Some(leaf) = cur.leaf {
-            panic!(
-                "cli tree leaf {} is a prefix of {}",
-                leaf.display_name(),
-                node.display_name()
-            );
-        }
-        cur = cur.child_mut(segment);
-    }
-    if cur.leaf.is_some() {
-        panic!("duplicate cli tree path {}", node.display_name());
-    }
-    if !cur.children.is_empty() {
-        panic!(
-            "cli tree leaf {} is a prefix of an existing leaf",
-            node.display_name()
-        );
-    }
-    cur.leaf = Some(node);
-}
-
-/// PascalCase ident for one path segment (`child-add` segments arrive
-/// already split, so this is `add` -> `Add`, `rm` -> `Rm`).
-fn cli_pascal_case(segment: &str) -> String {
-    let mut out = String::new();
-    for part in segment.split(|c: char| !c.is_ascii_alphanumeric()) {
-        let mut chars = part.chars();
-        let Some(first) = chars.next() else {
-            continue;
-        };
-        out.extend(first.to_uppercase());
-        out.push_str(chars.as_str());
-    }
-    let valid = !out.is_empty()
-        && out != "Self"
-        && out
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-        && out.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-    if !valid {
-        panic!("path segment {segment:?} has no valid PascalCase ident");
-    }
-    out
-}
-
-/// Group `about` strings for the clap tree, by full group path. A new
-/// group must be added here — generation failing loudly is the drift
-/// alarm, mirroring the `no descriptor` panics elsewhere.
-fn cli_group_about(path: &[&str]) -> String {
-    match path {
-        ["child"] => "Manage child workspaces".to_string(),
-        ["worktree"] => "Manage git worktrees".to_string(),
-        _ => panic!("no clap group about for {}", path.join(" ")),
-    }
-}
-
-/// Payload type path for a shared leaf, resolved from the
-/// descriptor's `args_type` (`stringify!($ty)` spelling): whitespace
-/// is stripped, `$crate` becomes `crate`, and every segment must be a
-/// plain ident.
-fn cli_payload_path(node: &CommandNode) -> String {
-    let desc = DESCRIPTORS
-        .iter()
-        .find(|d| d.path == node.path)
-        .unwrap_or_else(|| panic!("no descriptor for {}", node.display_name()));
-    let compact: String = desc
-        .args_type
-        .chars()
-        .filter(|c| !c.is_whitespace())
-        .collect();
-    let mut parts: Vec<String> = Vec::new();
-    for segment in compact.split("::") {
-        let segment = if segment == "$crate" {
-            "crate"
-        } else {
-            segment
-        };
-        let valid = segment
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-            && segment
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '_');
-        if !valid {
-            panic!(
-                "bad args_type {:?} for {}",
-                desc.args_type,
-                node.display_name()
-            );
-        }
-        parts.push(segment.to_string());
-    }
-    parts.join("::")
-}
-
-/// Generator state: every emitted enum name, for collision checks.
-struct CliGen {
-    enum_names: Vec<String>,
-}
-
-impl CliGen {
-    fn claim_enum(&mut self, name: String) -> String {
-        if self.enum_names.contains(&name) {
-            panic!("duplicate clap enum name {name}");
-        }
-        self.enum_names.push(name.clone());
-        name
-    }
-}
-
-/// Emit one `Subcommand` enum for `trie`'s children plus, after it,
-/// the enums of any group children (pre-order, first-seen order).
-fn cli_emit_enum(gen: &mut CliGen, trie: &CliTrie, enum_name: &str, path: &[&str]) -> Vec<String> {
-    let mut variants: Vec<String> = Vec::new();
-    let mut seen: Vec<String> = Vec::new();
-    let mut group_blocks: Vec<String> = Vec::new();
-    for child in &trie.children {
-        let segment = child.segment.expect("non-root trie node");
-        let variant = cli_pascal_case(segment);
-        if seen.contains(&variant) {
-            panic!("duplicate clap variant {variant} in {enum_name} (segment {segment:?})");
-        }
-        seen.push(variant.clone());
-        let mut child_path: Vec<&str> = path.to_vec();
-        child_path.push(segment);
-        if let Some(node) = child.leaf {
-            let mut attrs = vec![
-                format!("name = {segment:?}"),
-                format!("about = {:?}", node.spec.description),
-            ];
-            if let Some(note) = node.spec.note {
-                attrs.push(format!("after_long_help = {note:?}"));
-            }
-            if node.spec.hidden {
-                attrs.push("hide = true".to_string());
-            }
-            let payload = cli_payload_path(node);
-            variants.push(format!(
-                "    #[command({})]\n    {variant}({payload}),\n",
-                attrs.join(", ")
-            ));
-        } else {
-            let group_enum = gen.claim_enum(format!(
-                "{}Cmd",
-                child_path
-                    .iter()
-                    .map(|s| cli_pascal_case(s))
-                    .collect::<Vec<_>>()
-                    .join("")
-            ));
-            variants.push(format!(
-                "    #[command(name = {segment:?}, about = {:?})]\n    \
-                 {variant} {{\n        #[command(subcommand)]\n        \
-                 cmd: {group_enum},\n    }},\n",
-                cli_group_about(&child_path)
-            ));
-            group_blocks.extend(cli_emit_enum(gen, child, &group_enum, &child_path));
-        }
-    }
-    let block = format!(
-        "#[derive(clap::Subcommand)]\npub enum {enum_name} {{\n{}}}\n",
-        variants.concat()
-    );
-    let mut blocks = vec![block];
-    blocks.extend(group_blocks);
-    blocks
-}
-
-/// The generated `cli_tree.gen.rs` source: the `Parser` root with its
-/// global `--json`, the `Cmd` enum, and one enum per group.
-pub fn cli_tree_source() -> String {
-    let mut root = CliTrie::new(None);
-    for node in COMMAND_TREE.iter().filter(|n| n.spec.cli) {
-        cli_trie_insert(&mut root, node);
-    }
-    let mut gen = CliGen {
-        enum_names: vec!["Cli".to_string(), "Cmd".to_string()],
-    };
-    let blocks = cli_emit_enum(&mut gen, &root, "Cmd", &[]);
-    let mut out = String::from(CLI_TREE_HEADER);
-    out.push_str(
-        "#[derive(clap::Parser)]\n\
-         #[command(name = \"ws\", version, arg_required_else_help = true, term_width = 100)]\n\
-         pub struct Cli {\n    \
-         #[arg(long, global = true, help = \"Emit one JSON value on stdout\")]\n    \
-         pub json: bool,\n    \
-         #[command(subcommand)]\n    \
-         pub cmd: Cmd,\n}\n",
-    );
-    for block in &blocks {
-        out.push('\n');
-        out.push_str(block);
-    }
-    out
-}
-
-// ---------------------------------------------------------------------------
 // Shell completion scripts (bash / zsh / fish)
 //
 // Whole-file generated artifacts, projected from the same descriptors
@@ -497,16 +415,17 @@ pub fn cli_tree_source() -> String {
 // the `@complete-*` wrapper annotations above.
 
 struct CompletionFlag {
-    long: &'static str,
+    /// `None` for short-only flags (no long spelling exists).
+    long: Option<String>,
     short: Option<char>,
     takes_value: bool,
-    completion: Option<&'static str>,
+    completion: Option<String>,
     is_path: bool,
-    description: &'static str,
+    description: String,
 }
 
 struct CompletionPositional {
-    completion: Option<&'static str>,
+    completion: Option<String>,
 }
 
 struct CompletionLeaf {
@@ -515,64 +434,60 @@ struct CompletionLeaf {
     positionals: Vec<CompletionPositional>,
 }
 
-fn completion_kind_tag(key: Option<&'static str>) -> Option<&'static str> {
+fn completion_kind_tag(key: Option<&str>) -> Option<String> {
     key.map(|k| {
         let kind: ws_core::types::CompletionKind = k
             .parse()
             .unwrap_or_else(|_| panic!("undeclared completion key '{k}' in argument metadata"));
-        crate::command_spec::completion_tag(kind)
+        kind.as_str().to_string()
     })
 }
 
-/// Visible leaves with completion-relevant metadata merged from both
-/// spec fragments: flag identity from the CLI spec (`CmdFlag`, incl.
-/// `nu = false` transport flags the CLI parser accepts), completion
-/// keys and path shape from signature metadata.
-fn completion_leaves() -> Vec<CompletionLeaf> {
+/// Visible leaves with completion metadata from the inspected tree:
+/// every flag the CLI parser accepts (including Nu-excluded
+/// transport flags such as `path --pick`), then the global `--json`
+/// appended per leaf (accepted everywhere, `path` included,
+/// exactly as the binary behaves).
+fn completion_leaves(tree: &TreeSpec) -> Vec<CompletionLeaf> {
     let mut leaves = Vec::new();
-    for node in COMMAND_TREE.iter().filter(|n| !n.hidden) {
-        let meta: &SigMeta = DESCRIPTORS
-            .iter()
-            .find(|d| d.path == node.path)
-            .unwrap_or_else(|| panic!("no descriptor for {}", node.display_name()))
-            .sigmeta
-            .expect("registered commands carry sigmeta");
-        let mut flags: Vec<CompletionFlag> = node
-            .spec
+    for leaf in visible_leaves(tree) {
+        let mut flags: Vec<CompletionFlag> = leaf
             .flags
             .iter()
-            .map(|f| {
-                let sig = meta.flags.iter().find(|s| s.long == f.long);
-                CompletionFlag {
-                    long: f.long,
-                    short: f.short,
-                    takes_value: f.takes_value,
-                    completion: sig.and_then(|s| completion_kind_tag(s.completion)),
-                    is_path: sig.is_some_and(|s| s.shape == SigShape::Path),
-                    description: f.description,
-                }
+            .filter(|f| !f.is_global && !f.hidden)
+            .map(|f| CompletionFlag {
+                long: f.cli_long.clone(),
+                short: f.cli_short,
+                takes_value: matches!(f.action, IrAction::Set | IrAction::Append),
+                completion: completion_kind_tag(f.completion.as_deref()),
+                is_path: f.shape == IrShape::Path,
+                description: f.description.clone(),
             })
             .collect();
-        // `--json` is a global root flag on the CLI, so every leaf
-        // offers it — `path` included (accepted and ignored there,
-        // exactly as the binary behaves).
+        let json_desc = leaf
+            .flags
+            .iter()
+            .find(|f| f.is_global && f.id == "json")
+            .map(|f| f.description.clone())
+            .unwrap_or_else(|| "Emit one JSON value on stdout".to_string());
         flags.push(CompletionFlag {
-            long: "json",
+            long: Some("json".to_string()),
             short: None,
             takes_value: false,
             completion: None,
             is_path: false,
-            description: "Emit one JSON value on stdout",
+            description: json_desc,
         });
-        let positionals = meta
+        let positionals = leaf
             .positionals
             .iter()
+            .filter(|p| !p.nu_excluded && !p.hidden)
             .map(|p| CompletionPositional {
-                completion: completion_kind_tag(p.completion),
+                completion: completion_kind_tag(p.completion.as_deref()),
             })
             .collect();
         leaves.push(CompletionLeaf {
-            path: node.display_name(),
+            path: leaf.cli_name.clone(),
             flags,
             positionals,
         });
@@ -580,25 +495,61 @@ fn completion_leaves() -> Vec<CompletionLeaf> {
     leaves
 }
 
-/// `(parent path, segment, child path)` edges of the visible tree, in
-/// display order — the subcommand transitions every script encodes.
-fn completion_edges() -> Vec<(String, String, String)> {
-    let mut prefixes: Vec<Vec<&'static str>> = vec![Vec::new()];
-    prefixes.extend(tree_groups());
+/// Group prefixes of the visible completion tree, in
+/// first-appearance order.
+fn completion_groups(leaves: &[CompletionLeaf]) -> Vec<Vec<String>> {
+    let leaf_paths: Vec<Vec<String>> = leaves
+        .iter()
+        .map(|l| l.path.split(' ').map(str::to_string).collect())
+        .collect();
+    let mut groups: Vec<Vec<String>> = Vec::new();
+    for path in &leaf_paths {
+        for len in 1..path.len() {
+            let prefix = path[..len].to_vec();
+            if !leaf_paths.contains(&prefix) && !groups.contains(&prefix) {
+                groups.push(prefix);
+            }
+        }
+    }
+    groups
+}
+
+/// Immediate child segments under a completion-tree prefix.
+fn leaf_child_segments(leaves: &[CompletionLeaf], prefix: &[&str]) -> Vec<String> {
+    let mut segments: Vec<String> = Vec::new();
+    for leaf in leaves {
+        let path: Vec<&str> = leaf.path.split(' ').collect();
+        if path.len() > prefix.len() && &path[..prefix.len()] == prefix {
+            let segment = path[prefix.len()].to_string();
+            if !segments.contains(&segment) {
+                segments.push(segment);
+            }
+        }
+    }
+    segments
+}
+
+/// `(parent path, segment, child path)` edges of the visible tree,
+/// in display order — the subcommand transitions every script
+/// encodes.
+fn completion_edges(leaves: &[CompletionLeaf]) -> Vec<(String, String, String)> {
+    let mut prefixes: Vec<Vec<String>> = vec![Vec::new()];
+    prefixes.extend(completion_groups(leaves));
     let mut edges = Vec::new();
     for prefix in &prefixes {
-        for seg in child_segments(prefix) {
+        let refs: Vec<&str> = prefix.iter().map(String::as_str).collect();
+        for seg in leaf_child_segments(leaves, &refs) {
             let mut child = prefix.clone();
-            child.push(seg);
-            edges.push((prefix.join(" "), seg.to_string(), child.join(" ")));
+            child.push(seg.clone());
+            edges.push((prefix.join(" "), seg, child.join(" ")));
         }
     }
     edges
 }
 
-fn completion_prefixes() -> Vec<String> {
+fn completion_prefixes(leaves: &[CompletionLeaf]) -> Vec<String> {
     let mut prefixes = vec![String::new()];
-    prefixes.extend(tree_groups().iter().map(|g| g.join(" ")));
+    prefixes.extend(completion_groups(leaves).iter().map(|g| g.join(" ")));
     prefixes
 }
 
@@ -607,9 +558,9 @@ const COMPLETION_HEADER: &str = "# Generated by ws-gen from the ws command regis
 /// Shared scan prelude for bash/zsh: walk prior words down the tree,
 /// skipping flag values, ending with `cmd` (matched path) and `pos`
 /// (positionals already consumed at the leaf).
-fn scan_transition_cases() -> String {
+fn scan_transition_cases(leaves: &[CompletionLeaf]) -> String {
     let mut out = String::new();
-    for (parent, seg, child) in completion_edges() {
+    for (parent, seg, child) in completion_edges(leaves) {
         out.push_str(&format!(
             "            \"{parent}:{seg}\") cmd=\"{child}\"; consumed=1 ;;\n"
         ));
@@ -622,10 +573,12 @@ fn scan_skip_cases(leaves: &[CompletionLeaf]) -> String {
     for leaf in leaves {
         for flag in &leaf.flags {
             if flag.takes_value {
-                out.push_str(&format!(
-                    "            \"{}:--{}\") skip_next=1 ;;\n",
-                    leaf.path, flag.long
-                ));
+                if let Some(long) = &flag.long {
+                    out.push_str(&format!(
+                        "            \"{}:--{long}\") skip_next=1 ;;\n",
+                        leaf.path
+                    ));
+                }
                 if let Some(s) = flag.short {
                     out.push_str(&format!(
                         "            \"{}:-{s}\") skip_next=1 ;;\n",
@@ -639,8 +592,9 @@ fn scan_skip_cases(leaves: &[CompletionLeaf]) -> String {
 }
 
 /// The bash completion script (`completions/ws.bash`).
-pub fn bash_completions() -> String {
-    let leaves = completion_leaves();
+pub fn bash_completions(tree: &TreeSpec) -> String {
+    validate_host_table(tree);
+    let leaves = completion_leaves(tree);
     let mut out = String::from(COMPLETION_HEADER);
     out.push_str(
         r#"
@@ -693,7 +647,7 @@ _ws() {
         case "$cmd:$w" in
 "#,
     );
-    out.push_str(&scan_transition_cases());
+    out.push_str(&scan_transition_cases(&leaves));
     out.push_str(
         r#"        esac
         if [[ $consumed == 0 ]]; then
@@ -711,10 +665,10 @@ _ws() {
     for leaf in &leaves {
         for flag in &leaf.flags {
             if flag.takes_value {
-                if let Some(kind) = flag.completion {
+                if let (Some(kind), Some(long)) = (&flag.completion, &flag.long) {
                     out.push_str(&format!(
-                        "        \"{}:--{}=\"*) _ws_complete_dynamic {kind} \"${{cur#*=}}\"; return ;;\n",
-                        leaf.path, flag.long
+                        "        \"{}:--{long}=\"*) _ws_complete_dynamic {kind} \"${{cur#*=}}\"; return ;;\n",
+                        leaf.path
                     ));
                 }
             }
@@ -733,19 +687,19 @@ _ws() {
             if !flag.takes_value {
                 continue;
             }
-            let body = match flag.completion {
+            let body = match &flag.completion {
                 Some(kind) => format!("_ws_complete_dynamic {kind} \"$cur\"; return"),
                 None if flag.is_path => "_ws_reply_file \"$cur\"; return".to_string(),
                 None => "return".to_string(),
             };
-            let shorts = match flag.short {
-                Some(s) => format!("|\"{}:-{s}\"", leaf.path),
-                None => String::new(),
-            };
-            out.push_str(&format!(
-                "        \"{}:--{}\"{} ) {body} ;;\n",
-                leaf.path, flag.long, shorts
-            ));
+            let mut patterns: Vec<String> = Vec::new();
+            if let Some(long) = &flag.long {
+                patterns.push(format!("\"{}:--{long}\"", leaf.path));
+            }
+            if let Some(s) = flag.short {
+                patterns.push(format!("\"{}:-{s}\"", leaf.path));
+            }
+            out.push_str(&format!("        {} ) {body} ;;\n", patterns.join("|")));
         }
     }
     out.push_str("    esac\n");
@@ -754,7 +708,7 @@ _ws() {
     out.push_str(
         "            \"\") _ws_reply_words \"-h\" \"--help\" \"-V\" \"--version\" \"--json\" ;;\n",
     );
-    for prefix in completion_prefixes().iter().skip(1) {
+    for prefix in completion_prefixes(&leaves).iter().skip(1) {
         out.push_str(&format!(
             "            \"{prefix}\") _ws_reply_words \"-h\" \"--help\" \"--json\" ;;\n"
         ));
@@ -766,7 +720,9 @@ _ws() {
             // completes to `--group `, and the value completes via
             // the previous-word case (an inserted '=' would gain a
             // stray space and confuse '=' wordbreak handling).
-            words.push(format!("\"--{}\"", flag.long));
+            if let Some(long) = &flag.long {
+                words.push(format!("\"--{long}\""));
+            }
             if let Some(s) = flag.short {
                 words.push(format!("\"-{s}\""));
             }
@@ -780,7 +736,7 @@ _ws() {
     out.push_str("        esac\n        return\n    fi\n");
     // Subcommand and positional candidates.
     out.push_str("    case \"$cmd\" in\n");
-    let mut root_words: Vec<String> = child_segments(&[])
+    let mut root_words: Vec<String> = leaf_child_segments(&leaves, &[])
         .iter()
         .map(|s| format!("\"{s}\""))
         .collect();
@@ -789,8 +745,8 @@ _ws() {
         "        \"\") if [[ $pos == 0 ]]; then _ws_reply_words {}; fi ;;\n",
         root_words.join(" ")
     ));
-    for prefix in completion_prefixes().iter().skip(1) {
-        let segments = child_segments(&prefix.split(' ').collect::<Vec<_>>());
+    for prefix in completion_prefixes(&leaves).iter().skip(1) {
+        let segments = leaf_child_segments(&leaves, &prefix.split(' ').collect::<Vec<_>>());
         let words: Vec<String> = segments.iter().map(|s| format!("\"{s}\"")).collect();
         out.push_str(&format!(
             "        \"{prefix}\") if [[ $pos == 0 ]]; then _ws_reply_words {}; fi ;;\n",
@@ -805,7 +761,7 @@ _ws() {
         }
         out.push('\n');
         for (idx, pos) in leaf.positionals.iter().enumerate() {
-            let body = match pos.completion {
+            let body = match &pos.completion {
                 Some(kind) => format!("_ws_complete_dynamic {kind} \"$cur\""),
                 None => "_ws_reply_file \"$cur\"".to_string(),
             };
@@ -828,8 +784,9 @@ fn fish_single_quote(s: &str) -> String {
 }
 
 /// The zsh completion script (`completions/_ws`).
-pub fn zsh_completions() -> String {
-    let leaves = completion_leaves();
+pub fn zsh_completions(tree: &TreeSpec) -> String {
+    validate_host_table(tree);
+    let leaves = completion_leaves(tree);
     let mut out = String::from("#compdef ws\n");
     out.push_str(COMPLETION_HEADER);
     out.push_str(
@@ -874,7 +831,7 @@ _ws() {
         case "$cmd:$w" in
 "#,
     );
-    out.push_str(&scan_transition_cases());
+    out.push_str(&scan_transition_cases(&leaves));
     out.push_str(
         r#"        esac
         if (( ! consumed )); then
@@ -888,10 +845,10 @@ _ws() {
     for leaf in &leaves {
         for flag in &leaf.flags {
             if flag.takes_value {
-                if let Some(kind) = flag.completion {
+                if let (Some(kind), Some(long)) = (&flag.completion, &flag.long) {
                     out.push_str(&format!(
-                        "        \"{}:--{}=\"*) _ws_dynamic_eq --{} {kind}; return ;;\n",
-                        leaf.path, flag.long, flag.long
+                        "        \"{}:--{long}=\"*) _ws_dynamic_eq --{long} {kind}; return ;;\n",
+                        leaf.path
                     ));
                 }
             }
@@ -905,26 +862,26 @@ _ws() {
             if !flag.takes_value {
                 continue;
             }
-            let body = match flag.completion {
+            let body = match &flag.completion {
                 Some(kind) => format!("_ws_dynamic {kind}"),
                 None if flag.is_path => "_path_files".to_string(),
                 None => "return 1".to_string(),
             };
-            let shorts = match flag.short {
-                Some(s) => format!("|\"{}:-{s}\"", leaf.path),
-                None => String::new(),
-            };
-            out.push_str(&format!(
-                "        \"{}:--{}\"{} ) {body} ;;\n",
-                leaf.path, flag.long, shorts
-            ));
+            let mut patterns: Vec<String> = Vec::new();
+            if let Some(long) = &flag.long {
+                patterns.push(format!("\"{}:--{long}\"", leaf.path));
+            }
+            if let Some(s) = flag.short {
+                patterns.push(format!("\"{}:-{s}\"", leaf.path));
+            }
+            out.push_str(&format!("        {} ) {body} ;;\n", patterns.join("|")));
         }
     }
     out.push_str("    esac\n");
     // Flag-name candidates via _values (zsh filters by prefix itself).
     out.push_str("    if [[ $curword == -* ]]; then\n        case \"$cmd\" in\n");
     out.push_str("            \"\") _values 'flag' '-h' '--help[Show help]' '-V' '--version[Print version]' '--json[Emit one JSON value on stdout]' ;;\n");
-    for prefix in completion_prefixes().iter().skip(1) {
+    for prefix in completion_prefixes(&leaves).iter().skip(1) {
         out.push_str(&format!(
             "            \"{prefix}\") _values 'flag' '-h' '--help[Show help]' '--json[Emit one JSON value on stdout]' ;;\n"
         ));
@@ -933,12 +890,14 @@ _ws() {
         let mut words = vec!["'-h'".to_string(), "'--help[Show help]'".to_string()];
         for flag in &leaf.flags {
             let desc = flag.description.replace('\'', "");
-            let entry = if flag.takes_value {
-                format!("--{}=[{desc}]", flag.long)
-            } else {
-                format!("--{}[{desc}]", flag.long)
-            };
-            words.push(zsh_single_quote(&entry));
+            if let Some(long) = &flag.long {
+                let entry = if flag.takes_value {
+                    format!("--{long}=[{desc}]")
+                } else {
+                    format!("--{long}[{desc}]")
+                };
+                words.push(zsh_single_quote(&entry));
+            }
             if let Some(s) = flag.short {
                 words.push(format!("'-{s}'"));
             }
@@ -952,7 +911,7 @@ _ws() {
     out.push_str("        esac\n        return\n    fi\n");
     // Subcommand and positional candidates.
     out.push_str("    case \"$cmd\" in\n");
-    let mut root_words: Vec<String> = child_segments(&[])
+    let mut root_words: Vec<String> = leaf_child_segments(&leaves, &[])
         .iter()
         .map(|s| zsh_single_quote(s))
         .collect();
@@ -961,8 +920,8 @@ _ws() {
         "        \"\") (( pos == 0 )) && _values 'command' {} ;;\n",
         root_words.join(" ")
     ));
-    for prefix in completion_prefixes().iter().skip(1) {
-        let segments = child_segments(&prefix.split(' ').collect::<Vec<_>>());
+    for prefix in completion_prefixes(&leaves).iter().skip(1) {
+        let segments = leaf_child_segments(&leaves, &prefix.split(' ').collect::<Vec<_>>());
         let words: Vec<String> = segments.iter().map(|s| zsh_single_quote(s)).collect();
         out.push_str(&format!(
             "        \"{prefix}\") (( pos == 0 )) && _values 'command' {} ;;\n",
@@ -977,7 +936,7 @@ _ws() {
         }
         out.push('\n');
         for (idx, pos) in leaf.positionals.iter().enumerate() {
-            let body = match pos.completion {
+            let body = match &pos.completion {
                 Some(kind) => format!("_ws_dynamic {kind}"),
                 None => "_path_files".to_string(),
             };
@@ -990,8 +949,9 @@ _ws() {
 }
 
 /// The fish completion script (`completions/ws.fish`).
-pub fn fish_completions() -> String {
-    let leaves = completion_leaves();
+pub fn fish_completions(tree: &TreeSpec) -> String {
+    validate_host_table(tree);
+    let leaves = completion_leaves(tree);
     let mut out = String::from(COMPLETION_HEADER);
     // Path conditions must match the command-path prefix of the
     // tokenized line, not mere token presence anywhere on it
@@ -1096,14 +1056,17 @@ end
         "complete -c ws -n '__fish_use_subcommand' -s V -l version -d 'Print version' -f\n",
     );
     // Subcommand candidates per tree prefix.
-    let mut root_words: Vec<String> = child_segments(&[]).iter().map(|s| s.to_string()).collect();
+    let mut root_words: Vec<String> = leaf_child_segments(&leaves, &[])
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
     root_words.push("help".to_string());
     out.push_str(&format!(
         "complete -c ws -n '__fish_use_subcommand' -a {} -f\n",
         fish_single_quote(&root_words.join(" "))
     ));
-    for prefix in completion_prefixes().iter().skip(1) {
-        let segments = child_segments(&prefix.split(' ').collect::<Vec<_>>());
+    for prefix in completion_prefixes(&leaves).iter().skip(1) {
+        let segments = leaf_child_segments(&leaves, &prefix.split(' ').collect::<Vec<_>>());
         let words: Vec<String> = segments.iter().map(|s| s.to_string()).collect();
         out.push_str(&format!(
             "complete -c ws -n {} -a {} -f\n",
@@ -1116,7 +1079,7 @@ end
         let tokens: Vec<&str> = leaf.path.split(' ').collect();
         let cond = fish_single_quote(&format!("_ws_at_path {}", tokens.join(" ")));
         if let Some(first) = leaf.positionals.first() {
-            if let Some(kind) = first.completion {
+            if let Some(kind) = &first.completion {
                 // Only at the first positional slot: `_ws_first_positional`
                 // verifies the exact leading path, then counts complete
                 // non-flag tokens after it (skipping takes-value flag
@@ -1126,7 +1089,10 @@ end
                     .iter()
                     .filter(|f| f.takes_value)
                     .flat_map(|f| {
-                        let mut v = vec![format!("--{}", f.long)];
+                        let mut v: Vec<String> = Vec::new();
+                        if let Some(long) = &f.long {
+                            v.push(format!("--{long}"));
+                        }
                         if let Some(s) = f.short {
                             v.push(format!("-{s}"));
                         }
@@ -1158,19 +1124,22 @@ end
             out.push_str(&format!("complete -c ws -n {cond} -f\n"));
         }
         for flag in &leaf.flags {
-            if flag.long == "json" {
+            if flag.long.as_deref() == Some("json") {
                 continue;
             }
-            let mut line = format!("complete -c ws -n {cond} -l {}", flag.long);
+            let mut line = format!("complete -c ws -n {cond}");
+            if let Some(long) = &flag.long {
+                line.push_str(&format!(" -l {long}"));
+            }
             if let Some(s) = flag.short {
                 line.push_str(&format!(" -s {s}"));
             }
             if !flag.description.is_empty() {
-                line.push_str(&format!(" -d {}", fish_single_quote(flag.description)));
+                line.push_str(&format!(" -d {}", fish_single_quote(&flag.description)));
             }
             if flag.takes_value {
                 line.push_str(" -r");
-                match flag.completion {
+                match &flag.completion {
                     Some(kind) => {
                         line.push_str(&format!(
                             " -f -a {}",
@@ -1193,6 +1162,10 @@ end
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_tree() -> TreeSpec {
+        crate::tree_spec()
+    }
 
     /// Splice `region` between the markers exactly as `ws-gen
     /// write` does; the checked-in file must already equal the
@@ -1220,11 +1193,12 @@ mod tests {
 
     #[test]
     fn generated_mod_nu_region_matches() {
+        let tree = test_tree();
         assert_region_fresh(
             "nu/ws/mod.nu",
             "# GENERATED-BEGIN",
             "# GENERATED-END",
-            &mod_nu_region(),
+            &mod_nu_region(&tree),
         );
     }
 
@@ -1233,7 +1207,8 @@ mod tests {
     /// Nushell instead of falling through to `main`).
     #[test]
     fn generated_region_covers_groups() {
-        let region = mod_nu_region();
+        let tree = test_tree();
+        let region = mod_nu_region(&tree);
         for needle in [
             "export def child [] {",
             "usage: ws child add|rm ...",
@@ -1252,24 +1227,21 @@ mod tests {
     }
 
     #[test]
-    fn generated_cli_tree_matches() {
-        assert_file_fresh("crates/ws-commands/src/cli_tree.gen.rs", &cli_tree_source());
-    }
-
-    #[test]
     fn generated_completion_scripts_match() {
-        assert_file_fresh("completions/ws.bash", &bash_completions());
-        assert_file_fresh("completions/_ws", &zsh_completions());
-        assert_file_fresh("completions/ws.fish", &fish_completions());
+        let tree = test_tree();
+        assert_file_fresh("completions/ws.bash", &bash_completions(&tree));
+        assert_file_fresh("completions/_ws", &zsh_completions(&tree));
+        assert_file_fresh("completions/ws.fish", &fish_completions(&tree));
     }
 
     #[test]
     fn completions_cover_dynamic_kinds() {
+        let tree = test_tree();
         // Bash/zsh route kinds through a helper variable; fish
         // inlines the call. Assert each script's own spelling.
-        let bash = bash_completions();
-        let zsh = zsh_completions();
-        let fish = fish_completions();
+        let bash = bash_completions(&tree);
+        let zsh = zsh_completions(&tree);
+        let fish = fish_completions(&tree);
         for kind in ["targets", "groups", "kinds"] {
             assert!(
                 bash.contains(&format!("_ws_complete_dynamic {kind}")),
@@ -1286,10 +1258,10 @@ mod tests {
         }
         // The hidden `complete` leaf is a data source, never a
         // candidate command in any script.
-        assert!(!bash_completions().contains("\"complete\""));
-        assert!(!zsh_completions().contains("'complete'"));
+        assert!(!bash_completions(&tree).contains("\"complete\""));
+        assert!(!zsh_completions(&tree).contains("'complete'"));
         assert!(
-            fish_completions()
+            fish_completions(&tree)
                 .contains("-a 'list info path create child worktree rm status doctor help'"),
             "fish root candidates exclude hidden complete"
         );
@@ -1298,8 +1270,8 @@ mod tests {
         // into `--group=--group=personal`), and fish conditions must pin the
         // exact command path instead of matching tokens anywhere (which
         // offered top-level `rm` flags at `ws child rm --`).
-        let bash = bash_completions();
-        let fish = fish_completions();
+        let bash = bash_completions(&tree);
+        let fish = fish_completions(&tree);
         assert!(
             bash.contains("_ws_complete_dynamic groups \"${cur#*=}\""),
             "bash eq-form must complete bare values:\n{bash}"
@@ -1320,10 +1292,11 @@ mod tests {
 
     #[test]
     fn completions_offer_global_json() {
+        let tree = test_tree();
         // `--json` is a global root flag on the CLI, so completions
         // offer it at the root, on group prefixes, and on every
         // leaf — `path` included (accepted and ignored there).
-        let bash = bash_completions();
+        let bash = bash_completions(&tree);
         assert!(
             bash.contains("_ws_reply_words \"-h\" \"--help\" \"-V\" \"--version\" \"--json\""),
             "bash root offers --json"
@@ -1338,7 +1311,7 @@ mod tests {
         let path_line = &bash[path_at..bash[path_at..].find(";;").unwrap() + path_at];
         assert!(path_line.contains("--json"), "bash path leaf offers --json");
 
-        let zsh = zsh_completions();
+        let zsh = zsh_completions(&tree);
         assert!(
             zsh.contains("'--json[Emit one JSON value on stdout]'"),
             "zsh offers --json"
@@ -1358,7 +1331,7 @@ mod tests {
         // once, so `_ws_at_path`/`_ws_exact_path`/
         // `_ws_first_positional` all see the bare path — e.g.
         // `ws --json info <TAB>` completes targets.
-        let fish = fish_completions();
+        let fish = fish_completions(&tree);
         assert!(
             fish.contains("complete -c ws -l json -d 'Emit one JSON value on stdout' -f"),
             "fish global --json line"

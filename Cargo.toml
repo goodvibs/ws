@@ -2,7 +2,7 @@
 resolver = "2"
 members = [
     "crates/nu-bridge",
-    "crates/nu-bridge-derive",
+    "crates/nu-bridge-build",
     "crates/ws-gen",
     "crates/ws-core",
     "crates/ws-commands",

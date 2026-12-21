@@ -55,13 +55,6 @@ pub fn details_value(err: &WsError) -> Value {
     }
 }
 
-/// Bridge argument-collection failures are usage failures carrying
-/// the bridge message; the mapping lives at this transport boundary,
-/// not in `ws-core`.
-pub fn bridge_error(err: nu_bridge::Error) -> WsError {
-    WsError::usage(err.message().to_string())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

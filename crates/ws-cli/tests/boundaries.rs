@@ -4,29 +4,31 @@
 //! convention:
 //!
 //! ```text
-//! nu-bridge (generic plugin machinery)
-//!     ^
+//! nu-bridge (generic plugin machinery)   nu-bridge-build (build-time
+//!     ^                                    clap-tree inspector)
 //! ws-core ──────────────── realm of domain truth: typed requests,
 //!     ^                    WsError, manifest, removal/worktree ops.
 //!     │                    Knows nothing of argv, dispatch, or shells.
-//! ws-commands ─────────── transport: argv parsing, descriptors,
-//!     ^                    diagnostics projection, codegen sources.
+//! ws-commands ─────────── transport: the hand-written clap tree,
+//!     ^                    argv parsing, diagnostic projection.
 //! ws-cli / ws-nu / ws-gen  front doors (thin rendering/dispatch).
-//!                          Clap likewise: ws-commands' edge is
-//!                          optional (behind `cli`, enabled by
-//!                          ws-cli alone), so ws-nu/ws-gen never
-//!                          compile it.
+//!                          Clap likewise: declared headless (no
+//!                          `color`) wherever it appears; ws-cli and
+//!                          ws-nu never depend on it as a normal dep
+//!                          (ws-nu only at build time, ws-gen to
+//!                          inspect the tree). nu-bridge-build is a
+//!                          build-time/generator-only dependency.
 //! ```
 //!
 //! Dependency edges are read from `cargo metadata` JSON (package
 //! ids resolved to names). Only normal dependencies are read —
 //! dev/build edges are not, so these pins govern the shipped
-//! dependency graph, not test-only wiring. The source-level scan
-//! additionally
-//! pins that no transport machinery (`nu_bridge`, the bridge
-//! traits, argv parsing) appears in core sources at all:
-//! core owns strict `FromStr` spellings, and the bridge
-//! `FromText` wrappers delegating to them live in `ws-commands`.
+//! dependency graph, not test-only wiring (the nu-bridge-build
+//! pin reads normal edges only, which is exactly the point: it
+//! must never become a shipped dependency). The source-level scan
+//! additionally pins that no transport machinery (`nu_bridge`,
+//! argv parsing) appears in core sources at all: core owns the
+//! strict `FromStr` spellings both parsers delegate to.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -116,6 +118,42 @@ fn dep_edges() -> HashMap<(String, String), DepEdge> {
     edges
 }
 
+/// Every declared clap edge of every kind (normal/build/dev):
+/// `(from, to, kind)` -> declared edge shape. Build/dev edges are
+/// pinned here even though the shipped-graph pins ignore them:
+/// a build-time clap with default features would still unify
+/// `color` into the plugin binary.
+fn clap_edges_all_kinds() -> Vec<(String, String, DepEdge)> {
+    let mut edges = Vec::new();
+    for (from, pkg) in member_packages(cargo_metadata()) {
+        for dep in pkg["dependencies"].as_array().expect("dependencies") {
+            if dep["name"].as_str() != Some("clap") {
+                continue;
+            }
+            let features = dep["features"]
+                .as_array()
+                .expect("dep features")
+                .iter()
+                .map(|f| f.as_str().expect("feature name").to_string())
+                .collect();
+            edges.push((
+                from.to_string(),
+                dep["kind"].as_str().unwrap_or("normal").to_string(),
+                DepEdge {
+                    features,
+                    uses_default_features: dep["uses_default_features"]
+                        .as_bool()
+                        .expect("uses_default_features"),
+                    optional: dep["optional"].as_bool().expect("optional"),
+                },
+            ));
+        }
+    }
+    edges.sort_by(|a, b| (&a.0, &a.1, &a.2.features).cmp(&(&b.0, &b.1, &b.2.features)));
+    edges.dedup();
+    edges
+}
+
 /// Workspace member name -> set of normal-dependency package names.
 fn normal_dep_names() -> HashMap<String, HashSet<String>> {
     let mut graph = HashMap::new();
@@ -150,7 +188,8 @@ fn core_depends_on_no_transport_or_front_door() {
         "ws-nu",
         "ws-gen",
         "nu-bridge",
-        "nu-bridge-derive",
+        "nu-bridge-build",
+        "clap",
     ] {
         assert!(
             !deps.contains(banned),
@@ -167,7 +206,7 @@ fn commands_sits_between_core_and_front_doors() {
         deps.contains("ws-core"),
         "ws-commands builds on ws-core: {deps:?}"
     );
-    for banned in ["ws-cli", "ws-nu", "ws-gen"] {
+    for banned in ["ws-cli", "ws-nu", "ws-gen", "nu-bridge"] {
         assert!(
             !deps.contains(banned),
             "ws-commands must not depend on {banned}: {deps:?}"
@@ -176,22 +215,19 @@ fn commands_sits_between_core_and_front_doors() {
 }
 
 #[test]
-fn commands_cli_edge_is_clap_only() {
-    // Clap parses the standalone binary's argv (leaf `Args`
-    // derives + the generated tree in `cli_parse`). ws-commands
-    // may depend on it only optionally, with default features off
+fn commands_clap_edge_is_headless() {
+    // Clap parses the standalone binary's argv and is the surface
+    // the Nushell bridge inspects at build time. ws-commands
+    // depends on it unconditionally, with default features off
     // and exactly the headless feature set (no `color`, so
-    // rendered text is never styled). The `cli` feature that
-    // activates the edge is enabled by ws-cli alone — ws-nu and
-    // ws-gen must not carry it, so neither compiles clap (and
-    // `ws-gen` can regenerate the tree without compiling it).
+    // rendered text is never styled).
     let edges = dep_edges();
     let edge = edges
         .get(&("ws-commands".to_string(), "clap".to_string()))
         .expect("ws-commands must declare its clap edge");
     assert!(
-        edge.optional,
-        "ws-commands -> clap must be optional (cli feature): {edge:?}"
+        !edge.optional,
+        "ws-commands -> clap must be unconditional: {edge:?}"
     );
     assert!(
         !edge.uses_default_features,
@@ -211,17 +247,116 @@ fn commands_cli_edge_is_clap_only() {
         ],
         "ws-commands -> clap must request exactly the headless feature set: {edge:?}"
     );
-    // Exclusive activation: only ws-cli turns the edge on (via
-    // `ws-commands/cli`).
-    for (front_door, enabled) in [("ws-cli", true), ("ws-nu", false), ("ws-gen", false)] {
-        let edge = edges
-            .get(&(front_door.to_string(), "ws-commands".to_string()))
-            .unwrap_or_else(|| panic!("{front_door} -> ws-commands edge must exist"));
+}
+
+const HEADLESS: [&str; 6] = [
+    "derive",
+    "error-context",
+    "help",
+    "std",
+    "suggestions",
+    "usage",
+];
+
+/// Every declared clap edge — normal, build, or dev — is
+/// headless: default features off, exactly the shared feature
+/// set (plus `env` on the build-time inspector, which reads
+/// `Arg::get_env`), never `color`.
+///
+/// Scope note: these pins govern *declared* edges. Feature
+/// unification can still compile the plugin binary's single clap
+/// build with `color` (nu-protocol transitively enables clap
+/// defaults), so the guarantee is: no ws-owned declaration ever
+/// requests styling, clap renders plain text into non-tty plugin
+/// pipes, and the bridge strips any residual ANSI in
+/// `failure_message`.
+#[test]
+fn all_clap_edges_are_headless() {
+    let mut seen: Vec<(String, String)> = Vec::new();
+    for (from, kind, edge) in clap_edges_all_kinds() {
+        assert!(
+            !edge.uses_default_features,
+            "{from} ({kind}) -> clap must disable default features: {edge:?}"
+        );
+        assert!(
+            !edge.features.iter().any(|f| f == "color"),
+            "{from} ({kind}) -> clap must never enable color: {edge:?}"
+        );
+        let mut features = edge.features.clone();
+        features.sort();
+        let mut want: Vec<&str> = HEADLESS.to_vec();
+        if from == "nu-bridge-build" {
+            want.push("env");
+        }
+        want.sort_unstable();
         assert_eq!(
-            edge.features.iter().any(|f| f == "cli"),
-            enabled,
-            "{front_door} -> ws-commands must {}cli: {edge:?}",
-            if enabled { "enable " } else { "not enable " }
+            features, want,
+            "{from} ({kind}) -> clap must request exactly the headless feature set: {edge:?}"
+        );
+        if edge.optional {
+            assert_eq!(
+                (from.as_str(), kind.as_str()),
+                ("nu-bridge", "normal"),
+                "only nu-bridge's clap edge may be optional: {from} ({kind}) {edge:?}"
+            );
+        }
+        seen.push((from, kind));
+    }
+    // The expected declarations exist (guards against the
+    // collector silently going empty).
+    for want in [
+        ("ws-commands".to_string(), "normal".to_string()),
+        ("nu-bridge".to_string(), "normal".to_string()),
+        ("nu-bridge-build".to_string(), "normal".to_string()),
+        ("ws-gen".to_string(), "normal".to_string()),
+        ("ws-nu".to_string(), "build".to_string()),
+        ("ws-nu".to_string(), "dev".to_string()),
+    ] {
+        assert!(
+            seen.contains(&want),
+            "missing clap edge {want:?} in {seen:?}"
+        );
+    }
+}
+
+/// The plugin's build graph stays free of the plugin machinery:
+/// `ws-nu`'s build script may depend on the inspector and the
+/// transport crate, never on nu-plugin/nu-protocol (that would
+/// drag the host runtime into every host build).
+#[test]
+fn ws_nu_build_graph_stays_free_of_plugin_machinery() {
+    let out = Command::new(env!("CARGO"))
+        .args([
+            "tree", "-p", "ws-nu", "--edges", "build", "--prefix", "none",
+        ])
+        .current_dir(root())
+        .output()
+        .expect("cargo tree should run");
+    assert!(
+        out.status.success(),
+        "cargo tree failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8_lossy(&out.stdout);
+    for banned in ["nu-plugin", "nu-protocol"] {
+        assert!(
+            !text.contains(banned),
+            "ws-nu build graph must not contain {banned}:\n{text}"
+        );
+    }
+}
+
+/// `nu-bridge-build` inspects clap trees at build/codegen time
+/// only: no shipped front door or transport crate may depend on
+/// it normally (ws-gen, the generator, is the one exception).
+#[test]
+fn bridge_build_is_build_time_only() {
+    let graph = normal_dep_names();
+    for krate in ["ws-cli", "ws-nu", "ws-commands", "ws-core"] {
+        let deps = deps_of(&graph, krate);
+        assert!(
+            !deps.contains("nu-bridge-build"),
+            "{krate} must not depend on nu-bridge-build normally: {deps:?}"
         );
     }
 }
@@ -234,11 +369,13 @@ fn front_doors_do_not_depend_on_each_other() {
         ("ws-cli", "ws-nu"),
         ("ws-gen", "ws-cli"),
         ("ws-gen", "ws-nu"),
-        // Clap: only ws-commands declares it (optionally,
-        // behind `cli`); front doors never depend on it directly.
+        // Clap: ws-cli never depends on it; ws-nu only at build
+        // time (its normal edge is filtered out above). ws-gen
+        // declares it normally to call `CommandFactory` — pinned
+        // headless by `all_clap_edges_are_headless`.
         ("ws-cli", "clap"),
         ("ws-nu", "clap"),
-        ("ws-gen", "clap"),
+        ("ws-cli", "nu-bridge"),
     ] {
         let deps = deps_of(&graph, krate);
         assert!(

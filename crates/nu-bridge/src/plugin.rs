@@ -1,16 +1,9 @@
-//! The generic Nushell plugin command: one `SimplePluginCommand`
-//! implementation serves every registered command, parameterized by its
-//! typed args struct. Everything host-specific — building the call
-//! context, mapping errors, rendering outcomes —
-//! is supplied explicitly through [`Hooks`].
+//! Building plugin `Signature`s from generated metadata, plus the
+//! host-supplied [`Hooks`] the clap-native plugin command needs.
 
-use crate::args::{HandleArgs, NuArgs};
-use crate::error::Error;
 use crate::sigmeta::{OutputKind, SigMeta, SigShape};
-use crate::source::{CallValue, CallValues};
-use nu_plugin::{EngineInterface, EvaluatedCall, Plugin, PluginCommand, SimplePluginCommand};
+use nu_plugin::EngineInterface;
 use nu_protocol::{LabeledError, Signature, Span, SyntaxShape, Type, Value};
-use std::marker::PhantomData;
 
 /// Build a plugin `Signature` from generated metadata for one command.
 /// `plugin_name` is the full registered command name (the host forms
@@ -20,6 +13,16 @@ pub fn build_signature(meta: &SigMeta, plugin_name: &str) -> Signature {
         match s {
             SigShape::Path => SyntaxShape::Filepath,
             SigShape::Str => SyntaxShape::String,
+            SigShape::Int => SyntaxShape::Int,
+            SigShape::Float => SyntaxShape::Float,
+            SigShape::Bool => SyntaxShape::Boolean,
+        }
+    }
+    fn shaped(s: SigShape, is_list: bool) -> SyntaxShape {
+        if is_list {
+            SyntaxShape::List(Box::new(shape(s)))
+        } else {
+            shape(s)
         }
     }
     let mut sig = Signature::build(plugin_name.to_string()).input_output_type(
@@ -30,15 +33,22 @@ pub fn build_signature(meta: &SigMeta, plugin_name: &str) -> Signature {
         },
     );
     for p in meta.positionals {
-        sig = if p.required {
-            sig.required(p.name, shape(p.shape), p.description)
+        sig = if p.is_rest {
+            // `rest` takes the element shape; Nushell wraps it.
+            sig.rest(p.name, shape(p.shape), p.description)
+        } else if p.required {
+            sig.required(p.name, shaped(p.shape, p.is_list), p.description)
         } else {
-            sig.optional(p.name, shape(p.shape), p.description)
+            sig.optional(p.name, shaped(p.shape, p.is_list), p.description)
         };
     }
     for f in meta.flags {
         sig = if f.takes_value {
-            sig.named(f.long, shape(f.shape), f.description, f.short)
+            if f.required {
+                sig.required_named(f.long, shaped(f.shape, f.is_list), f.description, f.short)
+            } else {
+                sig.named(f.long, shaped(f.shape, f.is_list), f.description, f.short)
+            }
         } else {
             sig.switch(f.long, f.description, f.short)
         };
@@ -52,104 +62,13 @@ pub fn build_signature(meta: &SigMeta, plugin_name: &str) -> Signature {
 pub struct Hooks<Ctx, E, Out> {
     /// Build the per-call context from the engine (environment, cwd).
     pub build_ctx: fn(&EngineInterface) -> Ctx,
-    /// Map an argument-collection failure into the domain error type.
-    /// Supplied by the host so the bridge needs no `From<Error>`
-    /// bound on `E` (hosts own that policy at their boundary).
-    pub bridge_error: fn(Error) -> E,
     /// Map a handler (or converted argument) error to a labeled error.
     pub map_error: fn(E) -> LabeledError,
+    /// Map an argv-reconstruction or clap parse failure (a usage
+    /// failure) to a labeled error, so callers see the host's
+    /// standard usage code on parse errors exactly as on handler
+    /// usage errors.
+    pub usage_error: fn(String) -> LabeledError,
     /// Render a handler outcome as a native Nushell value.
     pub render: fn(&Out, Span) -> Result<Value, LabeledError>,
-}
-
-/// The one plugin command implementation: every registered command is
-/// this generic instantiation over its typed args struct. The plugin
-/// command name is formed at registration as `prefix` + canonical slug.
-pub struct GenericCmd<A, Ctx: 'static, E: 'static, Out: 'static, P> {
-    hooks: &'static Hooks<Ctx, E, Out>,
-    name: String,
-    _marker: PhantomData<(A, P)>,
-}
-
-/// Register one args struct as a plugin command under `prefix`
-/// (e.g. `"ws-core-"` → `ws-core-list`). The plugin name is always
-/// `prefix + canonical slug`; there is no per-command override.
-pub fn cmd<A, Ctx, E, Out, P>(
-    hooks: &'static Hooks<Ctx, E, Out>,
-    prefix: &str,
-) -> Box<dyn PluginCommand<Plugin = P>>
-where
-    A: NuArgs + HandleArgs<Ctx, Outcome = Out, Error = E> + 'static + Sync,
-    Ctx: 'static,
-    E: 'static,
-    Out: 'static,
-    P: Plugin + Send + Sync + 'static,
-{
-    let name = format!("{prefix}{}", A::SIGMETA.name);
-    Box::new(GenericCmd::<A, Ctx, E, Out, P> {
-        hooks,
-        name,
-        _marker: PhantomData,
-    })
-}
-
-impl<A, Ctx, E, Out, P> SimplePluginCommand for GenericCmd<A, Ctx, E, Out, P>
-where
-    A: NuArgs + HandleArgs<Ctx, Outcome = Out, Error = E> + 'static + Sync,
-    Ctx: 'static,
-    E: 'static,
-    Out: 'static,
-    P: Plugin + Send + Sync + 'static,
-{
-    type Plugin = P;
-
-    fn name(&self) -> &str {
-        &self.name
-    }
-
-    fn description(&self) -> &str {
-        A::SIGMETA.description
-    }
-
-    fn signature(&self) -> Signature {
-        build_signature(&A::SIGMETA, &self.name)
-    }
-
-    fn run(
-        &self,
-        _plugin: &P,
-        engine: &EngineInterface,
-        call: &EvaluatedCall,
-        _input: &Value,
-    ) -> Result<Value, LabeledError> {
-        let ctx = (self.hooks.build_ctx)(engine);
-        let values = CallValues::from(call);
-        let args = A::from_values(&values)
-            .map_err(|e| (self.hooks.map_error)((self.hooks.bridge_error)(e)))?;
-        let outcome = args.handle(&ctx).map_err(self.hooks.map_error)?;
-        (self.hooks.render)(&outcome, call.head)
-    }
-}
-
-impl From<&EvaluatedCall> for CallValues {
-    fn from(call: &EvaluatedCall) -> Self {
-        fn convert(v: &Value) -> CallValue {
-            match v {
-                Value::Bool { val, .. } => CallValue::Bool(*val),
-                Value::String { val, .. } | Value::Glob { val, .. } => CallValue::Text(val.clone()),
-                other => match other.coerce_string() {
-                    Ok(s) => CallValue::Text(s),
-                    Err(_) => CallValue::Present,
-                },
-            }
-        }
-        CallValues {
-            positionals: call.positional.iter().map(|v| Some(convert(v))).collect(),
-            named: call
-                .named
-                .iter()
-                .map(|(n, v)| (n.item.clone(), v.as_ref().map(convert)))
-                .collect(),
-        }
-    }
 }

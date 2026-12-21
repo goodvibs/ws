@@ -3,13 +3,15 @@ name = "nu-bridge"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Define a command's arguments once; derive its Nushell plugin signature, both front-door parsers, and the generic plugin command"
+description = "Compile-time clap to Nushell bridge: signature building, argv reconstruction, and clap-native plugin commands"
 
 [features]
 default = ["plugin"]
 plugin = ["dep:nu-plugin", "dep:nu-protocol"]
+clap = ["dep:clap"]
 
 [dependencies]
+clap = { version = "4", optional = true, default-features = false, features = ["std", "derive", "help", "usage", "error-context", "suggestions"] }
 nu-plugin = { version = "=0.117.0", optional = true }
 nu-protocol = { version = "=0.117.0", optional = true }
 

@@ -1,48 +1,35 @@
-//! Define a command's arguments once; generate its Nushell plugin
-//! signature, the plugin-side argument extraction, and the generic
-//! plugin command.
+//! Compile-time clap \u2192 Nushell bridge.
 //!
-//! The intended shape (see the `NuArgs` derive in `nu-bridge-derive`):
+//! A host declares its CLI once as a clap `Parser` tree. At build
+//! time, `nu-bridge-build` inspects the built `clap::Command` and
+//! emits const tables ([`SigMeta`] signature metadata plus
+//! [`ArgPlan`] argument plans, bundled as [`ClapLeaf`]s). At call
+//! time, with the `clap` feature, [`clap_parser_commands`] registers
+//! one generic plugin command per leaf: Nushell parses the call
+//! against the generated signature, the bridge reconstructs a clap
+//! argv from the evaluated call ([`argv_from_call`]), clap parses
+//! it (the real parser, with all of clap's semantics), and the host
+//! dispatches on the typed root struct.
 //!
-//! - one typed args struct per command declares positionals and flags;
-//! - the generated plugin extraction reads any [`ArgSource`] — a
-//!   Nushell `EvaluatedCall` reduced to [`CallValues`] — through the
-//!   shared extraction helpers in [`source`]; the standalone binary
-//!   parses the same structs with clap instead, sharing the
-//!   declaration, not the parser;
-//! - with the `plugin` feature, [`plugin::cmd`] registers each args
-//!   struct as a `SimplePluginCommand` whose signature is built from the
-//!   same generated metadata ([`SigMeta`]).
-//!
-//! Everything host-specific stays with the host: building the per-call
-//! context, mapping errors, and rendering outcomes are explicit hooks
-//! ([`plugin::Hooks`]). The bridge's own
-//! error type ([`Error`]) is a single usage variant; hosts convert it
-//! into their domain error at their front doors.
+//! Everything host-specific stays with the host: building the
+//! per-call context, mapping errors, and rendering outcomes are
+//! explicit hooks ([`Hooks`]).
 //!
 //! Presence principle: the plugin surface is a subset of the CLI
-//! surface. A field-level `nu = false` in the derive marks a CLI-only
-//! flag (hidden from the plugin signature); there is deliberately no
-//! field-level `cli = false` — a plugin-only flag has no use case, and
-//! hiding one from CLI usage while the CLI parser still accepts it
-//! would be a lie. Command-level `cli`/`nu` toggles control which
-//! front doors register the command at all.
+//! surface. Host overlays exclude CLI-only flags/commands from the
+//! generated tables; there is no plugin-only argument — hiding one
+//! from CLI usage while the CLI parser accepts it would be a lie.
 
-pub mod args;
-pub mod error;
+pub mod argplan;
+#[cfg(all(feature = "plugin", feature = "clap"))]
+pub mod clap_cmd;
 #[cfg(feature = "plugin")]
 pub mod plugin;
 pub mod sigmeta;
-pub mod source;
 
-pub use args::{HandleArgs, NuArgs};
-pub use error::Error;
+pub use argplan::{ArgPlan, ClapLeaf, PlanAction, PlanArg};
+#[cfg(all(feature = "plugin", feature = "clap"))]
+pub use clap_cmd::{argv_from_call, clap_parser_commands, failure_message};
 #[cfg(feature = "plugin")]
-pub use plugin::{build_signature, cmd, GenericCmd, Hooks};
-pub use sigmeta::{
-    CmdFlag, CmdPositional, CmdSpec, OutputKind, SigFlag, SigMeta, SigPositional, SigShape,
-};
-pub use source::{
-    check_arity, exclusive_group, opt_value, req_flag, req_positional, ArgSource, CallValue,
-    CallValues, FromText, PosArity,
-};
+pub use plugin::{build_signature, Hooks};
+pub use sigmeta::{OutputKind, SigFlag, SigMeta, SigPositional, SigShape};

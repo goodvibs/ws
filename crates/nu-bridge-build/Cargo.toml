@@ -1,0 +1,12 @@
+[package]
+name = "nu-bridge-build"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Compile-time inspector: turn a built clap Command tree into Nushell plugin metadata (const SigMeta + ArgPlan tables) for build scripts and code generators"
+
+[dependencies]
+clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context", "suggestions", "env"] }
+
+[lints]
+workspace = true

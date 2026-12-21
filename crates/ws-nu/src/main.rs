@@ -17,22 +17,26 @@ mod value_ser;
 
 struct WsPlugin;
 
+// Generated at build time by `build.rs` (`nu-bridge-build`
+// inspecting the clap tree): one const leaf per clap subcommand,
+// carrying its Nushell signature metadata and argument plan.
+include!(concat!(env!("OUT_DIR"), "/nu_commands.rs"));
+
+fn dispatch(ctx: &Context, cli: ws_commands::cli::Cli) -> Result<Outcome, WsError> {
+    ws_commands::cli_parse::execute(ctx, &cli.cmd)
+}
+
 impl Plugin for WsPlugin {
     fn version(&self) -> String {
         env!("CARGO_PKG_VERSION").to_string()
     }
     fn commands(&self) -> Vec<Box<dyn nu_plugin::PluginCommand<Plugin = Self>>> {
-        macro_rules! register {
-            ($($ty:path => $handler:path, $ret:expr),+ $(,)?) => {
-                vec![$(
-                    nu_bridge::cmd::<$ty, _, _, _, _>(
-                        &HOOKS,
-                        ws_commands::command_spec::PLUGIN_PREFIX,
-                    )
-                ),*]
-            };
-        }
-        ws_commands::command_inventory!(register)
+        nu_bridge::clap_parser_commands::<ws_commands::cli::Cli, _, _, _, _>(
+            COMMANDS,
+            &HOOKS,
+            ws_commands::cli::PLUGIN_PREFIX,
+            dispatch,
+        )
     }
 }
 
@@ -78,6 +82,12 @@ fn value_to_string(v: &Value) -> Option<String> {
 /// machine-readable, and the structured details ride along as JSON in
 /// the help text (the same shared diagnostic projection the CLI
 /// serializes and Lua consumes).
+/// Parse/argv failures are usage failures: same labeled shape as
+/// a handler's `WsError::usage`, so Nu callers see one code space.
+fn usage_labeled(msg: String) -> LabeledError {
+    labeled(WsError::usage(msg))
+}
+
 fn labeled(e: WsError) -> LabeledError {
     let diag = ws_commands::diagnostic::Diagnostic::from_error(&e);
     let help = if diag.details == serde_json::json!({}) {
@@ -106,8 +116,8 @@ fn to_value<T: serde::Serialize>(v: &T, span: Span) -> Result<Value, LabeledErro
 /// labeled errors, erased outcomes as native values.
 static HOOKS: nu_bridge::Hooks<Context, WsError, Outcome> = nu_bridge::Hooks {
     build_ctx: context,
-    bridge_error: ws_commands::diagnostic::bridge_error,
     map_error: labeled,
+    usage_error: usage_labeled,
     render: outcome_value,
 };
 
@@ -198,5 +208,260 @@ mod tests {
             Some(Value::List { vals, .. }) => assert_eq!(vals.len(), 1),
             other => panic!("expected children list, got {other:?}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod parity_tests {
+    //! The dual-parser agreement corpus, re-pointed at the
+    //! compile-time bridge: each case builds a Nushell-shaped call
+    //! (positionals + named values as `EvaluatedCall` carries
+    //! them), reconstructs a clap argv from the generated plan,
+    //! parses it with the real clap tree, and compares the typed
+    //! root struct against parsing the equivalent CLI argv
+    //! directly. Rejection cases pin that bad calls fail through
+    //! clap with the CLI's own diagnostics.
+
+    use super::COMMANDS;
+    use clap::{CommandFactory, Parser};
+    use nu_protocol::{Span, Value};
+    use ws_commands::cli::{Cli, Cmd};
+
+    fn sp() -> Span {
+        Span::new(0, 0)
+    }
+    fn s(v: &str) -> Value {
+        Value::string(v, sp())
+    }
+    fn b(v: bool) -> Value {
+        Value::bool(v, sp())
+    }
+    fn nothing() -> Value {
+        Value::nothing(sp())
+    }
+
+    fn leaf(slug: &str) -> &'static nu_bridge::ClapLeaf {
+        COMMANDS
+            .iter()
+            .find(|l| l.sig.name == slug)
+            .unwrap_or_else(|| panic!("no generated leaf {slug}"))
+    }
+
+    fn reconstruct(
+        slug: &str,
+        positional: &[Value],
+        named: &[(&str, Value)],
+    ) -> Result<Vec<String>, String> {
+        let leaf = leaf(slug);
+        let named: Vec<(String, Option<Value>)> = named
+            .iter()
+            .map(|(n, v)| (n.to_string(), Some(v.clone())))
+            .collect();
+        nu_bridge::argv_from_call(&leaf.plan, "ws", leaf.path, positional, &named, &|_| None).map(
+            |argv| {
+                argv.iter()
+                    .map(|a| a.to_string_lossy().into_owned())
+                    .collect()
+            },
+        )
+    }
+
+    fn parse_argv(argv: &[String]) -> Result<Cli, clap::Error> {
+        Cli::try_parse_from(argv.iter().cloned())
+    }
+
+    fn agree(slug: &str, positional: &[Value], named: &[(&str, Value)], cli_tail: &[&str]) {
+        let argv = reconstruct(slug, positional, named)
+            .unwrap_or_else(|e| panic!("{slug}: reconstruction failed: {e}"));
+        let via_nu = parse_argv(&argv)
+            .unwrap_or_else(|e| panic!("{slug}: reconstructed argv must parse: {e}"));
+        let direct_argv: Vec<String> = std::iter::once("ws".to_string())
+            .chain(cli_tail.iter().map(|s| s.to_string()))
+            .collect();
+        let direct =
+            parse_argv(&direct_argv).unwrap_or_else(|e| panic!("{slug}: CLI argv must parse: {e}"));
+        assert_eq!(via_nu, direct, "{slug}: parsers disagree");
+    }
+
+    #[test]
+    fn both_parsers_agree() {
+        agree(
+            "list",
+            &[s("work")],
+            &[("kind", s("repo"))],
+            &["list", "work", "--kind", "repo"],
+        );
+        agree("info", &[s("work/w1")], &[], &["info", "work/w1"]);
+        agree("path", &[], &[], &["path"]);
+        agree(
+            "create",
+            &[s("new-ws")],
+            &[("group", s("work")), ("git", b(true))],
+            &["create", "new-ws", "--group", "work", "--git"],
+        );
+        agree(
+            "child-add",
+            &[s("kid")],
+            &[("parent", s("p1")), ("owned", b(true))],
+            &["child", "add", "kid", "--parent", "p1", "--owned"],
+        );
+        agree(
+            "child-rm",
+            &[s("kid")],
+            &[("force", b(true)), ("dry-run", b(true))],
+            &["child", "rm", "kid", "--force", "--dry-run"],
+        );
+        agree(
+            "worktree-add",
+            &[s("feat")],
+            &[
+                ("repo", s("r1")),
+                ("base", s("main")),
+                ("dest", s("/tmp/wt")),
+            ],
+            &[
+                "worktree", "add", "feat", "--repo", "r1", "--base", "main", "--dest", "/tmp/wt",
+            ],
+        );
+        agree(
+            "worktree-rm",
+            &[s("wt1")],
+            &[("force", b(true))],
+            &["worktree", "rm", "wt1", "-f"],
+        );
+        agree(
+            "rm",
+            &[s("ws1")],
+            &[("recursive", b(true)), ("dry-run", b(true))],
+            &["rm", "ws1", "--recursive", "--dry-run"],
+        );
+        agree("status", &[], &[], &["status"]);
+        agree("doctor", &[], &[], &["doctor"]);
+        agree("complete", &[s("targets")], &[], &["complete", "targets"]);
+    }
+
+    /// The `mod.nu` wrappers forward every declared argument
+    /// unconditionally (`--flag=$var`, `$pos`); `false` switches,
+    /// `nothing` options, and trailing `nothing` positionals must
+    /// round-trip to absence, proving the same typed struct.
+    #[test]
+    fn wrapper_forwarding_of_absent_values_agrees() {
+        agree("list", &[nothing()], &[("kind", nothing())], &["list"]);
+        agree(
+            "create",
+            &[s("new-ws")],
+            &[("group", nothing()), ("git", b(false))],
+            &["create", "new-ws"],
+        );
+        agree(
+            "rm",
+            &[s("ws1")],
+            &[("force", b(false)), ("dry-run", b(true))],
+            &["rm", "ws1", "--dry-run"],
+        );
+    }
+
+    fn expect_parse_err(slug: &str, positional: &[Value], named: &[(&str, Value)]) -> String {
+        let argv = reconstruct(slug, positional, named).expect("reconstruction");
+        match parse_argv(&argv) {
+            Ok(cli) => panic!("{slug}: must be rejected, parsed as {cli:?}"),
+            Err(e) => e.render().to_string(),
+        }
+    }
+
+    #[test]
+    fn bad_calls_are_rejected_by_clap() {
+        // Typed conversion failures surface from clap's own value
+        // parsers, identically worded to the CLI.
+        let msg = expect_parse_err("list", &[], &[("kind", s("bogus"))]);
+        assert!(msg.contains("invalid kind 'bogus'"), "{msg}");
+        let msg = expect_parse_err("complete", &[s("bogus")], &[]);
+        assert!(msg.contains("bogus"), "{msg}");
+        // Missing required positional (`create` name).
+        let msg = expect_parse_err("create", &[], &[]);
+        assert!(msg.contains("NAME_OR_PATH"), "{msg}");
+        // Mutual-exclusion group: `dest` + `parent` together.
+        let msg = expect_parse_err(
+            "worktree-add",
+            &[s("feat")],
+            &[("dest", s("/d")), ("parent", s("p"))],
+        );
+        assert!(msg.contains("--dest") && msg.contains("--parent"), "{msg}");
+        // Extra positionals cannot even be reconstructed.
+        let err = reconstruct("info", &[s("a"), s("b")], &[]).unwrap_err();
+        assert!(err.contains("too many"), "{err}");
+    }
+
+    #[test]
+    fn rm_without_target_still_parses_for_the_handler() {
+        // `rm`'s target is parser-optional by design: the handler
+        // owns the diagnostic.
+        let argv = reconstruct("rm", &[nothing()], &[]).expect("reconstruction");
+        let cli = parse_argv(&argv).expect("bare rm parses");
+        match cli.cmd {
+            Cmd::Rm(a) => assert_eq!(a.target, None),
+            other => panic!("expected rm, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn overlay_excluded_flags_never_reach_argv() {
+        // `path --pick`/`--lenient` are CLI-only (overlay): even a
+        // hypothetical call carrying them cannot smuggle them into
+        // the reconstructed argv.
+        let argv = reconstruct(
+            "path",
+            &[s("x")],
+            &[("pick", b(true)), ("lenient", b(true))],
+        )
+        .expect("reconstruction");
+        assert!(
+            !argv
+                .iter()
+                .any(|a| a.contains("pick") || a.contains("lenient")),
+            "{argv:?}"
+        );
+        // The global `--json` is likewise absent from every plan.
+        for leaf in COMMANDS {
+            assert!(
+                !leaf.plan.args.iter().any(|a| matches!(
+                    a,
+                    nu_bridge::PlanArg::Flag { nu_name, .. } if *nu_name == "json"
+                )),
+                "{} plan must exclude global --json",
+                leaf.sig.name
+            );
+        }
+    }
+
+    /// The generated tables and the clap tree describe the same
+    /// leaves: walk the built `Cli` command independently and
+    /// compare paths (the inspector emits one leaf per clap leaf;
+    /// this pins the wiring in `build.rs`).
+    #[test]
+    fn generated_tables_cover_clap_leaves() {
+        fn walk(cmd: &clap::Command, path: &mut Vec<String>, leaves: &mut Vec<String>) {
+            for sub in cmd.get_subcommands() {
+                if sub.get_name() == "help" {
+                    continue;
+                }
+                path.push(sub.get_name().to_string());
+                let interior = sub.get_subcommands().any(|s| s.get_name() != "help");
+                if interior {
+                    walk(sub, path, leaves);
+                } else {
+                    leaves.push(path.join(" "));
+                }
+                path.pop();
+            }
+        }
+        let mut cmd = Cli::command();
+        cmd.build();
+        let mut walked: Vec<String> = Vec::new();
+        walk(&cmd, &mut Vec::new(), &mut walked);
+        let mut generated: Vec<String> = COMMANDS.iter().map(|l| l.path.join(" ")).collect();
+        walked.sort();
+        generated.sort();
+        assert_eq!(walked, generated);
     }
 }

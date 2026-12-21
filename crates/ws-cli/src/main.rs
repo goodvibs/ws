@@ -91,11 +91,6 @@ fn run_cmd(json: bool, cmd: &Cmd) -> Result<i32, CliError> {
     // `path --pick` is terminal UI owned by this binary, not the
     // core (the `shell_owned` data flag on the leaf's spec).
     if let Cmd::Path(args) = cmd {
-        if args.pick && args.target.is_some() {
-            return Err(err(WsError::usage(
-                "target and picker are mutually exclusive",
-            )));
-        }
         if args.pick {
             let picked = pick_interactive(&ctx).map_err(err)?;
             println!("{picked}");

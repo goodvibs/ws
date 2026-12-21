@@ -13,6 +13,54 @@
 
 use std::path::PathBuf;
 
+mod codegen;
+
+/// Inspect the built clap tree with the ws Nushell overlay applied.
+/// Shared by every generated surface; overlay entries that no
+/// longer match the tree fail here, before any file is touched.
+pub fn tree_spec() -> nu_bridge_build::TreeSpec {
+    use clap::CommandFactory;
+    let data = &ws_commands::cli::NU_OVERLAYS;
+    let overlays = nu_bridge_build::Overlays {
+        exclude_global_flags: data
+            .exclude_global_flags
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+        exclude_flags: data
+            .exclude_flags
+            .iter()
+            .map(|(p, i)| (p.to_string(), i.to_string()))
+            .collect(),
+        exclude_commands: data
+            .exclude_commands
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+        completions: data
+            .completions
+            .iter()
+            .map(|(p, i, t)| (p.to_string(), i.to_string(), t.to_string()))
+            .collect(),
+        output_kinds: data
+            .output_kinds
+            .iter()
+            .map(|(p, text)| {
+                (
+                    p.to_string(),
+                    if *text {
+                        nu_bridge_build::OutputKind::Text
+                    } else {
+                        nu_bridge_build::OutputKind::Any
+                    },
+                )
+            })
+            .collect(),
+    };
+    let mut cmd = ws_commands::cli::Cli::command();
+    nu_bridge_build::inspect(&mut cmd, &overlays).expect("clap tree must be Nu-representable")
+}
+
 const MOD_NU_PATH: &str = "nu/ws/mod.nu";
 const MOD_NU_BEGIN: &str = "# GENERATED-BEGIN";
 const MOD_NU_END: &str = "# GENERATED-END";
@@ -38,24 +86,20 @@ fn regions() -> [(&'static str, &'static str, &'static str, String); 1] {
         MOD_NU_PATH,
         MOD_NU_BEGIN,
         MOD_NU_END,
-        ws_commands::codegen::mod_nu_region(),
+        codegen::mod_nu_region(&tree_spec()),
     )]
 }
 
-fn generated_files() -> [(&'static str, String); 4] {
+fn generated_files() -> [(&'static str, String); 3] {
     [
         (
             "completions/ws.bash",
-            ws_commands::codegen::bash_completions(),
+            codegen::bash_completions(&tree_spec()),
         ),
-        ("completions/_ws", ws_commands::codegen::zsh_completions()),
+        ("completions/_ws", codegen::zsh_completions(&tree_spec())),
         (
             "completions/ws.fish",
-            ws_commands::codegen::fish_completions(),
-        ),
-        (
-            "crates/ws-commands/src/cli_tree.gen.rs",
-            ws_commands::codegen::cli_tree_source(),
+            codegen::fish_completions(&tree_spec()),
         ),
     ]
 }
@@ -125,7 +169,7 @@ fn write() {
 fn main() {
     let arg = std::env::args().nth(1).unwrap_or_default();
     match arg.as_str() {
-        "mod-nu" => println!("{}", ws_commands::codegen::mod_nu_region()),
+        "mod-nu" => println!("{}", codegen::mod_nu_region(&tree_spec())),
         "check" => std::process::exit(check()),
         "write" => write(),
         other => {

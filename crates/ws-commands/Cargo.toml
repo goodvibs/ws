@@ -3,19 +3,11 @@ name = "ws-commands"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Transport command layer above ws-core: argument types, parsing, registration, dispatch, and generated shell surfaces"
-
-[features]
-# CLI-only clap parsing (leaf Args derives + cli_parse tree). Only
-# the standalone CLI enables this: ws-nu/ws-gen build this crate
-# without clap at all.
-cli = ["dep:clap"]
+description = "Transport command layer above ws-core: argument types, the hand-written clap tree, parsing, and dispatch"
 
 [dependencies]
 ws-core = { path = "../ws-core" }
-clap = { version = "4", optional = true, default-features = false, features = ["std", "derive", "help", "usage", "error-context", "suggestions"] }
-nu-bridge = { path = "../nu-bridge", default-features = false }
-nu-bridge-derive = { path = "../nu-bridge-derive" }
+clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context", "suggestions"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 

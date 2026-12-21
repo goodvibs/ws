@@ -3,19 +3,17 @@
 //! This crate owns everything that differs per front door surface but
 //! must agree across them: typed transport argument structs (one
 //! declaration per command — parsed by clap for the standalone
-//! binary, by Nushell's host parser plus the plugin-side
-//! `from_source` extraction for the plugin), the structural command
-//! inventory, heterogeneous dispatch, and the generated shell
-//! surfaces. Domain operations and
+//! binary, and by clap again inside the Nushell plugin after argv
+//! reconstruction from the generated bridge tables), the
+//! hand-written clap tree, and heterogeneous dispatch. Domain
+//! operations and
 //! their concrete result types live in `ws-core`; handlers here
 //! convert transport arguments into core [`ws_core::requests`] and
 //! lift concrete results into the dispatch [`Outcome`].
 
 pub mod args;
-#[cfg(feature = "cli")]
+pub mod cli;
 pub mod cli_parse;
-pub mod codegen;
-pub mod command_spec;
 pub mod diagnostic;
 pub mod handlers;
 
