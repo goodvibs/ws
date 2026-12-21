@@ -230,11 +230,13 @@ fn cli_parser_edge_cases() {
     // Missing option values (end of argv; --json first so it is not eaten
     // as the missing value).
     assert!(usage(&["create", "--json", "x", "--group"]).contains("a value is required"));
-    assert!(usage(&["list", "--json", "-g"]).contains("a value is required"));
+    assert!(usage(&["list", "--json", "--kind"]).contains("a value is required"));
     // Duplicate occurrences are refused by clap — value options and
     // switches alike.
-    assert!(usage(&["list", "-g", "work", "--group", "work", "--json"])
-        .contains("cannot be used multiple times"));
+    assert!(
+        usage(&["list", "--kind", "repo", "--kind", "repo", "--json"])
+            .contains("cannot be used multiple times")
+    );
     assert!(usage(&["create", "x", "--git", "--git", "--json"])
         .contains("cannot be used multiple times"));
     // Unknown short in a bundle.

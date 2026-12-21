@@ -59,7 +59,7 @@ Use the standalone CLI (`--json` on data-returning commands) or `use ws` inside 
 
 ```sh
 ws list
-ws list --group personal --json
+ws list personal --json
 ws create notes --group personal
 ws path personal/notes
 ws worktree add feat/search --repo work/backend
@@ -70,7 +70,7 @@ ws rm personal/notes
 Inside Nushell (`use ws`):
 
 ```nu
-ws list --group personal
+ws list personal
 ws cd personal/notes
 ws status work/backend | where role == 'self' | ws exec --children {|w| $w.name }
 ```

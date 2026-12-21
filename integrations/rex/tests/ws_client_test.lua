@@ -404,6 +404,14 @@ local entries = M.list(nil, OPTS)
 check(#entries == 2 and entries[1].name == "ws1", "list decodes ws --json output")
 check(argv_eq(state.ws_calls[1], { "/fake/ws", "list", "--json" }), "list argv is assembled with --json last")
 
+reset()
+state.ws_queue = { { stdout = "[]" } }
+M.list({ group = "work", kind = "repo" }, OPTS)
+check(
+  argv_eq(state.ws_calls[1], { "/fake/ws", "list", "work", "--kind", "repo", "--json" }),
+  "list group is positional, kind stays a flag"
+)
+
 -- 2. diag decode: JSON error from ws surfaces its message, nothing created ----
 
 reset()

@@ -27,7 +27,7 @@ local WS_COMMANDS = {
 }
 
 local WS_FLAGS = {
-  list = { group = "--group", kind = "--kind" },
+  list = { kind = "--kind" },
   path = {},
   create = { group = "--group", git = "--git" },
   worktree_add = { repo = "--repo", base = "--base", parent = "--parent" },
@@ -361,7 +361,6 @@ end
 function M.list(filter_opts, setup_opts)
   local argv = argv_for("list")
   if filter_opts and filter_opts.group and trim(filter_opts.group) ~= "" then
-    table.insert(argv, WS_FLAGS.list.group)
     table.insert(argv, trim(filter_opts.group))
   end
   if filter_opts and filter_opts.kind and trim(filter_opts.kind) ~= "" then

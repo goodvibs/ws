@@ -58,8 +58,8 @@ impl std::str::FromStr for CompletionKindArg {
 #[cfg_attr(feature = "cli", derive(clap::Args))]
 #[nu_command(name = "list", description = "List discovered workspaces")]
 pub struct ListArgs {
-    #[arg(long, short = 'g', help = "Filter by configured group name")]
-    #[nu_arg(completion = "groups")]
+    #[arg(help = "Filter by configured group name")]
+    #[nu_arg(positional, completion = "groups")]
     pub group: Option<String>,
     #[arg(long, short = 'k', help = "Filter by kind (default, repo, worktree)")]
     #[nu_arg(completion = "kinds")]
@@ -371,14 +371,10 @@ mod tests {
     fn both_parsers_agree() {
         #[cfg(feature = "cli")]
         use crate::cli_parse::{ChildCmd, Cmd, WorktreeCmd};
-        let b = ListArgs::from_values(&values(
-            &[],
-            &[("group", text("work")), ("kind", text("repo"))],
-        ))
-        .unwrap();
+        let b = ListArgs::from_values(&values(&["work"], &[("kind", text("repo"))])).unwrap();
         #[cfg(feature = "cli")]
         assert_eq!(
-            match clap_cmd(&["list", "--group", "work", "--kind", "repo"]) {
+            match clap_cmd(&["list", "work", "--kind", "repo"]) {
                 Cmd::List(a) => a,
                 _ => panic!("list variant"),
             },

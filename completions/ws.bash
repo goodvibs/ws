@@ -40,8 +40,6 @@ _ws() {
         fi
         if [[ $w == -* ]]; then
             case "$cmd:$w" in
-            "list:--group") skip_next=1 ;;
-            "list:-g") skip_next=1 ;;
             "list:--kind") skip_next=1 ;;
             "list:-k") skip_next=1 ;;
             "create:--group") skip_next=1 ;;
@@ -82,7 +80,6 @@ _ws() {
     done
     COMPREPLY=()
     case "$cmd:$cur" in
-        "list:--group="*) _ws_complete_dynamic groups "${cur#*=}"; return ;;
         "list:--kind="*) _ws_complete_dynamic kinds "${cur#*=}"; return ;;
         "create:--group="*) _ws_complete_dynamic groups "${cur#*=}"; return ;;
         "child add:--parent="*) _ws_complete_dynamic targets "${cur#*=}"; return ;;
@@ -96,7 +93,6 @@ _ws() {
     fi
     eff_prev="${eff_prev%=}"
     case "$cmd:$eff_prev" in
-        "list:--group"|"list:-g" ) _ws_complete_dynamic groups "$cur"; return ;;
         "list:--kind"|"list:-k" ) _ws_complete_dynamic kinds "$cur"; return ;;
         "create:--group"|"create:-g" ) _ws_complete_dynamic groups "$cur"; return ;;
         "child add:--parent"|"child add:-p" ) _ws_complete_dynamic targets "$cur"; return ;;
@@ -111,7 +107,7 @@ _ws() {
             "") _ws_reply_words "-h" "--help" "-V" "--version" "--json" ;;
             "child") _ws_reply_words "-h" "--help" "--json" ;;
             "worktree") _ws_reply_words "-h" "--help" "--json" ;;
-            "list") _ws_reply_words "-h" "--help" "--group" "-g" "--kind" "-k" "--json" ;;
+            "list") _ws_reply_words "-h" "--help" "--kind" "-k" "--json" ;;
             "info") _ws_reply_words "-h" "--help" "--json" ;;
             "path") _ws_reply_words "-h" "--help" "--pick" "-p" "--lenient" "--json" ;;
             "create") _ws_reply_words "-h" "--help" "--group" "-g" "--git" "--json" ;;
@@ -129,7 +125,9 @@ _ws() {
         "") if [[ $pos == 0 ]]; then _ws_reply_words "list" "info" "path" "create" "child" "worktree" "rm" "status" "doctor" "help"; fi ;;
         "child") if [[ $pos == 0 ]]; then _ws_reply_words "add" "rm"; fi ;;
         "worktree") if [[ $pos == 0 ]]; then _ws_reply_words "add" "rm"; fi ;;
-        "list") ;;
+        "list")
+            if [[ $pos == 0 ]]; then _ws_complete_dynamic groups "$cur"; fi
+            ;;
         "info")
             if [[ $pos == 0 ]]; then _ws_complete_dynamic targets "$cur"; fi
             ;;

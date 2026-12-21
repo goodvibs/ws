@@ -92,8 +92,8 @@ complete -c ws -n '__fish_use_subcommand' -s V -l version -d 'Print version' -f
 complete -c ws -n '__fish_use_subcommand' -a 'list info path create child worktree rm status doctor help' -f
 complete -c ws -n '_ws_exact_path child' -a 'add rm' -f
 complete -c ws -n '_ws_exact_path worktree' -a 'add rm' -f
+complete -c ws -n '_ws_first_positional list -- --kind -k' -a '(ws complete groups)' -f
 complete -c ws -n '_ws_at_path list' -f
-complete -c ws -n '_ws_at_path list' -l group -s g -d 'Filter by configured group name' -r -f -a '(ws complete groups)'
 complete -c ws -n '_ws_at_path list' -l kind -s k -d 'Filter by kind (default, repo, worktree)' -r -f -a '(ws complete kinds)'
 complete -c ws -n '_ws_first_positional info --' -a '(ws complete targets)' -f
 complete -c ws -n '_ws_at_path info' -f

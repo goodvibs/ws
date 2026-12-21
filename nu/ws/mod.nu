@@ -56,10 +56,10 @@ const WS_VERSION = "0.1.0-alpha.0"
 
 # List discovered workspaces
 export def list [
-    --group (-g): string@complete-groups  # Filter by configured group name
-    --kind (-k): string@complete-kinds    # Filter by kind (default, repo, worktree)
+    group?: string@complete-groups      # Filter by configured group name
+    --kind (-k): string@complete-kinds  # Filter by kind (default, repo, worktree)
 ]: nothing -> list<record> {
-    ws-core-list --group=$group --kind=$kind
+    ws-core-list $group --kind=$kind
 }
 # Inspect a workspace and its children
 export def info [

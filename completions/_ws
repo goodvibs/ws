@@ -32,8 +32,6 @@ _ws() {
         fi
         if [[ $w == -* ]]; then
             case "$cmd:$w" in
-            "list:--group") skip_next=1 ;;
-            "list:-g") skip_next=1 ;;
             "list:--kind") skip_next=1 ;;
             "list:-k") skip_next=1 ;;
             "create:--group") skip_next=1 ;;
@@ -73,7 +71,6 @@ _ws() {
         fi
     done
     case "$cmd:$curword" in
-        "list:--group="*) _ws_dynamic_eq --group groups; return ;;
         "list:--kind="*) _ws_dynamic_eq --kind kinds; return ;;
         "create:--group="*) _ws_dynamic_eq --group groups; return ;;
         "child add:--parent="*) _ws_dynamic_eq --parent targets; return ;;
@@ -82,7 +79,6 @@ _ws() {
         "worktree add:--parent="*) _ws_dynamic_eq --parent targets; return ;;
     esac
     case "$cmd:$prevword" in
-        "list:--group"|"list:-g" ) _ws_dynamic groups ;;
         "list:--kind"|"list:-k" ) _ws_dynamic kinds ;;
         "create:--group"|"create:-g" ) _ws_dynamic groups ;;
         "child add:--parent"|"child add:-p" ) _ws_dynamic targets ;;
@@ -97,7 +93,7 @@ _ws() {
             "") _values 'flag' '-h' '--help[Show help]' '-V' '--version[Print version]' '--json[Emit one JSON value on stdout]' ;;
             "child") _values 'flag' '-h' '--help[Show help]' '--json[Emit one JSON value on stdout]' ;;
             "worktree") _values 'flag' '-h' '--help[Show help]' '--json[Emit one JSON value on stdout]' ;;
-            "list") _values 'flag' '-h' '--help[Show help]' '--group=[Filter by configured group name]' '-g' '--kind=[Filter by kind (default, repo, worktree)]' '-k' '--json[Emit one JSON value on stdout]' ;;
+            "list") _values 'flag' '-h' '--help[Show help]' '--kind=[Filter by kind (default, repo, worktree)]' '-k' '--json[Emit one JSON value on stdout]' ;;
             "info") _values 'flag' '-h' '--help[Show help]' '--json[Emit one JSON value on stdout]' ;;
             "path") _values 'flag' '-h' '--help[Show help]' '--pick[Interactively pick a workspace]' '-p' '--lenient[Resolve allowing a missing tail under a canonical prefix (for close-after-delete)]' '--json[Emit one JSON value on stdout]' ;;
             "create") _values 'flag' '-h' '--help[Show help]' '--group=[Create inside a configured group]' '-g' '--git[Initialize a git repository]' '--json[Emit one JSON value on stdout]' ;;
@@ -115,7 +111,9 @@ _ws() {
         "") (( pos == 0 )) && _values 'command' 'list' 'info' 'path' 'create' 'child' 'worktree' 'rm' 'status' 'doctor' 'help' ;;
         "child") (( pos == 0 )) && _values 'command' 'add' 'rm' ;;
         "worktree") (( pos == 0 )) && _values 'command' 'add' 'rm' ;;
-        "list") ;;
+        "list")
+            (( pos == 0 )) && _ws_dynamic groups
+            ;;
         "info")
             (( pos == 0 )) && _ws_dynamic targets
             ;;
