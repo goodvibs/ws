@@ -187,6 +187,23 @@ fi
 PATH=$saved_path
 grep -q 'ws-stub' "$tmp/home/.local/bin/ws" 2>/dev/null || err "installed ws is not the fake-cargo stub"
 [ -x "$tmp/home/.local/bin/ws" ] || err "installed ws is not executable"
+
+# Shell completions link with the CLI by default, into the
+# standard per-shell directories; --no-completions skips them.
+[ -L "$tmp/home/.config/fish/completions/ws.fish" ] || err "install.sh did not link the fish completion"
+[ -L "$tmp/home/.local/share/bash-completion/completions/ws" ] || err "install.sh did not link the bash completion"
+[ -L "$tmp/home/.zsh/completions/_ws" ] || err "install.sh did not link the zsh completion"
+rm -f "$tmp/home/.config/fish/completions/ws.fish" \
+    "$tmp/home/.local/share/bash-completion/completions/ws" \
+    "$tmp/home/.zsh/completions/_ws"
+PATH="$fakebin:$PATH"
+if ! run_install --no-completions; then
+    err "install.sh --no-completions failed:"; cat "$tmp/out" >&2
+fi
+PATH=$saved_path
+[ ! -e "$tmp/home/.config/fish/completions/ws.fish" ] || err "--no-completions linked the fish completion"
+[ ! -e "$tmp/home/.local/share/bash-completion/completions/ws" ] || err "--no-completions linked the bash completion"
+[ ! -e "$tmp/home/.zsh/completions/_ws" ] || err "--no-completions linked the zsh completion"
 if grep -aq '7501' "$tmp/out"; then
     err "install.sh emitted program status to non-TTY output"
 fi

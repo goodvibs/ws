@@ -7,6 +7,7 @@
 #   --no-nu         CLI only
 #   --no-cli        Nushell plugin/module only
 #   --no-autoload   skip the Nushell autoload shim
+#   --no-completions skip the bash/zsh/fish completion links
 #   --skip-build    reuse existing target/release binaries
 #   --rex           also symlink the Rex Lua plugin (opt-in)
 #   --skills        also symlink the agent skills (opt-in; the Rex
@@ -18,6 +19,9 @@
 #
 # Plugin registration stays explicit: this script prints the
 # command, it does not run it or edit your Nushell configuration.
+# Shell completions (bash/zsh/fish) link automatically with the
+# CLI unless --no-completions; startup-file hints are printed,
+# never written.
 # --rex only symlinks the plugin module; it never edits your Rex
 # entry file. The plugin binary is protocol-locked to
 # Nushell 0.117.0 (see crates/ws-nu/Cargo.toml).
@@ -26,13 +30,14 @@ set -eu
 
 usage() {
     printf '%s\n' \
-        "usage: ./install.sh [--no-nu] [--no-cli] [--no-autoload] [--skip-build] [--rex] [--skills]" \
-        "  (default installs the CLI and the Nushell plugin/module; --rex also links the Rex plugin; --skills also links the agent skills, plus the Rex skill with --rex)"
+        "usage: ./install.sh [--no-nu] [--no-cli] [--no-autoload] [--no-completions] [--skip-build] [--rex] [--skills]" \
+        "  (default installs the CLI and the Nushell plugin/module; --rex also links the Rex plugin; --skills also links the agent skills, plus the Rex skill with --rex; shell completions link with the CLI unless --no-completions)"
 }
 
 want_cli=1
 want_nu=1
 want_autoload=1
+want_completions=1
 want_rex=0
 want_skills=0
 skip_build=0
@@ -41,6 +46,7 @@ for arg in "$@"; do
         --no-nu) want_nu=0 ;;
         --no-cli) want_cli=0 ;;
         --no-autoload) want_autoload=0 ;;
+        --no-completions) want_completions=0 ;;
         --skip-build) skip_build=1 ;;
         --rex) want_rex=1 ;;
         --skills) want_skills=1 ;;
@@ -259,6 +265,39 @@ fi
 # 2. Standalone CLI.
 if [ "$want_cli" = 1 ]; then
     copy_exe "$release/ws" "$local_bin/ws"
+fi
+
+# Shell completions for bash/zsh/fish (with the CLI; they call the
+# installed `ws` for live candidates, and Nushell needs none).
+# Symlinked from this checkout like the Nushell module, so a
+# `git pull` + re-run refreshes them; uninstall is deleting the
+# three links. fish and bash-completion pick their directories up
+# automatically; zsh needs the directory on fpath, which the
+# installer only reports (it never edits shell startup files).
+if [ "$want_cli" = 1 ] && [ "$want_completions" = 1 ]; then
+    if [ -n "${XDG_CONFIG_HOME:-}" ]; then
+        fish_comp_dir=$XDG_CONFIG_HOME/fish/completions
+    else
+        fish_comp_dir=$home/.config/fish/completions
+    fi
+    if [ -n "${XDG_DATA_HOME:-}" ]; then
+        bash_comp_dir=$XDG_DATA_HOME/bash-completion/completions
+    else
+        bash_comp_dir=$home/.local/share/bash-completion/completions
+    fi
+    zsh_comp_dir=$home/.zsh/completions
+    # bash-completion autoloads files named by command (`ws`),
+    # so the linked name drops the source file's `.bash` suffix.
+    link_force "$repo_root/completions/ws.fish" "$fish_comp_dir/ws.fish"
+    link_force "$repo_root/completions/ws.bash" "$bash_comp_dir/ws"
+    link_force "$repo_root/completions/_ws" "$zsh_comp_dir/_ws"
+    printf 'Note: bash completions auto-load only when bash-completion is enabled;\n'
+    printf '  otherwise add `source %s/ws` to your bash startup file.\n' "$bash_comp_dir"
+    # No zsh probe: asking an interactive zsh for $fpath would
+    # source the user's ~/.zshrc (prompts, tmux auto-attach, slow
+    # frameworks) — the installer never runs interactive shells.
+    printf 'Note: zsh completions need %s on fpath. If it is not there yet,\n' "$zsh_comp_dir"
+    printf '  add once to ~/.zshrc:\n  fpath=(%s $fpath)\n  autoload -Uz compinit && compinit\n' "$zsh_comp_dir"
 fi
 
 # 3. Nushell module + plugin binary.
