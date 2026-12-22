@@ -1,4 +1,4 @@
--- Rex integration for `ws` (workspace & worktree sessions).
+-- Rex integration for `ws` (workspace sessions).
 --
 -- Usage in ~/.config/rex/init.lua:
 --   require("ws_rex").setup({ ws_bin = "/path/to/ws" })
@@ -24,15 +24,11 @@ local WS_COMMANDS = {
   path = { "path" },
   complete = { "complete" },
   create = { "create" },
-  worktree_add = { "add-worktree" },
-  mv = { "mv" },
 }
 
 local WS_FLAGS = {
-  list = { kind = "--kind" },
   path = {},
   create = { git = "--git" },
-  worktree_add = { repo = "--repo", base = "--base", parent = "--parent" },
 }
 
 local function argv_for(key)
@@ -387,16 +383,8 @@ end
 
 -- Core workspace & session operations -----------------------------------------
 
-function M.list(filter_opts, setup_opts)
-  local argv = argv_for("list")
-  if filter_opts and filter_opts.group and trim(filter_opts.group) ~= "" then
-    table.insert(argv, trim(filter_opts.group))
-  end
-  if filter_opts and filter_opts.kind and trim(filter_opts.kind) ~= "" then
-    table.insert(argv, WS_FLAGS.list.kind)
-    table.insert(argv, trim(filter_opts.kind))
-  end
-  return run_ws_json(argv, setup_opts) or {}
+function M.list(setup_opts)
+  return run_ws_json(argv_for("list"), setup_opts) or {}
 end
 
 local function interactive(ctx)
@@ -593,82 +581,6 @@ function M.open(ctx, target, open_opts, opts)
   return result
 end
 
-function M.create_worktree(ctx, repo, branch, base, parent, agent_opts, setup_opts)
-  repo = trim(repo)
-  branch = trim(branch)
-  if repo == "" then
-    error("Repository target is required", 0)
-  end
-  if branch == "" then
-    error("Branch name is required", 0)
-  end
-
-  validate_launch(agent_opts, setup_opts)
-
-  local argv = argv_for("worktree_add")
-  table.insert(argv, branch)
-  table.insert(argv, WS_FLAGS.worktree_add.repo)
-  table.insert(argv, repo)
-  if base ~= nil and trim(base) ~= "" then
-    table.insert(argv, WS_FLAGS.worktree_add.base)
-    table.insert(argv, trim(base))
-  end
-  if parent ~= nil and trim(parent) ~= "" then
-    table.insert(argv, WS_FLAGS.worktree_add.parent)
-    table.insert(argv, trim(parent))
-  end
-
-  local created = run_ws_json(argv, setup_opts)
-  if created == nil or created.path == nil then
-    error("ws add-worktree did not return a workspace path", 0)
-  end
-
-  local target = nil
-  local repo_ns = repo:match("^([^:/]+):")
-  if parent ~= nil and trim(parent) ~= "" then
-    target = trim(parent) .. "/" .. basename(created.path)
-  elseif created.group ~= nil and trim(created.group) ~= "" and created.name ~= nil and trim(created.name) ~= "" then
-    target = created.group .. ":" .. created.name
-  elseif repo_ns ~= nil and created.name ~= nil and trim(created.name) ~= "" then
-    -- Fallback (core returned no group for the sibling): it
-    -- resolves under the repo's namespace only when that group
-    -- is a scan group whose root holds the sibling. An explicit
-    -- group (conventionally `pins`) lists fixed paths and does
-    -- not contain the new sibling. Probe resolvability instead
-    -- of special-casing any group name.
-    local candidate = repo_ns .. ":" .. created.name
-    local probe_ok, resolved = pcall(workspace_path, candidate, setup_opts)
-    if probe_ok and resolved == created.path then
-      target = candidate
-    end
-  end
-  local result, failure = attempt_open(ctx, target, { agent = agent_opts }, setup_opts, created.path)
-  if not result then
-    local guidance = failure.message .. "\nWorktree was created at: " .. created.path
-    if (failure.kind == "pre_rpc" or failure.kind == "rejected") and failure.target ~= nil and failure.target ~= "" then
-      guidance = guidance
-        .. "\nFix the layout/session error and retry with: rex do workspace_session_open path="
-        .. shell_quote(failure.target)
-    end
-    error(guidance, 0)
-  end
-  return result
-end
-
--- Move a workspace to a new qualified target (`ws mv`): both
--- spellings are exact `group:name` targets (the destination may be
--- nested, `group:parent/name`). Returns the decoded moved-workspace
--- JSON; `ws` errors surface as Lua errors via run_ws_json.
-function M.move_workspace(source, dest, opts)
-  if trim(source) == "" or trim(dest) == "" then
-    error("ws mv requires a source and a destination group:name target", 0)
-  end
-  local argv = argv_for("mv")
-  table.insert(argv, trim(source))
-  table.insert(argv, trim(dest))
-  return run_ws_json(argv, opts)
-end
-
 -- Action & keybinding registration --------------------------------------------
 
 local function icon_for_kind(kind)
@@ -703,9 +615,9 @@ function M.setup(opts)
   end
 
   rex.action {
-    name = "workspace_session_open",
-    title = "Open Workspace Session (Target)",
-    description = "Create a new Rex session for the given workspace target (group:name; always creates; duplicates allowed).",
+    name = "session_in_existing_workspace",
+    title = "New Session in Existing Workspace (Target)",
+    description = "Create a new Rex session in the given existing workspace (group:name target; always creates; duplicates allowed).",
     args = {
       path = "string",
       agent_model = "string?",
@@ -729,12 +641,12 @@ function M.setup(opts)
   }
 
   rex.action {
-    name = "workspace_session_picker",
-    title = "Open Workspace Session",
-    description = "Choose a workspace and create a new Rex session for it.",
-    keywords = "workspace project repo worktree switch open",
+    name = "session_in_picked_workspace",
+    title = "New Session in Picked Workspace",
+    description = "Pick an existing workspace and create a new Rex session in it.",
+    keywords = "workspace project repo session new create",
     run = function(ctx)
-      local entries = M.list(nil, opts)
+      local entries = M.list(opts)
       if #entries == 0 then
         error(M.empty_picker_guidance(), 0)
       end
@@ -751,7 +663,7 @@ function M.setup(opts)
       end
 
       local chosen, why, detail = rex.ui.pick {
-        title = "Open Workspace Session",
+        title = "New Session in Picked Workspace",
         placeholder = "Filter workspaces…",
         items = items,
       }
@@ -767,9 +679,9 @@ function M.setup(opts)
   }
 
   rex.action {
-    name = "workspace_session_create",
-    title = "New Workspace Session",
-    description = "Create a new workspace directory (optionally with git init) and open its Rex session.",
+    name = "session_in_new_workspace",
+    title = "New Session in New Workspace",
+    description = "Create a new workspace directory (optionally with git init) and a new Rex session in it.",
     keywords = "workspace new create scratch folder repo session",
     run = function(ctx)
       local group_items = {}
@@ -842,7 +754,7 @@ function M.setup(opts)
         local guidance = failure.message .. "\nWorkspace directory was created at: " .. created.path
         if failure.kind == "pre_rpc" or failure.kind == "rejected" then
           guidance = guidance
-            .. "\nFix the layout/session error and retry with: rex do workspace_session_open path="
+            .. "\nFix the layout/session error and retry with: rex do session_in_existing_workspace path="
             .. shell_quote(target)
         end
         error(guidance, 0)
@@ -851,116 +763,19 @@ function M.setup(opts)
     end,
   }
 
-  rex.action {
-    name = "worktree_session_create",
-    title = "Create Worktree Session (Target)",
-    description = "Create a git worktree via ws and open a Rex session for it.",
-    args = {
-      repo = "string",
-      branch = "string",
-      base = "string?",
-      parent = "string?",
-      agent_model = "string?",
-      agent_mode = "string?",
-      agent_prompt = "string?",
-    },
-    run = function(ctx, args)
-      return M.create_worktree(ctx, args.repo, args.branch, args.base, args.parent, {
-        model = args.agent_model,
-        mode = args.agent_mode,
-        prompt = args.agent_prompt,
-      }, opts)
-    end,
-  }
-
-  rex.action {
-    name = "workspace_move",
-    title = "Move Workspace (Target)",
-    description = "Move a workspace to a new qualified target via ws mv (group:name, optionally nested group:parent/name).",
-    keywords = "workspace move rename regroup",
-    args = {
-      source = "string",
-      dest = "string",
-    },
-    run = function(_ctx, args)
-      for key in pairs(args) do
-        if key ~= "source" and key ~= "dest" then
-          error("unknown option: " .. tostring(key), 0)
-        end
-      end
-      return M.move_workspace(args.source, args.dest, opts)
-    end,
-  }
-
-  rex.action {
-    name = "worktree_session_new",
-    title = "New Worktree Session",
-    description = "Create a sibling git worktree for a repo and open its Rex session.",
-    keywords = "worktree branch new create session",
-    run = function(ctx)
-      local repos = M.list({ kind = "repo" }, opts)
-      if #repos == 0 then
-        error("No git repositories found.\n\n" .. M.empty_picker_guidance(), 0)
-      end
-
-      local items = {}
-      for _, entry in ipairs(repos) do
-        table.insert(items, {
-          id = qualified_target(entry),
-          title = entry.name,
-          subtitle = tilde_path(entry.path),
-          icon = "folder",
-          detail = entry.group,
-        })
-      end
-
-      local repo_target, why, detail = rex.ui.pick {
-        title = "New Worktree: Choose Repository",
-        placeholder = "Filter repositories…",
-        items = items,
-      }
-      if repo_target == nil then
-        if why == "cancelled" then
-          return
-        end
-        error("Repository picker failed (" .. tostring(why) .. (detail and (": " .. detail) or "") .. ")", 0)
-      end
-
-      local branch, input_why, input_detail = rex.ui.input {
-        title = "New Worktree Branch (" .. repo_target .. ")",
-        placeholder = "feat/my-branch",
-      }
-      if branch == nil then
-        if input_why == "cancelled" then
-          return
-        end
-        error(
-          "Branch prompt failed (" .. tostring(input_why) .. (input_detail and (": " .. input_detail) or "") .. ")",
-          0
-        )
-      end
-
-      return M.create_worktree(ctx, repo_target, branch, nil, nil, nil, opts)
-    end,
-  }
-
   local bindings = opts.bindings
   if bindings == nil then
     bindings = {
       picker = "ctrl+shift+[KeyP]",
-      worktree_new = "ctrl+shift+[KeyW]",
     }
   end
 
   if type(bindings) == "table" then
     if bindings.picker then
-      rex.bind(bindings.picker, "workspace_session_picker")
-    end
-    if bindings.worktree_new then
-      rex.bind(bindings.worktree_new, "worktree_session_new")
+      rex.bind(bindings.picker, "session_in_picked_workspace")
     end
     if bindings.create then
-      rex.bind(bindings.create, "workspace_session_create")
+      rex.bind(bindings.create, "session_in_new_workspace")
     end
   end
 end

@@ -400,17 +400,9 @@ reset()
 state.ws_queue = {
   { stdout = '[{"name":"ws1","path":"/ws1"},{"name":"ws2","path":"/ws2"}]' },
 }
-local entries = M.list(nil, OPTS)
+local entries = M.list(OPTS)
 check(#entries == 2 and entries[1].name == "ws1", "list decodes ws --json output")
 check(argv_eq(state.ws_calls[1], { "/fake/ws", "list", "--json" }), "list argv is assembled with --json last")
-
-reset()
-state.ws_queue = { { stdout = "[]" } }
-M.list({ group = "work", kind = "repo" }, OPTS)
-check(
-  argv_eq(state.ws_calls[1], { "/fake/ws", "list", "work", "--kind", "repo", "--json" }),
-  "list group is positional, kind stays a flag"
-)
 
 -- 2. diag decode: JSON error from ws surfaces its message, nothing created ----
 
@@ -505,7 +497,7 @@ check(
 
 reset()
 M.setup(OPTS)
-local open_action = state.actions.workspace_session_open
+local open_action = state.actions.session_in_existing_workspace
 check(open_action ~= nil, "open action registered by setup")
 local act_ok, act_err = pcall(open_action.run, nil, { path = "/ws1", session_id = "s1" })
 check(not act_ok and contains(act_err, "unknown option: session_id"), "registered open action rejects unknown options")
@@ -593,87 +585,6 @@ check(
   "unattended open creates without queueing a select"
 )
 
--- 11. create_worktree: argv, success, outcome-specific failure guidance -------
-
-reset()
-state.ws_queue = {
-  { stdout = '{"path":"/wt1","name":"api--feat-x","group":"g","kind":"worktree"}' },
-}
-local wt = M.create_worktree(nil, "g:api", "feat/x", nil, nil, nil, OPTS)
-check(wt.session_id == "s-auto-1" and wt.path == "/wt1", "create_worktree opens the new worktree")
-check(
-  argv_eq(state.ws_calls[1], { "/fake/ws", "add-worktree", "feat/x", "--repo", "g:api", "--json" }),
-  "add-worktree argv assembled with --json last"
-)
-
-reset()
-state.ws_queue = {
-  { stdout = '{"path":"/wt1","name":"api--feat-x","group":"g","kind":"worktree"}' },
-}
-local exploding_layout_opts = {
-  ws_bin = "/fake/ws",
-  layout = function()
-    error("layout exploded", 0)
-  end,
-}
-local pre_ok, pre_err = pcall(M.create_worktree, nil, "g:api", "feat/x", nil, nil, nil, exploding_layout_opts)
-check(not pre_ok and contains(pre_err, "layout exploded"), "pre-RPC failure surfaces the layout diagnostic")
-check(contains(pre_err, "Worktree was created at: /wt1"), "pre-RPC failure reports the created worktree")
-check(
-  contains(pre_err, "rex do workspace_session_open path=g:api--feat-x"),
-  "pre-RPC failure recommends reopening the worktree by qualified target"
-)
-
-reset()
-state.ws_queue = {
-  { stdout = '{"path":"/wt1","name":"api--feat-x","group":"g","kind":"worktree"}' },
-}
-state.create_queue = { { throw = "connection lost" } }
-local uwt_ok, uwt_err = pcall(M.create_worktree, nil, "g:api", "feat/x", nil, nil, nil, OPTS)
-check(
-  not uwt_ok and contains(uwt_err, "may have been created"),
-  "uncertain create in worktree flow warns a session may exist"
-)
-check(contains(uwt_err, "Worktree was created at: /wt1"), "uncertain failure still reports the created worktree")
-check(not contains(uwt_err, "retry with:"), "uncertain failure does not unconditionally recommend reopening")
-check(rpc_count("session.create") == 1, "uncertain worktree open creates at most once")
-
-reset()
-state.ws_queue = {
-  { stdout = '{"path":"/wt1","name":"api--feat-x","group":"g","kind":"worktree"}' },
-}
-state.create_queue = { { err = { code = "conflict", message = "session conflict" } } }
-local rej_wt_ok, rej_wt_err = pcall(M.create_worktree, nil, "g:api", "feat/x", nil, nil, nil, OPTS)
-check(not rej_wt_ok and contains(rej_wt_err, "retry with:"), "rejected worktree open recommends retrying")
-check(
-  contains(rej_wt_err, "rex do workspace_session_open path=g:api--feat-x"),
-  "rejected retry guidance carries the qualified target"
-)
-
-reset()
-state.ws_queue = {
-  { stdout = '{"path":"/wt1","name":"api--feat-x","kind":"worktree"}' },
-  { stdout = "/wt1\n" },
-}
-local probe_wt = M.create_worktree(nil, "g:api", "feat/x", nil, nil, nil, OPTS)
-check(probe_wt.session_id == "s-auto-1", "group-less created record probes resolvability and opens")
-check(
-  argv_eq(state.ws_calls[2], { "/fake/ws", "path", "g:api--feat-x" }),
-  "fallback probes ws path for the derived target"
-)
-
-reset()
-state.ws_queue = {
-  { stdout = '{"path":"/wt1","name":"api--feat-x","kind":"worktree"}' },
-  { code = 1, stderr = "error: workspace not found: pins:api--feat-x" },
-}
-local pins_wt = M.create_worktree(nil, "pins:api", "feat/x", nil, nil, nil, OPTS)
-check(pins_wt.session_id == "s-auto-1", "explicit-repo sibling opens by path when the derived target does not resolve")
-check(
-  argv_eq(state.ws_calls[2], { "/fake/ws", "path", "pins:api--feat-x" }),
-  "explicit-repo fallback probes before falling back to path"
-)
-
 -- 12. picker: creates on pick, detail without session indicators, cancel ------
 
 reset()
@@ -683,7 +594,7 @@ state.ws_queue = {
   { stdout = "/ws1\n" },
 }
 state.pick_queue = { "g:ws1" }
-local picker_action = state.actions.workspace_session_picker
+local picker_action = state.actions.session_in_picked_workspace
 check(picker_action ~= nil, "picker action registered by setup")
 local picked = picker_action.run(nil)
 check(picked.session_id == "s-auto-1", "picker pick creates a fresh session")
@@ -697,13 +608,13 @@ M.setup(OPTS)
 state.ws_queue = {
   { stdout = '[{"name":"ws1","path":"/ws1","kind":"default"}]' },
 }
-local cancelled = state.actions.workspace_session_picker.run(nil)
+local cancelled = state.actions.session_in_picked_workspace.run(nil)
 check(cancelled == nil and rpc_count("session.create") == 0, "picker cancel creates nothing")
 
 reset()
 M.setup(OPTS)
 state.ws_queue = { { stdout = "[]" } }
-local empty_ok, empty_err = pcall(state.actions.workspace_session_picker.run, nil)
+local empty_ok, empty_err = pcall(state.actions.session_in_picked_workspace.run, nil)
 check(not empty_ok and contains(empty_err, "No workspaces found"), "empty picker shows discovery guidance")
 
 -- 13. agent validation, before any ws/RPC traffic ----------------------------
@@ -760,7 +671,7 @@ state.ws_queue = {
   { stdout = "/personal/my-idea\n" },
 }
 state.pick_queue = { "personal", "my-idea", "git" }
-local create_action = state.actions.workspace_session_create
+local create_action = state.actions.session_in_new_workspace
 check(create_action ~= nil, "create action registered by setup")
 local create_result = create_action.run(nil)
 check(create_result.session_id == "s-auto-1", "create session opens after creation")
@@ -784,43 +695,12 @@ check(
 reset()
 M.setup(OPTS)
 state.ws_queue = { { stdout = "" } }
-local no_groups_ok, no_groups_err = pcall(state.actions.workspace_session_create.run, nil)
+local no_groups_ok, no_groups_err = pcall(state.actions.session_in_new_workspace.run, nil)
 check(
   not no_groups_ok and contains(no_groups_err, "No ws groups configured"),
   "create session with no configured groups fails with guidance"
 )
 check(rpc_count("session.create") == 0, "no-groups create session creates nothing")
-
--- 19. move_workspace: qualified argv passthrough, empty rejected locally ------
-
-reset()
-state.ws_queue = {
-  { stdout = '{"name":"api","path":"/personal/task/api","group":"personal","source":"/work/api"}' },
-}
-local moved = M.move_workspace("work:api", "personal:task/api", OPTS)
-check(
-  argv_eq(state.ws_calls[1], { "/fake/ws", "mv", "work:api", "personal:task/api", "--json" }),
-  "mv argv is source then dest qualified targets with --json last"
-)
-check(
-  moved ~= nil and moved.path == "/personal/task/api" and moved.source == "/work/api",
-  "move_workspace returns the decoded moved workspace"
-)
-
-reset()
-local mv_ok, mv_err = pcall(M.move_workspace, "", "personal:task/api", OPTS)
-check(not mv_ok and contains(mv_err, "source and a destination"), "move_workspace rejects an empty source before exec")
-check(#state.ws_calls == 0, "rejected mv executes nothing")
-
-reset()
-M.setup(OPTS)
-state.ws_queue = { { stdout = '{"name":"api","path":"/personal/api"}' } }
-local action_moved = state.actions.workspace_move.run(nil, { source = "work:api", dest = "personal:api" })
-check(action_moved ~= nil and action_moved.path == "/personal/api", "workspace_move action delegates to move_workspace")
-check(
-  argv_eq(state.ws_calls[1], { "/fake/ws", "mv", "work:api", "personal:api", "--json" }),
-  "workspace_move action argv is source then dest"
-)
 
 if failures > 0 then
   print(failures .. " check(s) failed")
