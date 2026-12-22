@@ -89,8 +89,7 @@ end
 complete -c ws -s h -l help -d 'Show help' -f
 complete -c ws -l json -d 'Emit one JSON value on stdout' -f
 complete -c ws -n '__fish_use_subcommand' -s V -l version -d 'Print version' -f
-complete -c ws -n '__fish_use_subcommand' -a 'list info path create child worktree rm status doctor help' -f
-complete -c ws -n '_ws_exact_path child' -a 'add rm' -f
+complete -c ws -n '__fish_use_subcommand' -a 'list info path create worktree rm mv status doctor help' -f
 complete -c ws -n '_ws_exact_path worktree' -a 'add rm' -f
 complete -c ws -n '_ws_first_positional list -- --kind -k' -a '(ws complete groups)' -f
 complete -c ws -n '_ws_at_path list' -f
@@ -101,18 +100,9 @@ complete -c ws -n '_ws_first_positional path --' -a '(ws complete targets)' -f
 complete -c ws -n '_ws_at_path path' -f
 complete -c ws -n '_ws_at_path path' -l pick -s p -d 'Interactively pick a workspace' -f
 complete -c ws -n '_ws_at_path path' -l lenient -d 'Resolve allowing a missing tail under a canonical prefix (for close-after-delete)' -f
-complete -c ws -n '_ws_first_positional create --' -a '(ws complete scan-groups)' -f
+complete -c ws -n '_ws_first_positional create --' -a '(ws complete groups)' -f
 complete -c ws -n '_ws_at_path create' -f
 complete -c ws -n '_ws_at_path create' -l git -d 'Initialize a git repository' -f
-complete -c ws -n '_ws_first_positional child add -- --parent -p' -a '(ws complete targets)' -f
-complete -c ws -n '_ws_at_path child add' -f
-complete -c ws -n '_ws_at_path child add' -l parent -s p -d 'Parent workspace (group:name)' -r -f -a '(ws complete targets)'
-complete -c ws -n '_ws_first_positional child rm -- --parent -p' -a '(ws complete targets)' -f
-complete -c ws -n '_ws_at_path child rm' -f
-complete -c ws -n '_ws_at_path child rm' -l parent -s p -d 'Parent workspace (group:name)' -r -f -a '(ws complete targets)'
-complete -c ws -n '_ws_at_path child rm' -l delete -d 'Also remove the child directory on disk' -f
-complete -c ws -n '_ws_at_path child rm' -l force -s f -d 'Force removal of a dirty worktree or git repository' -f
-complete -c ws -n '_ws_at_path child rm' -l dry-run -d 'Preview the removal without mutating anything' -f
 complete -c ws -n '_ws_at_path worktree add' -l repo -s r -d 'Source repository (group:name)' -r -f -a '(ws complete targets)'
 complete -c ws -n '_ws_at_path worktree add' -l base -s b -d 'Base ref for new branches' -r
 complete -c ws -n '_ws_at_path worktree add' -l parent -s p -d 'Parent workspace (group:name) to place the worktree inside as a contained child' -r -f -a '(ws complete targets)'
@@ -125,6 +115,9 @@ complete -c ws -n '_ws_at_path rm' -f
 complete -c ws -n '_ws_at_path rm' -l recursive -s r -d 'Remove contained children before the workspace' -f
 complete -c ws -n '_ws_at_path rm' -l force -s f -d 'Force removal of dirty worktrees or git repositories' -f
 complete -c ws -n '_ws_at_path rm' -l dry-run -d 'Preview the removal without mutating anything' -f
+complete -c ws -n '_ws_first_positional mv --' -a '(ws complete targets)' -f
+complete -c ws -n '_ws_at_path mv' -f
+complete -c ws -n '_ws_at_path mv' -l dry-run -d 'Preview the move without mutating anything' -f
 complete -c ws -n '_ws_first_positional status --' -a '(ws complete targets)' -f
 complete -c ws -n '_ws_at_path status' -f
 complete -c ws -n '_ws_at_path doctor' -f

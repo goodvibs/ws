@@ -455,7 +455,7 @@ impl Serializer for KeySerializer {
 mod tests {
     use super::*;
     use ws_core::types::{
-        Check, Child, ChildRmResult, Effect, EffectKind, Kind, Preview, StatusRole, StatusRow,
+        Check, Effect, EffectKind, Kind, MoveResult, Preview, StatusRole, StatusRow, Workspace,
     };
 
     fn span() -> Span {
@@ -527,22 +527,34 @@ mod tests {
     }
 
     #[test]
-    fn child_rm_flatten_merges_in_place() {
-        let result = ChildRmResult {
-            child: Child {
-                name: "kid".to_string(),
-                path: "/p/kid".to_string(),
-                raw_path: "kid".to_string(),
-                kind: Kind::Worktree,
-                missing: false,
+    fn move_result_flatten_merges_in_place() {
+        let result = MoveResult {
+            workspace: Workspace {
+                name: "api".to_string(),
+                entry: "/p/api".to_string(),
+                path: "/p/api".to_string(),
+                group: Some("work".to_string()),
+                kind: Kind::Default,
+                modified: None,
+                children: Some(vec![]),
+                manifest_error: None,
             },
-            deleted: true,
-            effects: vec![],
+            source: "work:api".to_string(),
         };
         let v = to_value(&result, span()).unwrap();
         assert_eq!(
             keys(&v),
-            ["name", "path", "raw_path", "kind", "missing", "deleted", "effects"]
+            [
+                "name",
+                "entry",
+                "path",
+                "group",
+                "kind",
+                "modified",
+                "children",
+                "manifest_error",
+                "source"
+            ]
         );
     }
 

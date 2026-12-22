@@ -11,7 +11,7 @@ use ws_commands::cli_parse::{self, CliParse, Cmd};
 use ws_commands::Outcome;
 use ws_core::context::Context;
 use ws_core::error::{WsError, WsResult};
-use ws_core::types::{ChildRmOutcome, RemovalOutcome};
+use ws_core::types::{MoveOutcome, RemovalOutcome};
 
 /// The CLI failure channel for domain errors: the error plus
 /// whether `--json` was requested (JSON diagnostic on stderr).
@@ -124,13 +124,12 @@ fn render(outcome: &Outcome, json: bool) {
         match outcome {
             Outcome::Workspaces(rows) => print_json(rows),
             Outcome::Workspace(rec) => print_json(rec),
-            Outcome::Child(child) => print_json(child),
             Outcome::Statuses(rows) => print_json(rows),
             Outcome::Checks(checks) => print_json(checks),
             Outcome::Removal(RemovalOutcome::Preview(pr)) => print_json(pr),
             Outcome::Removal(RemovalOutcome::Done(r)) => print_json(r),
-            Outcome::ChildRm(ChildRmOutcome::Preview(pr)) => print_json(pr),
-            Outcome::ChildRm(ChildRmOutcome::Done(r)) => print_json(r),
+            Outcome::Move(MoveOutcome::Preview(pr)) => print_json(pr),
+            Outcome::Move(MoveOutcome::Done(r)) => print_json(r),
             Outcome::Text(text) => println!("{text}"),
             Outcome::Completions(items) => print_json(items),
         }

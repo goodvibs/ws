@@ -1,6 +1,6 @@
 # ws
 
-`ws` manages workspace directories, Git repositories, linked worktrees, and explicitly registered child workspaces. It is implemented in Rust as a standalone CLI (`ws`) with a native Nushell plugin; an optional Rex plugin drives the CLI.
+`ws` manages workspace directories, Git repositories, linked worktrees, and nested child workspaces. It is implemented in Rust as a standalone CLI (`ws`) with a native Nushell plugin; an optional Rex plugin drives the CLI.
 
 ## Install
 
@@ -43,20 +43,21 @@ Create `~/.config/ws/config.toml` (or set `WS_CONFIG` / `XDG_CONFIG_HOME`):
 [groups]
 work = "~/Developer/Work"
 personal = "~/Developer/Personal"
-pins = ["~/notes", "~/dotfiles"]
 
 [worktree]
 separator = "--"
 include_file = ".worktreeinclude"
 ```
 
-A group value is either a string — a root directory whose direct
-children are the group's workspaces — or an array of paths, an
-*explicit* group whose listed directories are its workspaces,
-each named by its basename (`pins = ["~/notes"]` gives
-`pins:notes`). Explicit groups are how you register scattered
-single workspaces; `pins` is just the conventional name for one.
-Group and explicit paths must be absolute or `~`.
+Each group value is a root directory path (absolute or `~`
+after expansion); its direct children are the group's
+workspaces. A directory outside every root is not discoverable:
+move it under a root, or symlink it into one (for a fixed path
+like `~/.dotfiles`, invert the symlink — real directory in a
+root, symlink at the old path). Configs using the removed
+explicit-list form (`pins = [...]` under `[groups]`, or a
+top-level `pins` key) fail with `invalid_config` migration
+guidance.
 
 ## Usage
 
@@ -68,8 +69,9 @@ ws list personal --json
 ws create personal:notes
 ws path personal:notes
 ws worktree add feat/search --repo work:backend
-ws child add shared --parent work:backend
+ws create work:backend/shared
 ws rm personal:notes
+ws mv work:backend personal:task/backend
 ```
 
 Inside Nushell (`use ws`):
@@ -80,17 +82,17 @@ ws cd personal:notes
 ws status work:backend | where role == 'self' | ws exec --children {|w| $w.name }
 ```
 
-Targets are always qualified: `group:name` selects an entry of a configured group — a direct child of a scan root, or a listed path of an explicit group (conventionally `pins:name`). A target may append a nested path with `/` (`work:cli/subdir`) — that is the only path-like spelling: bare names, absolute paths, `~` paths, and relative paths are rejected, so a target means the same thing from every working directory. `ws create` takes only a `group:name` target into a scan group — there is no `--group` flag and no arbitrary-path creation; to register a directory outside a group root, list it in an explicit group in config. `ws path` requires a qualified target (or `--pick`). `ws path` prints the canonical directory; `ws info` and `ws list` retain the selected alias name. In Nushell, `ws exec` passes the workspace record as both `$in` and the closure argument. Piped status rows marked `missing` are skipped. `cd` and `exec` are module-only commands.
+Targets are always qualified: `group:name` selects a direct child of a configured group root. A target may append a nested path with `/` (`work:cli/subdir`) — that is the only path-like spelling: bare names, absolute paths, `~` paths, and relative paths are rejected, so a target means the same thing from every working directory. `ws create` takes a qualified target only — there is no `--group` flag and no arbitrary-path creation. The nested form (`work:backend/shared`) requires the parent chain to already exist, creates only the leaf, and registers it in its immediate parent. To register an existing directory under a group root, move (or symlink) it there, then `ws mv` it into place. `ws mv <source> <dest>` renames a workspace to a new qualified target — another group, another name, or nested inside a workspace (`work:api` → `personal:task/api`), registering a contained child there and detaching from the old parent; both spellings are exact qualified targets, cross-filesystem moves are refused, and linked worktrees inside the moved tree are repaired (`--dry-run` previews the rename, Git repairs, and manifest edits). `ws path` requires a qualified target (or `--pick`). `ws path` prints the canonical directory; `ws info` and `ws list` retain the selected alias name. In Nushell, `ws exec` passes the workspace record as both `$in` and the closure argument. Piped status rows marked `missing` are skipped. `cd` and `exec` are module-only commands.
 
 A new worktree branch starts from the selected checkout's local HEAD unless `--base` is given (an existing local branch is reused; an existing same-name remote branch is the alternative source). There is no implicit fetch.
 
 ## Children and safe removal
 
-Children are contained-only: every child lives strictly inside its parent workspace, addressed by a relative path in the parent's `.ws.toml` (`api`, `tools/cli`). `ws child add <relative-path> --parent group:name` registers one; containment is derived from the manifest structure and re-checked at parse, registration, removal, and `ws doctor` time — there is no external or "non-owned" child and no stored `owned` flag on records. Manifests written by earlier versions may carry an absolute `path` and/or an `owned = ...` key: the `owned` key is ignored by the parser, but an absolute or escaping path loads as `invalid_manifest`. Rewrite the entry as a relative path inside the parent (or remove it if the directory is genuinely external — list it in an explicit group instead), then re-run; `ws doctor` names the offending manifest. Reads never rewrite manifests.
+Children are contained-only: every child lives strictly inside its parent workspace, addressed by a relative path in the parent's `.ws.toml` (`api`, `tools/cli`). registration happens three ways — nested `ws create`, `ws mv` into a workspace, and `ws worktree add --parent` — and there is no way to adopt an existing directory into a manifest directly; containment is derived from the manifest structure and re-checked at parse, registration, removal, and `ws doctor` time — there is no external or "non-owned" child and no stored `owned` flag on records. Manifests written by earlier versions may carry an absolute `path` and/or an `owned = ...` key: the `owned` key is ignored by the parser, but an absolute or escaping path loads as `invalid_manifest`. Rewrite the entry as a relative path inside the parent (or remove it if the directory is genuinely external — move it under a group root instead), then re-run; `ws doctor` names the offending manifest. Reads never rewrite manifests. Deleting a registered workspace with `ws rm` detaches its registration automatically — including when the directory is already gone, which reports `removed: false`. There is no standalone detach: to unregister a directory without deleting it, hand-edit `.ws.toml`.
 
 Removal is planned, checked, then executed once per invocation (`ws rm --dry-run` prints the same plan without touching anything). Contained descendants are removed first. An unregistered clone inside a removed directory is ordinary content and is consumed with it (the preview says so via `consumes_contents`). `--force` permits deleting a repo or dirty worktree, not a protected path. A repo cannot be removed while it still has linked worktrees outside the plan.
 
-If removal stops after a filesystem or Git error, already-deleted data is not rolled back. The `partial` diagnostic lists `completed`, `pending`, and `uncertain` effects. Fix the cause and retry the same command: retry replans from current disk state (there are no receipts or journals). A replacement recreated at a still-registered contained path may be removed on retry if it passes the fresh checks; a wholly missing target is `not_found`.
+If removal stops after a filesystem or Git error, already-deleted data is not rolled back. The `partial` diagnostic lists `completed`, `pending`, and `uncertain` effects. Fix the cause and retry the same command: retry replans from current disk state (there are no receipts or journals). A replacement recreated at a still-registered contained path may be removed on retry if it passes the fresh checks; a wholly missing, unregistered target is `not_found`, while a missing but still-registered target just detaches (`removed: false`).
 
 Removal does not depend on your current directory — there is no "can't remove the workspace you're standing in" guard. `ws` refuses to physically delete your home directory, the filesystem root, or configured group roots (including by deleting a containing directory). `ws rm` of a final symlink unlinks only that alias. For `ws worktree rm`, pass the worktree's qualified target; its branch is kept.
 
@@ -98,7 +100,7 @@ Removal does not depend on your current directory — there is no "can't remove 
 
 ## Worktree setup
 
-`ws worktree add` requires `--repo group:name` (no current-directory inference) and takes no explicit destination: the checkout lands as a sibling of the repo (`<repo>-<slug>`) by default, or inside a parent workspace with `--parent` as a contained child named after the repo (`<parent>/<repo>`, erroring if taken). Sibling placement requires the repo's main checkout to be a direct entry of a scan group root — for a repo listed in an explicit group (or nested deeper), use `--parent`, since an unaddressable sibling would have no qualified target.
+`ws worktree add` requires `--repo group:name` (no current-directory inference) and takes no explicit destination: the checkout lands as a sibling of the repo (`<repo>-<slug>`) by default, or inside a parent workspace with `--parent` as a contained child named after the repo (`<parent>/<repo>`, erroring if taken).
 
 Use `.worktreeinclude` in the source repo to copy local files such as ignored dotfiles into a new worktree. Safe leaf symlinks are copied as links; symlinks escaping the checkout are skipped. A copy or parent-registration error fails the add; `ws` cleans up the worktree and unchanged branch it created, or reports what still needs attention.
 

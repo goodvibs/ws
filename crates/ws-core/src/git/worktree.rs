@@ -5,7 +5,7 @@
 use crate::context::Context;
 use crate::error::{WsError, WsResult};
 use std::ffi::OsString;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use super::exec::run;
 use super::parse::{parse_worktree_list, WorktreeRegistration};
@@ -219,6 +219,23 @@ pub fn remove_created_worktree(
     force: bool,
 ) -> Result<(), String> {
     worktree_remove_at(ctx, main, dir, force)
+}
+
+/// `git worktree repair -- <paths...>` from the main checkout:
+/// rewrite each named worktree's `.git` file and the matching
+/// `gitdir` backlink so Git finds the worktree at its current
+/// location. Used by `mv` after a rename moved worktrees and/or
+/// their main checkout; callers pass the post-move paths.
+pub fn repair_worktree(ctx: &Context, main: &Path, worktrees: &[PathBuf]) -> WsResult<()> {
+    let mut args: Vec<OsString> = vec!["worktree".into(), "repair".into(), "--".into()];
+    for p in worktrees {
+        args.push(p.as_os_str().into());
+    }
+    let out = ctx.git_runner.run(Some(main), &args, false);
+    if !out.success() {
+        return Err(WsError::git_failed(out.stderr_text()));
+    }
+    Ok(())
 }
 
 /// Unset every local config value for `key`. Exit 5 ("no key") is

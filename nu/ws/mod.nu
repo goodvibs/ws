@@ -1,4 +1,4 @@
-# Workspace manager for Nushell: discovered groups (scan and explicit),
+# Workspace manager for Nushell: discovered groups,
 # contained `.ws.toml` children, git worktrees, and guarded removal —
 # returned as structured
 # values by the native plugin for Nushell itself to render.
@@ -9,10 +9,10 @@
 #
 # Shell-owned extras live here: `main`/`help` entry points, `cd`, scoped
 # `exec`, and the interactive picker behind `path --pick`. Group
-# commands (`child`, `worktree`) are generated from the command tree
+# commands (`worktree`) are generated from the command tree
 # like every leaf.
 
-use complete.nu [complete-targets complete-groups complete-kinds complete-scan-groups]
+use complete.nu [complete-targets complete-groups complete-kinds]
 
 def pick-workspace []: nothing -> record {
     let items = (ws-core-list)
@@ -107,27 +107,10 @@ def ws-core-path-value [
 }
 # Create a new workspace directory
 export def create [
-    target: string@complete-scan-groups  # New workspace as group:name
-    --git                                # Initialize a git repository
+    target: string@complete-groups  # New workspace as group:name
+    --git                           # Initialize a git repository
 ]: nothing -> record {
     ws-core-create $target --git=$git
-}
-# Attach an existing directory as a child
-export def "child add" [
-    target: string@complete-targets         # Child directory inside the parent (path relative to parent, or group:name)
-    --parent (-p): string@complete-targets  # Parent workspace (group:name)
-]: nothing -> record {
-    ws-core-child-add $target --parent=$parent
-}
-# Detach (and optionally delete) a child workspace
-export def "child rm" [
-    target: string@complete-targets         # Child path relative to the parent (or a qualified group:name target)
-    --parent (-p): string@complete-targets  # Parent workspace (group:name)
-    --delete                                # Also remove the child directory on disk
-    --force (-f)                            # Force removal of a dirty worktree or git repository
-    --dry-run                               # Preview the removal without mutating anything
-]: nothing -> record {
-    ws-core-child-rm $target --parent=$parent --delete=$delete --force=$force --dry-run=$dry_run
 }
 # Create a linked git worktree
 export def "worktree add" [
@@ -155,6 +138,14 @@ export def rm [
 ]: nothing -> record {
     ws-core-rm $target --recursive=$recursive --force=$force --dry-run=$dry_run
 }
+# Move a workspace to a new group:name target
+export def mv [
+    source: string@complete-targets  # Workspace target to move (group:name)
+    dest: string@complete-targets    # Destination as group:name (optionally nested group:parent/name)
+    --dry-run                        # Preview the move without mutating anything
+]: nothing -> record {
+    ws-core-mv $source $dest --dry-run=$dry_run
+}
 # Show structured git status for a workspace and children
 export def status [
     target: string@complete-targets  # Workspace target (group:name)
@@ -164,10 +155,6 @@ export def status [
 # Run health checks on configuration and workspaces
 export def doctor []: nothing -> list<record> {
     ws-core-doctor
-}
-# `ws child` subcommands: child add, child rm.
-export def child [] {
-    error make {msg: "usage: ws child add|rm ...", code: "usage"}
 }
 # `ws worktree` subcommands: worktree add, worktree rm.
 export def worktree [] {
@@ -186,7 +173,7 @@ export def main [
 }
 
 # Show module help, or native Nushell help for a command/group topic
-# (`ws help`, `ws help child add`, ...), mirroring the
+# (`ws help`, `ws help worktree add`, ...), mirroring the
 # standalone CLI's `help` command for this shell's actual surface —
 # including Nu-only commands (`cd`, `exec`) and excluding CLI-only
 # flags (`--json`) the Nu wrappers do not accept. Bare `ws help` is

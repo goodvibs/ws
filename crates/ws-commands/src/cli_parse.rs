@@ -16,14 +16,14 @@ use ws_core::context::Context;
 use ws_core::error::{ErrorCode, WsError, WsResult};
 
 use ws_core::requests::{
-    ChildAddRequest, ChildRmRequest, CompleteRequest, CreateRequest, ListRequest, RmRequest,
-    TargetRequest, WorktreeAddRequest, WorktreePlacement, WorktreeRmRequest,
+    CompleteRequest, CreateRequest, ListRequest, MoveRequest, RmRequest, TargetRequest,
+    WorktreeAddRequest, WorktreePlacement, WorktreeRmRequest,
 };
 
 use crate::diagnostic::Diagnostic;
 use crate::Outcome;
 
-pub use crate::cli::{ChildCmd, Cli, Cmd, WorktreeCmd};
+pub use crate::cli::{Cli, Cmd, WorktreeCmd};
 
 /// The outcome of parsing one argv: rendered help text (front door
 /// prints it to stdout, exit 0), a version request (front door
@@ -178,25 +178,6 @@ pub fn execute(ctx: &Context, cmd: Cmd) -> WsResult<Outcome> {
                 git: args.git,
             },
         )?)),
-        Cmd::Child { cmd } => match cmd {
-            ChildCmd::Add(args) => Ok(Outcome::Child(ws_core::ops::child_add(
-                ctx,
-                &ChildAddRequest {
-                    target: args.target,
-                    parent: args.parent,
-                },
-            )?)),
-            ChildCmd::Rm(args) => Ok(Outcome::ChildRm(ws_core::removal::child_remove(
-                ctx,
-                &ChildRmRequest {
-                    target: args.target,
-                    parent: args.parent,
-                    delete: args.delete,
-                    force: args.force,
-                    dry_run: args.dry_run,
-                },
-            )?)),
-        },
         Cmd::Worktree { cmd } => match cmd {
             WorktreeCmd::Add(args) => Ok(Outcome::Workspace(ws_core::worktree::worktree_add(
                 ctx,
@@ -225,6 +206,14 @@ pub fn execute(ctx: &Context, cmd: Cmd) -> WsResult<Outcome> {
                 target: args.target,
                 recursive: args.recursive,
                 force: args.force,
+                dry_run: args.dry_run,
+            },
+        )?)),
+        Cmd::Move(args) => Ok(Outcome::Move(ws_core::move_workspace::move_workspace(
+            ctx,
+            &MoveRequest {
+                source: args.source,
+                dest: args.dest,
                 dry_run: args.dry_run,
             },
         )?)),
@@ -260,7 +249,7 @@ mod tests {
             Ok(CliParse::Help(_))
         ));
         assert!(matches!(
-            parse(&argv(&["help", "child", "add"])),
+            parse(&argv(&["help", "worktree", "add"])),
             Ok(CliParse::Help(_))
         ));
         assert!(matches!(
@@ -271,7 +260,7 @@ mod tests {
 
         // Bare root and bare group are failures (stderr, exit 2 at
         // the front door), with the clean fixed JSON message.
-        for parts in [&[] as &[&str], &["child"] as &[&str]] {
+        for parts in [&[] as &[&str], &["worktree"] as &[&str]] {
             let failure = parse(&argv(parts)).err().expect("bare invocation fails");
             assert!(!failure.json);
             assert_eq!(failure.diagnostic.code, ErrorCode::Usage);
@@ -310,7 +299,7 @@ mod tests {
             &["--json", "list"] as &[&str],
             &["list", "--json"] as &[&str],
             &["path", "--json"] as &[&str],
-            &["child", "--json", "add", "kid", "--parent", "work:task"] as &[&str],
+            &["worktree", "--json", "add", "feat", "--repo", "work:api"] as &[&str],
         ] {
             match parse(&argv(parts)) {
                 Ok(CliParse::Run { json, .. }) => assert!(json, "{parts:?}"),

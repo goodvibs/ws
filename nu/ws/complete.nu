@@ -12,6 +12,3 @@ export def complete-kinds []: nothing -> list<string> {
     try { ws-core-complete kinds } catch { [] }
 }
 
-export def complete-scan-groups []: nothing -> list<string> {
-    try { ws-core-complete scan-groups } catch { [] }
-}

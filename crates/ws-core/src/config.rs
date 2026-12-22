@@ -4,25 +4,14 @@ use crate::paths;
 use std::path::PathBuf;
 use toml_edit::{DocumentMut, Item, Value};
 
-/// How a configured group obtains its entries. Either way every
-/// entry is addressed uniformly as `group:name` (with an optional
-/// `/nested/path` suffix); there is no second namespace for
-/// individually listed workspaces — a "pins" group is simply an
-/// explicit group conventionally named `pins`.
-#[derive(Debug, Clone, PartialEq)]
-pub enum GroupKind {
-    /// Scan a root directory: each direct child is an entry.
-    /// The root is absolute (`~` expanded at load).
-    Scan(PathBuf),
-    /// Explicit member list: each listed path (absolute, `~`
-    /// expanded at load) is an entry, named by its basename.
-    Explicit(Vec<PathBuf>),
-}
-
 #[derive(Debug, Clone)]
 pub struct Config {
-    /// (name, kind) in file order.
-    pub groups: Vec<(String, GroupKind)>,
+    /// (name, scan root) in file order. Roots are absolute (`~`
+    /// expanded at load); each direct child of a root is an entry
+    /// of that group. There is no explicit-list group kind — a
+    /// workspace outside every root is not discoverable until it
+    /// is moved (or symlinked) under one.
+    pub groups: Vec<(String, PathBuf)>,
     pub separator: String,
     pub include_file: String,
 }
@@ -38,46 +27,14 @@ impl Default for Config {
 }
 
 impl Config {
-    pub fn group_kind(&self, name: &str) -> Option<&GroupKind> {
-        self.groups.iter().find(|(n, _)| n == name).map(|(_, k)| k)
-    }
-    /// The scan root of a group: `Some` only for scan groups.
-    /// Explicit groups have no root directory — `ws create`
-    /// cannot place new workspaces in them.
     pub fn group_root(&self, name: &str) -> Option<PathBuf> {
-        match self.group_kind(name) {
-            Some(GroupKind::Scan(root)) => Some(root.clone()),
-            _ => None,
-        }
+        self.groups
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, r)| r.clone())
     }
     pub fn group_names(&self) -> Vec<String> {
         self.groups.iter().map(|(n, _)| n.clone()).collect()
-    }
-    pub fn is_explicit_group(&self, name: &str) -> bool {
-        matches!(self.group_kind(name), Some(GroupKind::Explicit(_)))
-    }
-    /// Every explicitly listed entry as `(group, path)`, in file
-    /// order. Explicit entries are known workspaces by spelling
-    /// alone, even when the path does not currently exist.
-    pub fn explicit_entries(&self) -> Vec<(String, PathBuf)> {
-        let mut out = Vec::new();
-        for (name, kind) in &self.groups {
-            if let GroupKind::Explicit(paths) = kind {
-                for path in paths {
-                    out.push((name.clone(), path.clone()));
-                }
-            }
-        }
-        out
-    }
-    /// The explicit group listing `path`, if any.
-    pub fn explicit_group_of(&self, path: &std::path::Path) -> Option<String> {
-        for (name, p) in self.explicit_entries() {
-            if p == path {
-                return Some(name);
-            }
-        }
-        None
     }
     /// Every namespace a qualified target may start with: exactly
     /// the configured group names.
@@ -148,91 +105,32 @@ fn absolute_path(ctx: &Context, raw: &str) -> Option<PathBuf> {
     }
 }
 
-/// The entry name of an explicitly listed path: its basename.
-/// Config load validates it with `paths::is_direct_name`, so a
-/// listed path always yields a usable `group:name` spelling.
-pub(crate) fn explicit_entry_name(path: &std::path::Path) -> Option<String> {
-    path.file_name()
-        .and_then(|n| n.to_str())
-        .map(|n| n.to_string())
-}
-
-/// Parse one `[groups]` value: a string is a scan root, an array
-/// of strings is an explicit entry list (entry name = basename).
+/// Parse one `[groups]` value: a directory path string naming a
+/// scan root. Array values (the removed explicit-list form) are
+/// a config error with migration guidance.
 fn parse_group(ctx: &Context, name: &str, item: &Item, cfg: &mut Config, errors: &mut Vec<String>) {
     if !valid_group_name(name) {
         errors.push(format!("invalid group name: '{name}'"));
         return;
     }
-    match item.as_value() {
-        Some(Value::Array(arr)) => {
-            let mut paths: Vec<PathBuf> = Vec::new();
-            for el in arr.iter() {
-                let Value::String(s) = el else {
-                    errors.push(format!(
-                        "groups.{name} must contain only nonempty directory path strings"
-                    ));
-                    continue;
-                };
-                let raw = s.value();
-                if raw.trim().is_empty() || raw.contains('\0') {
-                    errors.push(format!(
-                        "groups.{name} must contain only nonempty directory path strings"
-                    ));
-                    continue;
-                }
-                let Some(abs) = absolute_path(ctx, raw) else {
-                    errors.push(format!(
-                        "groups.{name} entry '{raw}' must be an absolute or ~ directory path"
-                    ));
-                    continue;
-                };
-                let Some(entry_name) = explicit_entry_name(&abs) else {
-                    errors.push(format!(
-                        "groups.{name} entry '{raw}' has no usable entry name (basename must be a simple directory name)"
-                    ));
-                    continue;
-                };
-                if !paths::is_direct_name(&entry_name) {
-                    errors.push(format!(
-                        "groups.{name} entry '{raw}' has no usable entry name (basename must be a simple directory name)"
-                    ));
-                    continue;
-                }
-                if let Some(existing) = paths
-                    .iter()
-                    .find(|p| explicit_entry_name(p).as_deref() == Some(entry_name.as_str()))
-                {
-                    errors.push(format!(
-                        "groups.{name} entries '{}' and '{raw}' share the entry name '{entry_name}'",
-                        existing.display()
-                    ));
-                    continue;
-                }
-                paths.push(abs);
-            }
-            if arr.is_empty() {
-                errors.push(format!(
-                    "groups.{name} must be a nonempty directory path string or array of directory paths"
-                ));
-            } else if !paths.is_empty() {
-                cfg.groups
-                    .push((name.to_string(), GroupKind::Explicit(paths)));
+    if matches!(item.as_value(), Some(Value::Array(_))) {
+        errors.push(format!(
+            "groups.{name} must be a directory path string (explicit path lists were removed; move those directories under a group root)"
+        ));
+        return;
+    }
+    match item.as_str() {
+        Some(root) if !root.trim().is_empty() && !root.contains('\0') => {
+            match absolute_path(ctx, root) {
+                Some(abs) => cfg.groups.push((name.to_string(), abs)),
+                None => errors.push(format!(
+                    "groups.{name} must be an absolute or ~ directory path"
+                )),
             }
         }
-        _ => match item.as_str() {
-            Some(root) if !root.trim().is_empty() && !root.contains('\0') => {
-                match absolute_path(ctx, root) {
-                    Some(abs) => cfg.groups.push((name.to_string(), GroupKind::Scan(abs))),
-                    None => errors.push(format!(
-                        "groups.{name} must be an absolute or ~ directory path"
-                    )),
-                }
-            }
-            _ => errors.push(format!(
-                "groups.{name} must be a nonempty directory path string or array of directory paths"
-            )),
-        },
+        _ => errors.push(format!(
+            "groups.{name} must be a nonempty directory path string"
+        )),
     }
 }
 
@@ -247,14 +145,14 @@ fn validate(ctx: &Context, doc: &DocumentMut) -> (Config, Vec<String>) {
                 parse_group(ctx, name, item, &mut cfg, &mut errors);
             }
         }
-        Some(_) => errors
-            .push("groups must be a table of directory paths or explicit path arrays".to_string()),
+        Some(_) => errors.push("groups must be a table of directory paths".to_string()),
     }
 
     if doc.get("pins").is_some() {
         errors.push(
-            "top-level pins is no longer supported; list pinned workspaces as an explicit \
-             group under [groups], e.g. pins = [\"~/notes\"]"
+            "top-level pins is no longer supported; pinned workspaces were removed — move \
+             those directories under a group root instead (for a fixed path like ~/.dotfiles, \
+             invert the symlink: real directory in a root, symlink at the old path)"
                 .to_string(),
         );
     }
@@ -427,7 +325,6 @@ mod tests {
             "[groups]\n\
              work = \"~/git\"\n\
              plain = \"/srv/ws\"\n\
-             pins = [\"~/pin1\", \"/abs/pin2\"]\n\
              [worktree]\n\
              separator = \"--wt--\"\n\
              include_file = \"sub/.env\"\n",
@@ -436,21 +333,8 @@ mod tests {
         assert_eq!(
             cfg.groups,
             vec![
-                (
-                    "work".to_string(),
-                    GroupKind::Scan(PathBuf::from("/home/u/git"))
-                ),
-                (
-                    "plain".to_string(),
-                    GroupKind::Scan(PathBuf::from("/srv/ws"))
-                ),
-                (
-                    "pins".to_string(),
-                    GroupKind::Explicit(vec![
-                        PathBuf::from("/home/u/pin1"),
-                        PathBuf::from("/abs/pin2"),
-                    ]),
-                ),
+                ("work".to_string(), PathBuf::from("/home/u/git")),
+                ("plain".to_string(), PathBuf::from("/srv/ws")),
             ]
         );
         assert_eq!(cfg.separator, "--wt--");
@@ -475,24 +359,16 @@ mod tests {
                 "top-level pins is no longer supported",
             ),
             (
-                "[groups]\npins = [\"relative/path\"]\n",
-                "must be an absolute or ~ directory path",
+                "[groups]\npins = [\"~/notes\"]\n",
+                "explicit path lists were removed",
             ),
             (
                 "[groups]\nwork = \"relative/path\"\n",
                 "groups.work must be an absolute or ~ directory path",
             ),
             (
-                "[groups]\npins = [\"/a/notes\", \"/b/notes\"]\n",
-                "share the entry name 'notes'",
-            ),
-            (
-                "[groups]\npins = [\"/same\", \"/same\"]\n",
-                "share the entry name 'same'",
-            ),
-            (
                 "[groups]\npins = []\n",
-                "must be a nonempty directory path string or array of directory paths",
+                "explicit path lists were removed",
             ),
             (
                 "[worktree]\nseparator = \"a/b\"\n",
@@ -515,15 +391,11 @@ mod tests {
 
     #[test]
     fn validate_keeps_valid_subset_alongside_errors() {
-        let (cfg, errors) =
-            validate_str("[groups]\npins = [\"/good\"]\nbad = 3\nwork = \"/srv\"\nempty = \"\"\n");
+        let (cfg, errors) = validate_str("[groups]\nwork = \"/srv\"\nbad = 3\nempty = \"\"\n");
         assert_eq!(errors.len(), 2, "{errors:?}");
         assert_eq!(
-            cfg.explicit_entries(),
-            vec![("pins".to_string(), PathBuf::from("/good"))]
+            cfg.groups,
+            vec![("work".to_string(), PathBuf::from("/srv"))]
         );
-        assert_eq!(cfg.groups.len(), 2);
-        assert_eq!(cfg.groups[0].0, "pins");
-        assert_eq!(cfg.groups[1].0, "work");
     }
 }

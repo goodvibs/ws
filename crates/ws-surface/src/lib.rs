@@ -61,15 +61,13 @@ pub fn overlays() -> Overlays {
             ("list", "kind", "kinds"),
             ("info", "target", "targets"),
             ("path", "target", "targets"),
-            ("create", "target", "scan-groups"),
-            ("child add", "target", "targets"),
-            ("child add", "parent", "targets"),
-            ("child rm", "target", "targets"),
-            ("child rm", "parent", "targets"),
+            ("create", "target", "groups"),
             ("worktree add", "repo", "targets"),
             ("worktree add", "parent", "targets"),
             ("worktree rm", "target", "targets"),
             ("rm", "target", "targets"),
+            ("mv", "source", "targets"),
+            ("mv", "dest", "targets"),
             ("status", "target", "targets"),
         ]),
         output_kinds: vec![("path".to_string(), OutputKind::Text)],
@@ -102,7 +100,7 @@ mod tests {
             .iter()
             .find(|p| p.id == "target")
             .expect("create target positional");
-        assert_eq!(target.completion.as_deref(), Some("scan-groups"));
+        assert_eq!(target.completion.as_deref(), Some("groups"));
         let path = tree
             .leaves
             .iter()

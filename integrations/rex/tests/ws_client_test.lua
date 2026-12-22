@@ -748,7 +748,7 @@ check(
   "bare fallback PATH is deduplicated with no prepend"
 )
 
--- 15. create session: groups come from `ws complete scan-groups` (not from
+-- 15. create session: groups come from `ws complete groups` (not from
 --     existing entries), and creation argv is the qualified group:name.
 reset()
 M.setup(OPTS)
@@ -765,8 +765,8 @@ check(create_action ~= nil, "create action registered by setup")
 local create_result = create_action.run(nil)
 check(create_result.session_id == "s-auto-1", "create session opens after creation")
 check(
-  argv_eq(state.ws_calls[1], { "/fake/ws", "complete", "scan-groups" }),
-  "create session lists configured scan groups via complete scan-groups"
+  argv_eq(state.ws_calls[1], { "/fake/ws", "complete", "groups" }),
+  "create session lists configured groups via complete groups"
 )
 check(
   argv_eq(state.ws_calls[2], { "/fake/ws", "create", "personal:my-idea", "--git", "--json" }),
@@ -786,10 +786,41 @@ M.setup(OPTS)
 state.ws_queue = { { stdout = "" } }
 local no_groups_ok, no_groups_err = pcall(state.actions.workspace_session_create.run, nil)
 check(
-  not no_groups_ok and contains(no_groups_err, "No ws scan groups configured"),
+  not no_groups_ok and contains(no_groups_err, "No ws groups configured"),
   "create session with no configured groups fails with guidance"
 )
 check(rpc_count("session.create") == 0, "no-groups create session creates nothing")
+
+-- 19. move_workspace: qualified argv passthrough, empty rejected locally ------
+
+reset()
+state.ws_queue = {
+  { stdout = '{"name":"api","path":"/personal/task/api","group":"personal","source":"/work/api"}' },
+}
+local moved = M.move_workspace("work:api", "personal:task/api", OPTS)
+check(
+  argv_eq(state.ws_calls[1], { "/fake/ws", "mv", "work:api", "personal:task/api", "--json" }),
+  "mv argv is source then dest qualified targets with --json last"
+)
+check(
+  moved ~= nil and moved.path == "/personal/task/api" and moved.source == "/work/api",
+  "move_workspace returns the decoded moved workspace"
+)
+
+reset()
+local mv_ok, mv_err = pcall(M.move_workspace, "", "personal:task/api", OPTS)
+check(not mv_ok and contains(mv_err, "source and a destination"), "move_workspace rejects an empty source before exec")
+check(#state.ws_calls == 0, "rejected mv executes nothing")
+
+reset()
+M.setup(OPTS)
+state.ws_queue = { { stdout = '{"name":"api","path":"/personal/api"}' } }
+local action_moved = state.actions.workspace_move.run(nil, { source = "work:api", dest = "personal:api" })
+check(action_moved ~= nil and action_moved.path == "/personal/api", "workspace_move action delegates to move_workspace")
+check(
+  argv_eq(state.ws_calls[1], { "/fake/ws", "mv", "work:api", "personal:api", "--json" }),
+  "workspace_move action argv is source then dest"
+)
 
 if failures > 0 then
   print(failures .. " check(s) failed")

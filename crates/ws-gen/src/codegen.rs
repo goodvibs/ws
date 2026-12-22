@@ -53,20 +53,6 @@ const HOST_TABLE: &[(&str, HostLeaf)] = &[
         },
     ),
     (
-        "child add",
-        HostLeaf {
-            nu_return: "record",
-            shell_owned: false,
-        },
-    ),
-    (
-        "child rm",
-        HostLeaf {
-            nu_return: "record",
-            shell_owned: false,
-        },
-    ),
-    (
         "worktree add",
         HostLeaf {
             nu_return: "record",
@@ -82,6 +68,13 @@ const HOST_TABLE: &[(&str, HostLeaf)] = &[
     ),
     (
         "rm",
+        HostLeaf {
+            nu_return: "record",
+            shell_owned: false,
+        },
+    ),
+    (
+        "mv",
         HostLeaf {
             nu_return: "record",
             shell_owned: false,
@@ -145,7 +138,7 @@ fn path_starts_with(path: &[String], prefix: &[&str]) -> bool {
     path.len() >= prefix.len() && path[..prefix.len()].iter().zip(prefix).all(|(a, b)| a == b)
 }
 
-/// Tree prefixes that are groups, not leaves (`child`, `worktree`),
+/// Tree prefixes that are groups, not leaves (`worktree`),
 /// in first-appearance order.
 fn tree_groups(tree: &TreeSpec) -> Vec<Vec<String>> {
     let leaves = visible_leaves(tree);
@@ -223,8 +216,8 @@ fn completion_suffix(completion: Option<&str>) -> String {
 /// duplicating flags. Nu-excluded arguments (transport-only flags)
 /// are absent from the wrappers.
 ///
-/// Group commands (`child`, `worktree`) exist because Nushell has
-/// no implicit group nodes: a bare `ws child` otherwise falls
+/// Group commands (`worktree`) exist because Nushell has
+/// no implicit group nodes: a bare `ws worktree` otherwise falls
 /// through to module `main` and dies in the parser as an extra
 /// positional before any `ws` code runs. Accepted divergence: the
 /// binary's bare-group errors are clap-rendered (stderr, exit 2),
@@ -1262,12 +1255,7 @@ mod tests {
     fn generated_region_covers_groups() {
         let tree = test_tree();
         let region = mod_nu_region(&tree);
-        for needle in [
-            "export def child [] {",
-            "usage: ws child add|rm ...",
-            "export def worktree [] {",
-            "usage: ws worktree add|rm ...",
-        ] {
+        for needle in ["export def worktree [] {", "usage: ws worktree add|rm ..."] {
             assert!(region.contains(needle), "region missing {needle:?}");
         }
     }
@@ -1315,7 +1303,7 @@ mod tests {
         assert!(!zsh_completions(&tree).contains("'complete'"));
         assert!(
             fish_completions(&tree)
-                .contains("-a 'list info path create child worktree rm status doctor help'"),
+                .contains("-a 'list info path create worktree rm mv status doctor help'"),
             "fish root candidates exclude hidden complete"
         );
         // Advisor regression cases: bash Readline inserts after `=`, so the
@@ -1375,7 +1363,7 @@ mod tests {
             "bash root offers --json"
         );
         assert!(
-            bash.contains("\"child\") _ws_reply_words \"-h\" \"--help\" \"--json\""),
+            bash.contains("\"worktree\") _ws_reply_words \"-h\" \"--help\" \"--json\""),
             "bash group prefix offers --json"
         );
         let path_at = bash
@@ -1390,7 +1378,7 @@ mod tests {
             "zsh offers --json"
         );
         assert!(
-            zsh.contains("\"child\") _values 'flag' '-h' '--help[Show help]' '--json"),
+            zsh.contains("\"worktree\") _values 'flag' '-h' '--help[Show help]' '--json"),
             "zsh group prefix offers --json"
         );
         let path_at = zsh

@@ -102,7 +102,7 @@ fn cli_json_flow_and_path_contract() {
 }
 
 #[test]
-fn cli_child_delete_partial_json_when_detach_is_refused() {
+fn cli_rm_delete_partial_json_when_detach_is_refused() {
     let fx = Fixture::new();
     let out = fx.run(&["create", "work:proj", "--json"]);
     assert!(
@@ -129,15 +129,7 @@ fn cli_child_delete_partial_json_when_detach_is_refused() {
     std::fs::create_dir_all(locks.parent().unwrap()).unwrap();
     std::fs::write(&locks, "not a directory").unwrap();
 
-    let out = fx.run(&[
-        "child",
-        "rm",
-        "inner",
-        "--parent",
-        "work:proj",
-        "--delete",
-        "--json",
-    ]);
+    let out = fx.run(&["rm", "work:proj/inner", "--json"]);
     assert_eq!(
         out.status.code(),
         Some(1),
@@ -164,7 +156,7 @@ fn cli_child_delete_partial_json_when_detach_is_refused() {
         "registration remains for retry"
     );
     // Retry choreography (fix the lock, detach only) is owned by
-    // the core test `child_delete_partial_when_detach_fails_then_retry_detaches`.
+    // the core test `rm_partial_when_detach_fails_then_retry_detaches`.
 }
 
 #[test]
@@ -292,7 +284,6 @@ fn cli_help_surface() {
         &["help", "list"][..],
         &["worktree", "add", "--help"][..],
         &["help", "worktree", "add"][..],
-        &["child", "--help"][..],
         &["rm", "--help"][..],
     ] {
         let out = fx.run(args);
@@ -334,15 +325,23 @@ fn cli_help_surface() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    for group in ["child", "worktree"] {
-        let out = fx.run(&[group]);
-        assert_eq!(out.status.code(), Some(2), "{group}");
-        assert!(
-            String::from_utf8_lossy(&out.stderr).contains(&format!("Usage: ws {group}")),
-            "{group}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
+    let group = "worktree";
+    let out = fx.run(&[group]);
+    assert_eq!(out.status.code(), Some(2), "{group}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains(&format!("Usage: ws {group}")),
+        "{group}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // `ws child` no longer exists: unknown subcommand, exit 2.
+    let out = fx.run(&["child"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("unrecognized subcommand 'child'"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 
     // Unknown command suggests the closest match (clap's tip), exit 2.
     let out = fx.run(&["lst"]);

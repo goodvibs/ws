@@ -4,7 +4,7 @@
 
 use ws_commands::Outcome;
 use ws_core::error::WsError;
-use ws_core::types::{ChildRmOutcome, Preview, RemovalOutcome, Workspace};
+use ws_core::types::{MoveOutcome, MovePreview, Preview, RemovalOutcome, Workspace};
 
 /// Aligned column table: widths sized to the widest cell (header
 /// included), two-space gutters, last column unpadded.
@@ -62,6 +62,17 @@ pub fn section(title: &str, body: &str) -> String {
         .collect::<Vec<_>>()
         .join("\n");
     format!("{title}:\n{indented}")
+}
+
+fn move_preview(p: &MovePreview) -> String {
+    let mut chunks = vec![format!("dry-run: {} -> {}", p.source, p.dest)];
+    if !p.repairs.is_empty() {
+        chunks.push(section("git repairs", &items(&p.repairs)));
+    }
+    if !p.manifest_edits.is_empty() {
+        chunks.push(section("manifest edits", &items(&p.manifest_edits)));
+    }
+    chunks.join("\n")
 }
 
 /// One diagnostic: `error: <message>`.
@@ -154,7 +165,6 @@ pub fn outcome(outcome: &Outcome) -> String {
             }
             chunks.join("\n")
         }
-        Outcome::Child(child) => child.path.clone(),
         Outcome::Text(text) => text.clone(),
         Outcome::Statuses(rows) => {
             let cells: Vec<Vec<String>> = rows
@@ -217,11 +227,16 @@ pub fn outcome(outcome: &Outcome) -> String {
                 }
             }
         },
-        Outcome::ChildRm(outcome) => match outcome {
-            ChildRmOutcome::Preview(p) => preview(p),
-            ChildRmOutcome::Done(r) => fields(&[
-                ("path", r.child.path.clone()),
-                ("deleted", r.deleted.to_string()),
+        Outcome::Move(outcome) => match outcome {
+            MoveOutcome::Preview(p) => move_preview(p),
+            MoveOutcome::Done(r) => fields(&[
+                ("moved", format!("{} -> {}", r.source, r.workspace.path)),
+                ("name", r.workspace.name.clone()),
+                (
+                    "group",
+                    r.workspace.group.clone().unwrap_or_else(|| "-".to_string()),
+                ),
+                ("kind", r.workspace.kind.as_str().to_string()),
             ]),
         },
         Outcome::Completions(items) => items.join("\n"),

@@ -12,6 +12,7 @@ pub mod git;
 pub mod includes;
 pub mod locking;
 pub mod manifest;
+pub mod move_workspace;
 pub mod ops;
 pub mod paths;
 pub mod removal;

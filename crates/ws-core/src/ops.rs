@@ -1,17 +1,14 @@
 //! Read operations and the simpler mutations: list/info/path/create,
-//! child add, status, doctor.
+//! status, doctor.
 
 use crate::config::{inspect_config, load_config};
 use crate::context::Context;
-use crate::discovery::{
-    make_record, qualified_namespace_known, resolve_target, resolve_workspace, select_target,
-    split_group_qualified, Discovery,
-};
+use crate::discovery::{make_record, resolve_target, resolve_workspace, Discovery};
 use crate::error::{WsError, WsResult};
 use crate::git;
 use crate::manifest;
 use crate::paths;
-use crate::requests::{ChildAddRequest, CreateRequest, ListRequest, TargetRequest};
+use crate::requests::{CreateRequest, ListRequest, TargetRequest};
 use crate::types::{Check, Child, CompletionKind, Kind, StatusRole, StatusRow, Workspace};
 use std::path::{Path, PathBuf};
 
@@ -85,54 +82,71 @@ pub fn create_workspace(ctx: &Context, args: &CreateRequest) -> WsResult<Workspa
         ));
     }
     // Creation is group-qualified only: a workspace outside a configured
-    // scan group would be undiscoverable (discovery enumerates scan
-    // group children and explicit config listings, and create never
-    // edits config), so bare names and paths are rejected rather than
-    // treated as literal directories.
-    let Some((group, name)) = split_group_qualified(clean) else {
-        let available = cfg.group_names();
-        return Err(WsError::invalid_path(if available.is_empty() {
-            format!("create requires a group:name target; no groups are configured: {clean}")
-        } else {
-            format!(
-                "create requires a group:name target (configured groups: {}): {clean}",
-                available.join(", ")
-            )
-        }));
-    };
-    if group.is_empty() {
-        return Err(WsError::invalid_path(format!(
-            "malformed group:name target (empty group): {clean}"
-        )));
-    }
-    let root = match cfg.group_kind(group) {
-        Some(crate::config::GroupKind::Explicit(_)) => {
-            return Err(WsError::invalid_path(format!(
-                "cannot create into explicit group '{group}' ({clean}); explicit groups list existing directories in config — create under a scan group:name target instead"
-            )));
-        }
-        Some(crate::config::GroupKind::Scan(root)) => root.clone(),
-        None => return Err(WsError::unknown_group(group, cfg.namespaces())),
-    };
-    if !paths::is_direct_name(name) {
-        return Err(WsError::invalid_path(format!(
-            "workspace name in group:name must be a simple directory name: {clean}"
-        )));
-    }
-    let target: PathBuf = root.join(name);
+    // group root would be undiscoverable (discovery enumerates scan
+    // group children, and create never edits config), so bare names
+    // and paths are rejected rather than treated as literal directories.
+    // A nested target (`group:task/api`) creates the leaf inside the
+    // named parent workspace and registers it in the parent's
+    // manifest; the parent chain must already exist — create never
+    // fabricates intermediate workspaces.
+    let q = crate::discovery::parse_qualified_target(&cfg, clean)?;
+    let root = cfg
+        .group_root(&q.namespace)
+        .expect("parse_qualified_target resolved the namespace");
+    let target: PathBuf = paths::normalize_lexical(&q.entry);
+    let segments: Vec<String> = target
+        .strip_prefix(&root)
+        .map(|rel| {
+            rel.components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    let nested = segments.len() > 1;
     // Acquire the writer lock BEFORE observing existence: the lock
     // serializes cooperating writers, making check-then-create atomic
     // against them. (Probing first and then create_dir_all afterwards
     // let a competitor's directory be adopted — and recursively
-    // deleted again if Git init then failed.)
-    let _lock = crate::locking::writer_lock(ctx)?;
+    // deleted again if Git init then failed.) The guard (not the
+    // bare lock) also authorizes the nested registration's manifest
+    // edit below.
+    let guard = crate::locking::acquire_writer(ctx)?;
     if paths::entry_exists(&target)? {
         return Err(WsError::already_exists(format!(
             "workspace path already exists: {}",
             target.display()
         )));
     }
-    if let Some(parent) = target.parent() {
+    // Nested preflight, all before creating anything: no symlink
+    // intermediates below the root, the parent chain exists as real
+    // directories, and the parent manifest is valid with no stale
+    // duplicate registration for the leaf.
+    let mut parent_entry: Option<PathBuf> = None;
+    let mut parent_canonical: Option<paths::CanonicalPath> = None;
+    if nested {
+        crate::move_workspace::refuse_symlink_intermediates(&root, &segments, clean)?;
+        let p_entry = target.parent().map(|p| p.to_path_buf()).ok_or_else(|| {
+            WsError::invalid_path(format!("create target has no parent directory: {clean}"))
+        })?;
+        let p_canonical = std::fs::canonicalize(&p_entry).map_err(|_| {
+            WsError::not_found(format!(
+                "parent workspace does not exist for create target {clean}: ({})",
+                p_entry.display()
+            ))
+        })?;
+        if !p_canonical.is_dir() {
+            return Err(WsError::invalid_path(format!(
+                "parent workspace is not a directory for create target {clean}: ({})",
+                p_entry.display()
+            )));
+        }
+        let parent_snap = manifest::Snapshot::take(&p_canonical)?;
+        let leaf = segments.last().expect("nested target has a leaf segment");
+        parent_snap.registration_for(&p_canonical.join(leaf))?;
+        paths::writable_dir(&p_canonical)?;
+        parent_entry = Some(p_entry);
+        parent_canonical = Some(paths::CanonicalPath::new(p_canonical));
+    } else if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| WsError::io(format!("could not create {}: {e}", parent.display())))?;
     }
@@ -158,7 +172,37 @@ pub fn create_workspace(ctx: &Context, args: &CreateRequest) -> WsResult<Workspa
             return Err(e);
         }
     }
-    make_record(ctx, &cfg, &target, None, None, false)
+    if nested {
+        // Register the leaf in the immediate parent's manifest as
+        // part of the same operation; on failure the just-created
+        // directory is compensated away (only our own remnants are
+        // removed) and create reports the registration error.
+        let parent_entry = parent_entry.expect("nested create resolved the parent entry");
+        let parent_canonical =
+            parent_canonical.expect("nested create resolved the parent canonical");
+        let leaf = segments.last().expect("nested target has a leaf segment");
+        let register = (|| -> WsResult<()> {
+            let child_canonical =
+                paths::CanonicalPath::new(std::fs::canonicalize(&target).map_err(|e| {
+                    WsError::io(format!("cannot resolve {}: {e}", target.display()))
+                })?);
+            manifest::register_child(
+                ctx,
+                &guard,
+                &paths::EntryPath::new(parent_entry),
+                &parent_canonical,
+                &paths::EntryPath::new(target.clone()),
+                &child_canonical,
+                leaf,
+            )?;
+            Ok(())
+        })();
+        if let Err(e) = register {
+            cleanup_created_workspace_dir(&target, reserved_id);
+            return Err(e);
+        }
+    }
+    make_record(ctx, &cfg, &target, None, Some(q.namespace), false)
 }
 
 /// Compensation for a failed Git init in a directory this call just
@@ -181,74 +225,6 @@ fn cleanup_created_workspace_dir(target: &Path, reserved_id: Option<(u64, u64)>)
         let _ = std::fs::remove_dir_all(target.join(".git"));
         let _ = std::fs::remove_dir(target);
     }
-}
-
-/// Resolve a `child add` candidate to its entry/canonical/name.
-///
-/// Two spellings, both cwd-free: a qualified target
-/// (`group:name`, optional nested suffix) that lies
-/// inside the parent, or a path relative to the parent entry
-/// (`api`, `sub/api`). Registration is contained-only, so either
-/// way the entry must sit strictly inside the parent spelling;
-/// `register_child` re-checks that plus canonical containment.
-fn resolve_child_candidate(
-    ctx: &Context,
-    cfg: &crate::config::Config,
-    parent_entry: &Path,
-    target: &str,
-) -> WsResult<(paths::EntryPath, paths::CanonicalPath, String)> {
-    if qualified_namespace_known(cfg, target) {
-        let sel = select_target(ctx, cfg, target, false)?;
-        let canonical = sel.canonical_required()?;
-        return Ok((sel.entry.clone(), canonical, sel.name.clone()));
-    }
-    if !manifest::valid_child_path(target) {
-        return Err(WsError::invalid_path(format!(
-            "child must be a path relative to the parent or a qualified group:name inside it: {target}"
-        )));
-    }
-    let entry = paths::normalize_lexical(&parent_entry.join(target));
-    let canonical = paths::canonicalized(&entry).map_err(|_| {
-        WsError::not_found(format!(
-            "child not found inside parent ({}): {target}",
-            parent_entry.display()
-        ))
-    })?;
-    if !canonical.as_path().is_dir() {
-        return Err(WsError::not_found(format!(
-            "child not found inside parent ({}): {target}",
-            parent_entry.display()
-        )));
-    }
-    let name = paths::base_name(&entry)?;
-    Ok((paths::EntryPath::new(entry), canonical, name))
-}
-
-/// Register `target` under `parent` (both required qualified
-/// spellings for the parent; the child is parent-relative or a
-/// qualified spelling inside the parent) in `.ws.toml`.
-pub fn child_add(ctx: &Context, args: &ChildAddRequest) -> WsResult<Child> {
-    let (cfg, parent_sel) = resolve_target(ctx, &args.parent, false)?;
-    let parent_entry = parent_sel.entry.clone();
-    let parent_canonical = parent_sel.canonical_required()?;
-    let (child_entry, child_canonical, child_name) =
-        resolve_child_candidate(ctx, &cfg, parent_sel.entry.as_path(), &args.target)?;
-    if parent_canonical == child_canonical {
-        return Err(WsError::invalid_path(format!(
-            "workspace cannot be a child of itself: {}",
-            parent_canonical
-        )));
-    }
-    let guard = crate::locking::acquire_writer(ctx)?;
-    manifest::register_child(
-        ctx,
-        &guard,
-        &parent_entry,
-        &parent_canonical,
-        &child_entry,
-        &child_canonical,
-        &child_name,
-    )
 }
 
 // ---------------------------------------------------------------------------
@@ -418,64 +394,26 @@ pub fn doctor(ctx: &Context) -> WsResult<Vec<Check>> {
     // enumeration cannot fail here (no filter), so a build error would
     // only mean an unreadable config — already reported above.
     let disc = Discovery::from_config(insp.config.clone(), None).ok();
-    for (name, kind) in &cfg.groups {
-        match kind {
-            crate::config::GroupKind::Scan(root) => {
-                let target = format!("{name} -> {}", root.display());
-                let canonical = std::fs::canonicalize(root).unwrap_or_else(|_| root.clone());
-                if !canonical.is_dir() {
-                    checks.push(check(
-                        "group",
-                        target,
-                        false,
-                        "group directory missing".to_string(),
-                    ));
-                    continue;
-                }
-                checks.push(check("group", target, true, "directory exists".to_string()));
-            }
-            crate::config::GroupKind::Explicit(paths) => {
-                for path in paths {
-                    let entry_name = crate::config::explicit_entry_name(path).unwrap_or_default();
-                    let resolved = disc
-                        .as_ref()
-                        .and_then(|d| d.lookup(path))
-                        .and_then(|e| e.canonical.clone());
-                    let is_dir = resolved.as_ref().is_some_and(|c| c.as_path().is_dir());
-                    let message = if is_dir {
-                        "directory exists".to_string()
-                    } else if std::fs::symlink_metadata(path).is_ok() {
-                        "entry is not a directory".to_string()
-                    } else {
-                        "entry directory missing".to_string()
-                    };
-                    checks.push(check(
-                        "entry",
-                        format!("{name}:{entry_name} -> {}", path.display()),
-                        is_dir,
-                        message,
-                    ));
-                }
-            }
+    for (name, root) in &cfg.groups {
+        let target = format!("{name} -> {}", root.display());
+        let canonical = std::fs::canonicalize(root).unwrap_or_else(|_| root.clone());
+        if !canonical.is_dir() {
+            checks.push(check(
+                "group",
+                target,
+                false,
+                "group directory missing".to_string(),
+            ));
+            continue;
         }
+        checks.push(check("group", target, true, "directory exists".to_string()));
     }
     // Workspace-check roots, in snapshot enumeration order: scan
     // entries as enumerated (the snapshot enumeration already
-    // applied the dir-or-symlink filter), explicit entries only
-    // when they resolve to a directory — minus duplicate spellings.
-    // (Missing explicit entries already failed their "entry" check
-    // above; re-reporting them here would double-count.)
+    // applied the dir-or-symlink filter), minus duplicate spellings.
     let mut roots: Vec<PathBuf> = Vec::new();
     if let Some(disc) = &disc {
         for e in disc.entries() {
-            let is_pin = e
-                .entry
-                .group
-                .as_deref()
-                .is_some_and(|g| cfg.is_explicit_group(g));
-            if is_pin && !e.is_dir() {
-                continue;
-            }
             roots.push(e.entry.entry.clone());
         }
     }
@@ -488,7 +426,6 @@ pub fn doctor(ctx: &Context) -> WsResult<Vec<Check>> {
 pub fn complete(ctx: &Context, args: &crate::requests::CompleteRequest) -> WsResult<Vec<String>> {
     let items = match args.kind {
         CompletionKind::Groups => crate::discovery::group_completions(ctx),
-        CompletionKind::ScanGroups => crate::discovery::scan_group_completions(ctx),
         CompletionKind::Kinds => Kind::ALL.iter().map(|k| k.as_str().to_string()).collect(),
         CompletionKind::Targets => crate::discovery::target_completions(ctx),
     };

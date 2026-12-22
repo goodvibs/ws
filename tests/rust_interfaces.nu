@@ -110,14 +110,15 @@ def main [] {
         let p2 = ($group | path join p2)
         mkdir $p2
         let c2 = ($p2 | path join c2)
-        mkdir $c2
-        ws child add c2 --parent 'g:p2' | ignore
+        let c2rec = (ws create 'g:p2/c2')
+        assert equal $c2rec.name c2
+        assert equal (ws info 'g:p2' | get children | length) 1
         let locks = ($env.XDG_STATE_HOME | path join ws locks)
         if ($locks | path exists) { rm -rf $locks }
         touch $locks
         let partial_err = (
             try {
-                ws child rm c2 --parent 'g:p2' --delete | ignore
+                ws rm 'g:p2/c2' | ignore
                 null
             } catch {|e| $e }
         )
@@ -158,19 +159,19 @@ def main [] {
             # Bare groups exist as commands (generated from the tree):
             # usage errors with the binary's message and code, not
             # parser extra-positional fall-through to `main`.
-            rejects 'usage: ws child add|rm ...' { ws child }
+            # (`ws child` cannot even be parsed here anymore: the
+            # generated command is gone, so Nu rejects the call.)
             rejects 'usage: ws worktree add|rm ...' { ws worktree }
             # `ws help [topic]` mirrors the binary's help command, but
             # rendered natively for this shell's surface: no `--json`
             # (a CLI-only flag), and Nu-only `cd` resolves.
-            assert ((ws help child add) | str contains 'child add')
+            rejects 'unknown help topic' { ws help child add }
             assert (not ((ws help list) | str contains '--json'))
             assert ((ws help cd) | str contains 'cd')
             rejects 'unknown help topic: bogus' { ws help bogus }
             # The original regression, automated: group `--help`
             # parses and lists subcommands (typed leaves capture
             # their help text via `any`).
-            assert ((ws child --help) | str contains 'child add')
             assert ((ws worktree --help) | str contains 'worktree add')
             let worktree_add_help: any = (ws worktree add --help)
             assert ($worktree_add_help | str contains '--repo')

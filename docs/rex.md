@@ -12,6 +12,8 @@ Everything session-shaped (`open`, worktree create, picker) is a Lua action invo
 - `workspace_session_picker`: list workspaces via `ws list`, pick one (item IDs are qualified `group:name` targets), then open — which creates a new session. Picker cancellation creates nothing. Detail text is group/kind/children only; there is no "already open" indicator.
 - `workspace_session_create` / `worktree_session_create` / `worktree_session_new`: run core create/worktree-add once, then open the returned canonical path. Disk state is kept on session failure (see Failure guidance).
 
+- `workspace_move` (`source`, `dest`): run `ws mv` with two exact qualified targets (the destination may be nested, `group:parent/name`) and return the decoded moved-workspace JSON. No session is opened or touched.
+
 There is no close/associate/remove action. Closing sessions is Rex-native (`rex kill`, session UI); removal is CLI-only (`ws rm` never touches Rex sessions, and there is no combined remove+close shortcut).
 
 Launch options for open/create/worktree: `agent_model`, `agent_mode` (`plan`|`ask`), `agent_prompt` action arguments; each value is one string even with whitespace or newlines. Validate before any disk mutation or RPC; reject agent launch args when the default single-shell layout cannot consume them (a custom layout via `setup({ layout = ... })` receives `{path,name,agent,helpers}` and may return native split/window layouts, optionally with a `label`).

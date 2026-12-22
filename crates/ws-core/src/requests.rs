@@ -39,27 +39,6 @@ pub struct CreateRequest {
     pub git: bool,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct ChildAddRequest {
-    /// Child directory: a path relative to the parent, or a
-    /// qualified target that lies inside the parent. Registration
-    /// is contained-only — the stored path is always relative and
-    /// strictly inside the parent workspace.
-    pub target: String,
-    pub parent: String,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct ChildRmRequest {
-    /// Child reference relative to the parent (its stored path, a
-    /// nested relative path, or its name).
-    pub target: String,
-    pub parent: String,
-    pub delete: bool,
-    pub force: bool,
-    pub dry_run: bool,
-}
-
 /// Where `worktree add` places the new worktree. The transport
 /// `--parent` flag selects the contained placement; there is no
 /// free-form destination path.
@@ -85,6 +64,13 @@ pub struct WorktreeAddRequest {
 pub struct WorktreeRmRequest {
     pub target: String,
     pub force: bool,
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct MoveRequest {
+    pub source: String,
+    pub dest: String,
     pub dry_run: bool,
 }
 

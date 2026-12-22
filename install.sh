@@ -205,5 +205,5 @@ fi
 if [ -f "$cfg_path" ]; then
     printf 'Keeping existing config at %s\n' "$cfg_path"
 else
-    printf 'No config at %s yet. Create it with [groups] (scan roots or explicit path lists) when ready.\n' "$cfg_path"
+    printf 'No config at %s yet. Create it with a [groups] scan root when ready.\n' "$cfg_path"
 fi

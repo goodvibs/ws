@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use ws_commands::Outcome;
 use ws_core::context::{Context, ENV_KEYS};
 use ws_core::error::WsError;
-use ws_core::types::{ChildRmOutcome, RemovalOutcome};
+use ws_core::types::{MoveOutcome, RemovalOutcome};
 
 mod value_ser;
 
@@ -129,7 +129,6 @@ fn outcome_value(outcome: &Outcome, span: Span) -> Result<Value, LabeledError> {
         // date via the value serializer's marker interception.
         Outcome::Workspaces(rows) => to_value(rows, span),
         Outcome::Workspace(rec) => to_value(rec, span),
-        Outcome::Child(child) => to_value(child, span),
         Outcome::Text(text) => Ok(Value::string(text.clone(), span)),
         Outcome::Statuses(rows) => to_value(rows, span),
         Outcome::Checks(checks) => to_value(checks, span),
@@ -137,9 +136,9 @@ fn outcome_value(outcome: &Outcome, span: Span) -> Result<Value, LabeledError> {
             RemovalOutcome::Preview(pr) => to_value(pr, span),
             RemovalOutcome::Done(r) => to_value(r, span),
         },
-        Outcome::ChildRm(outcome) => match outcome {
-            ChildRmOutcome::Preview(pr) => to_value(pr, span),
-            ChildRmOutcome::Done(r) => to_value(r, span),
+        Outcome::Move(outcome) => match outcome {
+            MoveOutcome::Preview(pr) => to_value(pr, span),
+            MoveOutcome::Done(r) => to_value(r, span),
         },
         Outcome::Completions(items) => to_value(items, span),
     }
@@ -297,30 +296,6 @@ mod parity_tests {
             &[s("work:new-ws")],
             &[("git", b(true))],
             &["create", "work:new-ws", "--git"],
-        );
-        agree(
-            "child-add",
-            &[s("kid")],
-            &[("parent", s("p1"))],
-            &["child", "add", "kid", "--parent", "p1"],
-        );
-        agree(
-            "child-rm",
-            &[s("kid")],
-            &[
-                ("parent", s("p1")),
-                ("force", b(true)),
-                ("dry-run", b(true)),
-            ],
-            &[
-                "child",
-                "rm",
-                "kid",
-                "--parent",
-                "p1",
-                "--force",
-                "--dry-run",
-            ],
         );
         agree(
             "worktree-add",

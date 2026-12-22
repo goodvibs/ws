@@ -1,4 +1,4 @@
-//! Discovery of group entries (scan and explicit), target resolution, and workspace
+//! Discovery of group entries, target resolution, and workspace
 //! record construction. Selection keeps the picked `entry` spelling separate
 //! from the canonical `path` it resolves to.
 
@@ -35,15 +35,11 @@ pub fn infer_group(entry: &Path, cfg: &Config) -> Option<String> {
     // spelled canonically, e.g. a fresh worktree sibling.
     let parent_id =
         std::fs::canonicalize(parent).unwrap_or_else(|_| paths::normalize_lexical(parent));
-    for (name, kind) in &cfg.groups {
-        // Only scan groups have a root an entry can sit under;
-        // explicit entries are enumerated (and grouped) directly.
-        if let crate::config::GroupKind::Scan(root) = kind {
-            let root_id =
-                std::fs::canonicalize(root).unwrap_or_else(|_| paths::normalize_lexical(root));
-            if root_id == parent_id {
-                return Some(name.clone());
-            }
+    for (name, root) in &cfg.groups {
+        let root_id =
+            std::fs::canonicalize(root).unwrap_or_else(|_| paths::normalize_lexical(root));
+        if root_id == parent_id {
+            return Some(name.clone());
         }
     }
     None
@@ -91,41 +87,24 @@ impl Discovery {
     }
 
     /// Snapshot an already-loaded config. `group` restricts enumeration
-    /// to that one configured group (scan or explicit alike).
+    /// to that one configured group.
     pub fn from_config(cfg: Config, group: Option<&str>) -> WsResult<Self> {
         if let Some(g) = group {
-            if cfg.group_kind(g).is_none() {
+            if cfg.group_root(g).is_none() {
                 return Err(WsError::unknown_group(g, cfg.namespaces()));
             }
         }
         let mut out: Vec<Entry> = Vec::new();
-        for (gname, kind) in &cfg.groups {
+        for (gname, root) in &cfg.groups {
             if group.is_some_and(|g| g != gname) {
                 continue;
             }
-            match kind {
-                crate::config::GroupKind::Explicit(paths) => {
-                    // Explicit entries are known by spelling alone,
-                    // even when the path does not currently exist.
-                    for path in paths {
-                        if let Some(name) = crate::config::explicit_entry_name(path) {
-                            out.push(Entry {
-                                entry: path.clone(),
-                                name,
-                                group: Some(gname.clone()),
-                            });
-                        }
-                    }
-                }
-                crate::config::GroupKind::Scan(root) => {
-                    Self::enumerate_scan(&mut out, gname, root);
-                }
-            }
+            Self::enumerate_scan(&mut out, gname, root);
         }
         // Deduplicate identical (spelling, namespace, name) rows,
-        // keeping the first: an explicit entry may alias a scan
-        // group's entry path under its own `group:name` spelling
-        // without duplicating the scan row.
+        // keeping the first: a scan entry reachable under two group
+        // spellings (e.g. overlapping roots) keeps both rows; only
+        // exact duplicates collapse.
         let mut seen = std::collections::HashSet::new();
         out.retain(|e| seen.insert((e.entry.clone(), e.group.clone(), e.name.clone())));
         // Canonicalize each surviving entry exactly once, here.
@@ -283,30 +262,19 @@ pub fn format_group_qualified(group: &str, name: &str) -> String {
 pub struct QualifiedTarget {
     pub namespace: String,
     /// Absolute entry path the spelling selects (scan root + entry
-    /// path, or explicit entry path + nested suffix).
+    /// path + nested suffix).
     pub entry: PathBuf,
     /// Display name: the entry name for a direct entry, otherwise
     /// the final path component.
     pub display_name: String,
 }
 
-/// Whether `raw` starts with a known namespace (`<group>:`) —
-/// the test that distinguishes a qualified spelling from a
-/// parent-relative child path (see `child add`).
-pub fn qualified_namespace_known(cfg: &Config, raw: &str) -> bool {
-    match split_group_qualified(raw) {
-        Some((ns, _)) => cfg.group_kind(ns).is_some(),
-        None => false,
-    }
-}
-
 /// Parse a qualified target spelling. This is the *only* target
-/// syntax: `group:name` for an entry of a configured group —
-/// a direct child of a scan root, or a listed path of an explicit
-/// group (conventionally `pins:name`) — optionally followed by
-/// `/nested/path` segments below that entry. Paths (absolute,
-/// `~`, or relative), bare names, and `..` segments are rejected —
-/// a target never depends on the caller's cwd.
+/// syntax: `group:name` for a direct child of a configured scan
+/// root, optionally followed by `/nested/path` segments below
+/// that entry. Paths (absolute, `~`, or relative), bare names,
+/// and `..` segments are rejected — a target never depends on
+/// the caller's cwd.
 pub fn parse_qualified_target(cfg: &Config, raw: &str) -> WsResult<QualifiedTarget> {
     let invalid = |msg: String| WsError::invalid_path(msg);
     if raw.trim().is_empty() {
@@ -337,31 +305,8 @@ pub fn parse_qualified_target(cfg: &Config, raw: &str) -> WsResult<QualifiedTarg
             "qualified target name must be a direct entry or nested path without '..': {raw}"
         )));
     }
-    let Some(kind) = cfg.group_kind(ns) else {
+    let Some(root) = cfg.group_root(ns) else {
         return Err(WsError::unknown_group(ns, cfg.namespaces()));
-    };
-    let root = match kind {
-        crate::config::GroupKind::Explicit(paths) => {
-            let base = segments[0];
-            let Some(root) = paths
-                .iter()
-                .find(|path| crate::config::explicit_entry_name(path).as_deref() == Some(base))
-            else {
-                return Err(WsError::not_found(format!(
-                    "workspace not found: {ns}:{base}"
-                )));
-            };
-            let mut entry = (*root).clone();
-            for seg in &segments[1..] {
-                entry.push(seg);
-            }
-            return Ok(QualifiedTarget {
-                namespace: ns.to_string(),
-                entry,
-                display_name: segments[segments.len() - 1].to_string(),
-            });
-        }
-        crate::config::GroupKind::Scan(root) => root.clone(),
     };
     let mut entry = root;
     for seg in &segments {
@@ -572,24 +517,10 @@ pub fn target_completions(ctx: &Context) -> Vec<String> {
 /// Configured group names, sorted (completion source for the `list`
 /// group filter and the `create` group:name prefix).
 pub fn group_completions(ctx: &Context) -> Vec<String> {
-    group_completions_filtered(ctx, false)
-}
-
-/// Groups `ws create` can actually target: scan groups only.
-pub fn scan_group_completions(ctx: &Context) -> Vec<String> {
-    group_completions_filtered(ctx, true)
-}
-
-fn group_completions_filtered(ctx: &Context, scan_only: bool) -> Vec<String> {
     let Ok(cfg) = crate::config::load_config(ctx) else {
         return Vec::new();
     };
-    let mut names: Vec<String> = cfg
-        .groups
-        .iter()
-        .filter(|(_, kind)| !scan_only || matches!(kind, crate::config::GroupKind::Scan(_)))
-        .map(|(name, _)| name.clone())
-        .collect();
+    let mut names = cfg.group_names();
     names.sort();
     names
 }
@@ -707,21 +638,6 @@ mod tests {
     }
 
     #[test]
-    fn scan_group_completions_exclude_explicit_groups() {
-        let f = fixture();
-        let cfg_path = f.ctx.home().join(".config").join("ws").join("config.toml");
-        let body = std::fs::read_to_string(&cfg_path).unwrap();
-        std::fs::write(
-            &cfg_path,
-            format!("{body}pins = [\"{}\"]\n", f.ga.join("shared").display()),
-        )
-        .unwrap();
-        assert_eq!(scan_group_completions(&f.ctx), vec!["ga", "gb"]);
-        assert_eq!(group_completions(&f.ctx), vec!["ga", "gb", "pins"]);
-        let _ = std::fs::remove_dir_all(&f.root);
-    }
-
-    #[test]
     fn unknown_namespace_names_available_namespaces() {
         let f = fixture();
         let err = resolve_target(&f.ctx, "zz:thing", false).unwrap_err();
@@ -773,40 +689,6 @@ mod tests {
         let (_, b) = resolve_target(&elsewhere, "ga:shared", false).unwrap();
         assert_eq!(a.entry, b.entry);
         assert_eq!(a.canonical, b.canonical);
-        let _ = std::fs::remove_dir_all(&f.root);
-    }
-
-    #[test]
-    fn explicit_group_resolves_listed_path_by_basename() {
-        let f = fixture();
-        let sub = f.ga.join("shared").join("sub");
-        std::fs::create_dir_all(&sub).unwrap();
-        let cfg_path = f.ctx.home().join(".config").join("ws").join("config.toml");
-        let body = std::fs::read_to_string(&cfg_path).unwrap();
-        std::fs::write(
-            &cfg_path,
-            format!("{body}pins = [\"{}\"]\n", f.ga.join("shared").display()),
-        )
-        .unwrap();
-        // The entry name is the listed path's basename.
-        let (_, sel) = resolve_target(&f.ctx, "pins:shared", false).unwrap();
-        assert_eq!(sel.entry, f.ga.join("shared"));
-        assert_eq!(sel.name, "shared");
-        assert_eq!(sel.group.as_deref(), Some("pins"));
-        let (_, sel) = resolve_target(&f.ctx, "pins:shared/sub", false).unwrap();
-        assert_eq!(sel.entry, sub);
-        assert_eq!(sel.name, "sub");
-        let err = resolve_target(&f.ctx, "pins:ghost", false).unwrap_err();
-        assert_eq!(err.code.as_str(), "not_found");
-        let spellings = target_completions(&f.ctx);
-        assert!(
-            spellings.contains(&"pins:shared".to_string()),
-            "{spellings:?}"
-        );
-        assert!(
-            spellings.contains(&"ga:shared".to_string()),
-            "{spellings:?}"
-        );
         let _ = std::fs::remove_dir_all(&f.root);
     }
 
@@ -875,34 +757,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&f.root);
     }
 
-    #[test]
-    fn explicit_entry_aliasing_scan_entry_keeps_both_spellings() {
-        let f = fixture();
-        let cfg_path = f.ctx.home().join(".config").join("ws").join("config.toml");
-        let body = std::fs::read_to_string(&cfg_path).unwrap();
-        std::fs::write(
-            &cfg_path,
-            format!("{body}pins = [\"{}\"]\n", f.ga.join("shared").display()),
-        )
-        .unwrap();
-        let disc = Discovery::build(&f.ctx, None).unwrap();
-        let spellings = disc.target_spellings();
-        assert!(
-            spellings.contains(&"ga:shared".to_string()),
-            "{spellings:?}"
-        );
-        assert!(
-            spellings.contains(&"pins:shared".to_string()),
-            "{spellings:?}"
-        );
-        let hits = disc
-            .entries()
-            .iter()
-            .filter(|e| e.entry.entry == f.ga.join("shared"))
-            .count();
-        assert_eq!(hits, 2);
-        let _ = std::fs::remove_dir_all(&f.root);
-    }
     #[test]
     fn absent_workspace_resolve_existing_and_missing_tails() {
         let f = fixture();

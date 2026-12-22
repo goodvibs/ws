@@ -29,11 +29,6 @@ pub enum Cmd {
     Path(crate::args::PathArgs),
     #[command(name = "create", about = "Create a new workspace directory")]
     Create(crate::args::CreateArgs),
-    #[command(name = "child", about = "Manage child workspaces")]
-    Child {
-        #[command(subcommand)]
-        cmd: ChildCmd,
-    },
     #[command(name = "worktree", about = "Manage git worktrees")]
     Worktree {
         #[command(subcommand)]
@@ -45,6 +40,12 @@ pub enum Cmd {
         after_long_help = "Removing a workspace consumes its ordinary contents, including\nunregistered directories inside it; registered children are checked."
     )]
     Rm(crate::args::RmArgs),
+    #[command(
+        name = "mv",
+        about = "Move a workspace to a new group:name target",
+        after_long_help = "Both targets are exact qualified group:name spellings. Moving\ninto a workspace registers a contained child there; moving out\ndetaches. Cross-filesystem moves are refused."
+    )]
+    Move(crate::args::MoveArgs),
     #[command(
         name = "status",
         about = "Show structured git status for a workspace and children"
@@ -61,17 +62,6 @@ pub enum Cmd {
         hide = true
     )]
     Complete(crate::args::CompleteArgs),
-}
-
-#[derive(Debug, PartialEq, clap::Subcommand)]
-pub enum ChildCmd {
-    #[command(name = "add", about = "Attach an existing directory as a child")]
-    Add(crate::args::ChildAddArgs),
-    #[command(
-        name = "rm",
-        about = "Detach (and optionally delete) a child workspace"
-    )]
-    Rm(crate::args::ChildRmArgs),
 }
 
 #[derive(Debug, PartialEq, clap::Subcommand)]

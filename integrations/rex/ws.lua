@@ -25,6 +25,7 @@ local WS_COMMANDS = {
   complete = { "complete" },
   create = { "create" },
   worktree_add = { "worktree", "add" },
+  mv = { "mv" },
 }
 
 local WS_FLAGS = {
@@ -218,16 +219,15 @@ local function workspace_path(target, opts)
   return (out:gsub("\n$", ""))
 end
 
--- Scan-group names straight from the binary, independent of
+-- Configured group names straight from the binary, independent of
 -- whether any group already has entries (unlike deriving them from
 -- `list`), so creating the first workspace in a group works.
--- Scan groups only: `ws create` cannot target explicit groups.
 local function configured_groups(opts)
   local cmd = { ws_bin(opts) }
   for _, a in ipairs(argv_for("complete")) do
     table.insert(cmd, a)
   end
-  table.insert(cmd, "scan-groups")
+  table.insert(cmd, "groups")
   local groups = {}
   for name in exec(cmd, nil, opts):gmatch("[^\r\n]+") do
     local cleaned = trim(name)
@@ -381,8 +381,7 @@ function M.empty_picker_guidance()
     .. cfg
     .. ", for example:\n\n"
     .. "[groups]\n"
-    .. 'projects = "~/Projects"\n'
-    .. 'pins = ["~/dotfiles"]\n\n'
+    .. 'projects = "~/Projects"\n\n'
     .. "Then run `ws list` to verify."
 end
 
@@ -656,6 +655,20 @@ function M.create_worktree(ctx, repo, branch, base, parent, agent_opts, setup_op
   return result
 end
 
+-- Move a workspace to a new qualified target (`ws mv`): both
+-- spellings are exact `group:name` targets (the destination may be
+-- nested, `group:parent/name`). Returns the decoded moved-workspace
+-- JSON; `ws` errors surface as Lua errors via run_ws_json.
+function M.move_workspace(source, dest, opts)
+  if trim(source) == "" or trim(dest) == "" then
+    error("ws mv requires a source and a destination group:name target", 0)
+  end
+  local argv = argv_for("mv")
+  table.insert(argv, trim(source))
+  table.insert(argv, trim(dest))
+  return run_ws_json(argv, opts)
+end
+
 -- Action & keybinding registration --------------------------------------------
 
 local function icon_for_kind(kind)
@@ -764,7 +777,7 @@ function M.setup(opts)
         table.insert(group_items, { id = gname, title = gname, icon = "folder" })
       end
       if #group_items == 0 then
-        error("No ws scan groups configured; add a [groups] scan root to your ws config before creating a workspace", 0)
+        error("No ws groups configured; add a [groups] entry to your ws config before creating a workspace", 0)
       end
 
       local group_choice, why, detail = rex.ui.pick {
@@ -857,6 +870,25 @@ function M.setup(opts)
         mode = args.agent_mode,
         prompt = args.agent_prompt,
       }, opts)
+    end,
+  }
+
+  rex.action {
+    name = "workspace_move",
+    title = "Move Workspace (Target)",
+    description = "Move a workspace to a new qualified target via ws mv (group:name, optionally nested group:parent/name).",
+    keywords = "workspace move rename regroup",
+    args = {
+      source = "string",
+      dest = "string",
+    },
+    run = function(_ctx, args)
+      for key in pairs(args) do
+        if key ~= "source" and key ~= "dest" then
+          error("unknown option: " .. tostring(key), 0)
+        end
+      end
+      return M.move_workspace(args.source, args.dest, opts)
     end,
   }
 

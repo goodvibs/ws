@@ -710,21 +710,6 @@ pub fn worktree_add(ctx: &Context, args: &WorktreeAddRequest) -> WsResult<Worksp
     let repo_selected = repo_sel.canonical_required()?;
     let main = git::resolve_main_repo(ctx, repo_selected.as_path())?;
 
-    // Default sibling placement is only addressable when the
-    // sibling lands as a direct entry of a scan group root. A repo
-    // outside every scan root (e.g. an explicit-group entry) would
-    // produce a worktree no qualified target can name, so require
-    // --parent placement (a contained, addressable child) instead.
-    if matches!(args.placement, WorktreePlacement::Default)
-        && crate::discovery::infer_group(&main, &cfg).is_none()
-    {
-        return Err(WsError::invalid_path(format!(
-            "cannot place a sibling worktree for repo '{}': its main checkout ({}) is not a direct entry of a scan group root, so the sibling would have no qualified target; pass --parent <target> to place it as a contained child instead",
-            args.repo,
-            main.display()
-        )));
-    }
-
     // Validate the branch name with Git itself.
     if !git::check_ref_format(ctx, &main, &branch) {
         return Err(WsError::invalid_path(format!(

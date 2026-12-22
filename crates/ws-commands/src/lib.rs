@@ -17,7 +17,7 @@ pub mod cli;
 pub mod cli_parse;
 pub mod diagnostic;
 
-use ws_core::types::{Check, Child, ChildRmOutcome, RemovalOutcome, StatusRow, Workspace};
+use ws_core::types::{Check, MoveOutcome, RemovalOutcome, StatusRow, Workspace};
 
 /// The erased result of any command, at the heterogeneous
 /// dispatch boundary only: dispatch lifts each concrete core
@@ -29,13 +29,12 @@ use ws_core::types::{Check, Child, ChildRmOutcome, RemovalOutcome, StatusRow, Wo
 pub enum Outcome {
     Workspaces(Vec<Workspace>),
     Workspace(Workspace),
-    Child(Child),
     /// A single plain string (`path` command; rendered bare on the CLI).
     Text(String),
     Statuses(Vec<StatusRow>),
     Checks(Vec<Check>),
     Removal(RemovalOutcome),
-    ChildRm(ChildRmOutcome),
+    Move(MoveOutcome),
     /// Completion candidates (`complete` command, Nushell only).
     Completions(Vec<String>),
 }

@@ -31,7 +31,7 @@ impl FileLock {
     /// released when the [`FileLock`] (and its file) is dropped.
     ///
     /// Private: callers enter through the scoped constructors
-    /// ([`writer_lock`], [`manifest_locks`]) so authority and ordering
+    /// ([`acquire_writer`], [`manifest_locks`]) so authority and ordering
     /// rules cannot be bypassed by acquiring a raw lock file.
     fn acquire(path: &Path) -> WsResult<FileLock> {
         if let Some(dir) = path.parent() {
@@ -45,12 +45,6 @@ impl FileLock {
             .map_err(|e| WsError::busy(format!("cannot lock {}: {e}", path.display())))?;
         Ok(FileLock { _file: file })
     }
-}
-
-/// The global writer lock serializing workspace mutations. Fails closed:
-/// any error acquiring it aborts the mutation.
-pub fn writer_lock(ctx: &Context) -> WsResult<FileLock> {
-    FileLock::acquire(&ctx.state_dir().join("writer.lock"))
 }
 
 /// A held manifest lock, bound to the exact manifest path it

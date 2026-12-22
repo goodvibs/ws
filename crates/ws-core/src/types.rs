@@ -296,16 +296,6 @@ pub struct RemovalResult {
     pub effects: Vec<Effect>,
 }
 
-/// Result of `child rm`: the selected child as it was before detach,
-/// plus whether its directory was deleted by this call and the effects.
-#[derive(Debug, Clone, Serialize)]
-pub struct ChildRmResult {
-    #[serde(flatten)]
-    pub child: Child,
-    pub deleted: bool,
-    pub effects: Vec<Effect>,
-}
-
 /// Outcome of a removal operation in either preview or executed form.
 #[derive(Debug)]
 pub enum RemovalOutcome {
@@ -313,10 +303,31 @@ pub enum RemovalOutcome {
     Done(RemovalResult),
 }
 
+/// The result of `mv --dry-run`: the planned rename plus the Git
+/// repair invocations and manifest edits execution would perform.
+/// Like [`Preview`], it authorizes nothing by itself.
+#[derive(Debug, Clone, Serialize)]
+pub struct MovePreview {
+    pub source: String,
+    pub dest: String,
+    pub repairs: Vec<String>,
+    pub manifest_edits: Vec<String>,
+}
+
+/// Result of a completed `mv`: the moved workspace record
+/// (flattened) plus the source canonical path it moved from.
+#[derive(Debug, Clone, Serialize)]
+pub struct MoveResult {
+    #[serde(flatten)]
+    pub workspace: Workspace,
+    pub source: String,
+}
+
+/// Outcome of a move operation in either preview or executed form.
 #[derive(Debug)]
-pub enum ChildRmOutcome {
-    Preview(Preview),
-    Done(ChildRmResult),
+pub enum MoveOutcome {
+    Preview(MovePreview),
+    Done(MoveResult),
 }
 
 /// Which completion candidate set the `complete` operation returns.
@@ -327,10 +338,6 @@ pub enum ChildRmOutcome {
 pub enum CompletionKind {
     Targets,
     Groups,
-    /// Scan groups only: the groups `ws create` can target.
-    /// Explicit groups complete for `list`/targets but creating
-    /// into them always fails, so create flows must not offer them.
-    ScanGroups,
     Kinds,
 }
 
@@ -339,7 +346,6 @@ impl CompletionKind {
         match self {
             CompletionKind::Targets => "targets",
             CompletionKind::Groups => "groups",
-            CompletionKind::ScanGroups => "scan-groups",
             CompletionKind::Kinds => "kinds",
         }
     }
@@ -348,7 +354,6 @@ impl CompletionKind {
         match s {
             "targets" => Some(CompletionKind::Targets),
             "groups" => Some(CompletionKind::Groups),
-            "scan-groups" => Some(CompletionKind::ScanGroups),
             "kinds" => Some(CompletionKind::Kinds),
             _ => None,
         }
@@ -369,7 +374,7 @@ impl std::str::FromStr for CompletionKind {
     /// accept, never a silent fall-through.
     fn from_str(s: &str) -> Result<Self, String> {
         CompletionKind::parse(s).ok_or_else(|| {
-            format!("invalid completion kind '{s}' (expected: targets, groups, scan-groups, kinds)")
+            format!("invalid completion kind '{s}' (expected: targets, groups, kinds)")
         })
     }
 }
@@ -427,7 +432,7 @@ mod tests {
         }
         assert_eq!(
             "bogus".parse::<CompletionKind>().unwrap_err(),
-            "invalid completion kind 'bogus' (expected: targets, groups, scan-groups, kinds)"
+            "invalid completion kind 'bogus' (expected: targets, groups, kinds)"
         );
     }
 

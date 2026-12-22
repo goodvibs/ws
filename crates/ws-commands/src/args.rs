@@ -79,35 +79,6 @@ pub struct CreateArgs {
 }
 
 #[derive(Debug, Clone, PartialEq, clap::Args)]
-pub struct ChildAddArgs {
-    #[arg(help = "Child directory inside the parent (path relative to parent, or group:name)")]
-    pub target: String,
-    #[arg(long, short = 'p', help = "Parent workspace (group:name)")]
-    pub parent: String,
-}
-
-#[derive(Debug, Clone, PartialEq, clap::Args)]
-pub struct ChildRmArgs {
-    #[arg(
-        value_name = "CHILD",
-        help = "Child path relative to the parent (or a qualified group:name target)"
-    )]
-    pub target: String,
-    #[arg(long, short = 'p', help = "Parent workspace (group:name)")]
-    pub parent: String,
-    #[arg(long, help = "Also remove the child directory on disk")]
-    pub delete: bool,
-    #[arg(
-        long,
-        short = 'f',
-        help = "Force removal of a dirty worktree or git repository"
-    )]
-    pub force: bool,
-    #[arg(long, help = "Preview the removal without mutating anything")]
-    pub dry_run: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, clap::Args)]
 pub struct WorktreeAddArgs {
     #[arg(help = "Branch name to check out or create")]
     pub branch: String,
@@ -159,6 +130,19 @@ pub struct RmArgs {
 }
 
 #[derive(Debug, Clone, PartialEq, clap::Args)]
+pub struct MoveArgs {
+    #[arg(help = "Workspace target to move (group:name)")]
+    pub source: String,
+    #[arg(
+        value_name = "GROUP:NAME",
+        help = "Destination as group:name (optionally nested group:parent/name)"
+    )]
+    pub dest: String,
+    #[arg(long, help = "Preview the move without mutating anything")]
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, clap::Args)]
 pub struct StatusArgs {
     #[arg(help = "Workspace target (group:name)")]
     pub target: String,
@@ -174,7 +158,7 @@ pub struct DoctorArgs {}
 
 #[derive(Debug, Clone, PartialEq, clap::Args)]
 pub struct CompleteArgs {
-    #[arg(help = "Completion kind: targets, groups, scan-groups, or kinds")]
+    #[arg(help = "Completion kind: targets, groups, or kinds")]
     pub kind: CompletionKindArg,
 }
 
