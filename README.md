@@ -108,6 +108,23 @@ Use `.worktreeinclude` in the source repo to copy local files such as ignored do
 
 With Rex installed, link the pure-Lua plugin beside your Rex entry file with `./install.sh --rex` (opt-in; or symlink `integrations/rex/ws.lua` to `ws_rex.lua` there yourself — the entry file itself is never edited). Add `require("ws_rex").setup({ ws_bin = "/absolute/path/to/ws" })` there; an absolute `ws_bin` matters when Rex launches without your shell `PATH` (e.g. from Finder), with `$WS_BIN` and bare `ws` on `PATH` as fallbacks. The plugin is stateless: picking a workspace starts one shell at the workspace root (custom layouts run at creation), and opening the same workspace again creates another session — use Rex's own UI to switch between sessions. There is no close/associate/remove action; plain `ws rm` never touches Rex sessions.
 
+## Agent skills (optional)
+
+Two agent skills ship in `skills/` and compose: `ws` covers the CLI's rules and worktree orchestration (repo discovery, branch/base resolution, multi-item triage, `.worktreeinclude` audit, confirm-before-create) with no Rex or tracker assumptions — items of work may be issue keys/URLs, existing branches, or plain descriptions, and tracker fetching is used only when a tracker tool happens to be available. `ws-rex` covers opening Rex sessions in workspaces (standalone, or composed after `ws add-worktree`) through the plugin above.
+
+From a checkout, link them opt-in, mirroring `--rex`:
+
+```sh
+./install.sh --skills          # core ws skill -> ~/.agents/skills/ws
+./install.sh --skills --rex    # also the Rex skill -> ~/.agents/skills/ws-rex (plus the Lua plugin)
+```
+
+Set `WS_SKILLS_DIR` to link into a different skills directory. The installer refuses to replace a real file or directory at a link path, and the links target the checkout (keep it in place, or copy the skill directories instead; uninstall is deleting the links). The Rex skill is never linked without the core skill beside it.
+
+Homebrew installs have no checkout to link from: copy (or symlink from a clone) `skills/ws` — and `skills/ws-rex` for Rex users — into `~/.agents/skills/` yourself.
+
+`just test` pins the skills to the live surfaces (`tests/skills_check.sh`): frontmatter must match the directory, every `ws` subcommand and `rex do` action named in a skill must exist, the core skill must stay Rex-free, and `--skills` installs are exercised in a temporary `HOME`.
+
 ## Architecture
 
 Dependency direction is adapters → transport → domain, enforced by tests (`crates/ws-cli/tests/boundaries.rs`):

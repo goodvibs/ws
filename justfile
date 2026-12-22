@@ -31,9 +31,10 @@ gen-check:
 # All static checks; runs no tests.
 check: fmt-check lint gen-check
 
-# Test suites (Rust, Lua harness, Nushell interfaces).
+# Test suites (Rust, Lua harness, Nushell interfaces, skill drift).
 test:
     cargo test --workspace
+    tests/skills_check.sh
     lua integrations/rex/tests/ws_client_test.lua
     cargo build -p ws-cli -p ws-nu
     nu --no-config-file --plugins target/debug/nu_plugin_ws tests/rust_interfaces.nu
