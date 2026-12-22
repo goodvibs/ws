@@ -410,7 +410,7 @@ reset()
 state.ws_queue = {
   { code = 1, stderr = '{"code":"not_found","message":"workspace not found"}' },
 }
-local diag_ok, diag_err = pcall(M.open, nil, "/gone", {}, OPTS)
+local diag_ok, diag_err = pcall(M.open, nil, "/gone", OPTS)
 check(not diag_ok and contains(diag_err, "workspace not found"), "ws JSON diagnostic message surfaces")
 check(rpc_count("session.create") == 0, "path failure creates nothing")
 
@@ -418,7 +418,7 @@ check(rpc_count("session.create") == 0, "path failure creates nothing")
 
 reset()
 state.ws_queue = { { transport = "spawn failed" } }
-local called, call_err = pcall(M.open, nil, "/ws1", {}, OPTS)
+local called, call_err = pcall(M.open, nil, "/ws1", OPTS)
 check(
   not called and contains(call_err, "Could not run /fake/ws: spawn failed"),
   "transport failure surfaces as a client error"
@@ -428,8 +428,8 @@ check(
 
 reset()
 state.ws_queue = { { stdout = "/ws1\n" }, { stdout = "/ws1\n" } }
-local first = M.open(nil, "/ws1", {}, OPTS)
-local second = M.open(nil, "/ws1", {}, OPTS)
+local first = M.open(nil, "/ws1", OPTS)
+local second = M.open(nil, "/ws1", OPTS)
 check(
   first.session_id == "s-auto-1" and second.session_id == "s-auto-2",
   "two opens of the same workspace create distinct sessions"
@@ -471,12 +471,15 @@ local layout_opts = {
     return { ctx.helpers.shell_window("Shell", ctx.path) }
   end,
 }
-M.open(nil, "/ws1", {}, layout_opts)
-M.open(nil, "/ws1", {}, layout_opts)
+M.open(nil, "/ws1", layout_opts)
+M.open(nil, "/ws1", layout_opts)
 check(seen_ctx[1].path == "/ws1" and seen_ctx[1].name == "ws1", "layout ctx carries canonical path and name")
 check(
-  type(seen_ctx[1].helpers.terminal_block) == "function" and type(seen_ctx[1].helpers.agent_argv) == "function",
-  "layout ctx exposes helpers"
+  type(seen_ctx[1].helpers.terminal_block) == "function"
+    and type(seen_ctx[1].helpers.shell_window) == "function"
+    and seen_ctx[1].agent == nil
+    and seen_ctx[1].helpers.agent_argv == nil,
+  "layout ctx exposes helpers and no agent launch state"
 )
 local payload = create_payloads()[1]
 local win = payload.initial_windows[1]
@@ -485,15 +488,7 @@ check(
   "default-style window targets the workspace cwd"
 )
 
--- 6. unknown open options are rejected everywhere, creating nothing ----------
-
-reset()
-local sid_ok, sid_err = pcall(M.open, nil, "/ws1", { session_id = "s1" }, OPTS)
-check(not sid_ok and contains(sid_err, "unknown option: session_id"), "M.open rejects unknown open options")
-check(
-  #state.ws_calls == 0 and rpc_count("session.create") == 0,
-  "unknown-option rejection happens before any ws call or RPC"
-)
+-- 6. unknown action arguments are rejected, creating nothing ----------------
 
 reset()
 M.setup(OPTS)
@@ -501,14 +496,17 @@ local open_action = state.actions.session_in_existing_workspace
 check(open_action ~= nil, "open action registered by setup")
 local act_ok, act_err = pcall(open_action.run, nil, { path = "/ws1", session_id = "s1" })
 check(not act_ok and contains(act_err, "unknown option: session_id"), "registered open action rejects unknown options")
-check(rpc_count("session.create") == 0, "action unknown-option rejection creates nothing")
+check(
+  #state.ws_calls == 0 and rpc_count("session.create") == 0,
+  "unknown-option rejection happens before any ws call or RPC"
+)
 
 -- 7. definite rejection: fails once, never replayed ---------------------------
 
 reset()
 state.ws_queue = { { stdout = "/ws1\n" } }
 state.create_queue = { { err = { code = "conflict", message = "session conflict" } } }
-local rej_ok, rej_err = pcall(M.open, nil, "/ws1", {}, OPTS)
+local rej_ok, rej_err = pcall(M.open, nil, "/ws1", OPTS)
 check(not rej_ok and contains(rej_err, "conflict"), "definite rejection surfaces the server error")
 check(rpc_count("session.create") == 1, "definite rejection is never replayed")
 
@@ -517,7 +515,7 @@ check(rpc_count("session.create") == 1, "definite rejection is never replayed")
 reset()
 state.ws_queue = { { stdout = "/ws1\n" } }
 state.create_queue = { { throw = "connection lost" } }
-local unc_ok, unc_err = pcall(M.open, nil, "/ws1", {}, OPTS)
+local unc_ok, unc_err = pcall(M.open, nil, "/ws1", OPTS)
 check(not unc_ok and contains(unc_err, "may have been created"), "ack loss reports the create may have succeeded")
 check(contains(unc_err, "rex ls --short=false"), "ack-loss guidance points at rex ls")
 check(contains(unc_err, "/ws1"), "ack-loss guidance names the workspace")
@@ -528,14 +526,14 @@ check(rpc_count("session.create") == 1, "ack loss is never replayed")
 reset()
 state.ws_queue = { { stdout = "/ws1\n" } }
 state.create_queue = { { malformed = true } }
-local mal_ok, mal_err = pcall(M.open, nil, "/ws1", {}, OPTS)
+local mal_ok, mal_err = pcall(M.open, nil, "/ws1", OPTS)
 check(not mal_ok and contains(mal_err, "may have been created"), "malformed response is treated as uncertain")
 check(rpc_count("session.create") == 1, "malformed response is not replayed")
 
 reset()
 state.ws_queue = { { stdout = "/ws1\n" } }
 state.create_queue = { { result = { initial_windows = {} } } }
-local noid_ok, noid_err = pcall(M.open, nil, "/ws1", {}, OPTS)
+local noid_ok, noid_err = pcall(M.open, nil, "/ws1", OPTS)
 check(not noid_ok and contains(noid_err, "may have been created"), "ID-less response is treated as uncertain")
 check(rpc_count("session.create") == 1, "ID-less response is not replayed")
 
@@ -544,7 +542,7 @@ check(rpc_count("session.create") == 1, "ID-less response is not replayed")
 reset()
 state.ws_queue = { { stdout = "/ws1\n" } }
 local palette_ctx = { origin = "palette", client_id = "c1" }
-local sel_opened = M.open(palette_ctx, "/ws1", {}, OPTS)
+local sel_opened = M.open(palette_ctx, "/ws1", OPTS)
 check(sel_opened.session_id == "s-auto-1", "interactive open returns the created session")
 check(
   #state.queue_calls == 1 and state.queue_calls[1].args.session_id == "s-auto-1",
@@ -554,7 +552,7 @@ check(
 reset()
 state.ws_queue = { { stdout = "/ws1\n" } }
 state.queue_throws = true
-local self_ok, self_err = pcall(M.open, palette_ctx, "/ws1", {}, OPTS)
+local self_ok, self_err = pcall(M.open, palette_ctx, "/ws1", OPTS)
 check(
   not self_ok and contains(self_err, "s-auto-1"),
   "selection failure reports the created session ID (no blind re-create)"
@@ -564,7 +562,7 @@ check(rpc_count("session.create") == 1, "selection failure does not create again
 reset()
 state.ws_queue = { { stdout = "/ws1\n" } }
 state.queue_err = "queue boom"
-local qerr_ok, qerr_err = pcall(M.open, palette_ctx, "/ws1", {}, OPTS)
+local qerr_ok, qerr_err = pcall(M.open, palette_ctx, "/ws1", OPTS)
 check(
   not qerr_ok and contains(qerr_err, "s-auto-1") and contains(qerr_err, "queue boom"),
   "queue err-return surfaces the created session ID"
@@ -574,12 +572,12 @@ check(rpc_count("session.create") == 1, "queue err-return does not create again"
 reset()
 state.ws_queue = { { stdout = "/ws1\n" } }
 state.create_queue = { { result = { session_id = "s-win", initial_windows = { 4 } } } }
-local win_opened = M.open(nil, "/ws1", {}, OPTS)
+local win_opened = M.open(nil, "/ws1", OPTS)
 check(win_opened.session_id == "s-win", "malformed window metadata does not lose the confirmed session ID")
 
 reset()
 state.ws_queue = { { stdout = "/ws1\n" } }
-local unattended = M.open(nil, "/ws1", {}, OPTS)
+local unattended = M.open(nil, "/ws1", OPTS)
 check(
   unattended.session_id == "s-auto-1" and #state.queue_calls == 0,
   "unattended open creates without queueing a select"
@@ -617,19 +615,14 @@ state.ws_queue = { { stdout = "[]" } }
 local empty_ok, empty_err = pcall(state.actions.session_in_picked_workspace.run, nil)
 check(not empty_ok and contains(empty_err, "No workspaces found"), "empty picker shows discovery guidance")
 
--- 13. agent validation, before any ws/RPC traffic ----------------------------
+-- 13. agent launch arguments are not accepted, before any ws/RPC traffic ---
 
 reset()
-local agent_ok, agent_err = pcall(M.open, nil, "/ws1", { agent = { mode = "bogus" } }, OPTS)
-check(not agent_ok and contains(agent_err, "invalid agent_mode"), "invalid agent_mode is rejected")
-check(#state.ws_calls == 0 and rpc_count("session.create") == 0, "agent validation precedes all traffic")
-
-reset()
-local no_layout_ok, no_layout_err = pcall(M.open, nil, "/ws1", { agent = { model = "m1" } }, OPTS)
-check(
-  not no_layout_ok and contains(no_layout_err, "require a custom layout"),
-  "agent flags without a custom layout are rejected"
-)
+M.setup(OPTS)
+local agent_action = state.actions.session_in_existing_workspace
+local agent_ok, agent_err = pcall(agent_action.run, nil, { path = "/ws1", agent_model = "m1" })
+check(not agent_ok and contains(agent_err, "unknown option: agent_model"), "agent_model argument is rejected")
+check(#state.ws_calls == 0 and rpc_count("session.create") == 0, "agent-argument rejection precedes all traffic")
 
 -- 14. bare-name fallback: no opts.ws_bin, no $WS_BIN -> "ws" on PATH,
 --     and exec_env deduplicates PATH without prepending a directory
@@ -647,7 +640,7 @@ rawset(os, "getenv", function(key)
   return real_getenv(key)
 end)
 state.ws_queue = { { stdout = "/ws1\n" } }
-local bare_ok, bare_result = pcall(M.open, nil, "/ws1", {}, {})
+local bare_ok, bare_result = pcall(M.open, nil, "/ws1", {})
 rawset(os, "getenv", real_getenv)
 check(bare_ok, "bare fallback opens")
 if bare_ok then

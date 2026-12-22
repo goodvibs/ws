@@ -1,6 +1,6 @@
 ---
 name: ws-rex
-description: Open Rex sessions in ws workspaces through the stateless ws_rex plugin, standalone or composed with worktree creation. Use when the user mentions Rex alongside a workspace, worktree, or repo session (opening a session, editor, or agent in an existing or newly created worktree, optionally seeded with a model, mode, or prompt). Composes with the ws skill for creating worktrees; never creates worktrees itself.
+description: Open Rex sessions in ws workspaces through the stateless ws_rex plugin, standalone or composed with worktree creation. Use when the user mentions Rex alongside a workspace, worktree, or repo session (opening a session in an existing or newly created worktree). Composes with the ws skill for creating worktrees; never creates worktrees itself.
 ---
 
 # Rex sessions in ws workspaces
@@ -44,41 +44,22 @@ target**, never a filesystem path:
 rex do session_in_existing_workspace path="<group>:<name>"
 ```
 
-Add launch arguments only when seeding is requested (below):
-
-```sh
-rex do session_in_existing_workspace path="<group>:<name>" agent_model="<model>" agent_mode="<plan|ask>" agent_prompt="<prompt>"
-```
-
-Only `session_in_existing_workspace` takes agent launch
-arguments. The picker and new-workspace wizard actions are
-interactive UI flows; an agent driving Rex programmatically
-should use the target form above. Duplicates are accepted by
-design — if the workspace may already have a session, check
+The picker and new-workspace wizard actions are interactive UI
+flows; an agent driving Rex programmatically should use the
+target form above. Duplicates are accepted by design — if the
+workspace may already have a session, check
 `rex ls --short=false` and switch natively instead of opening
 another, unless the user explicitly wants a fresh session.
 
-### Agent seeding rules
-
-- **Opt-in by default.** Omit all `agent_*` arguments unless the
-  user asks to seed/kick off an agent.
-- Agent arguments require a **custom layout** in
-  `ws_rex.setup({ layout = ... })`. The default layout is a
-  single shell and rejects them before any RPC. Pass `agent_*`
-  only when requested *and* a custom layout is in use (on a
-  custom layout, a lone `agent_model` starts an idle agent on
-  that model; on the default layout, any `agent_*` is rejected
-  pre-RPC). If unsure which applies, omit them or ask once.
-- When seeding: default `agent_mode="plan"` unless the user asks
-  for `ask` or normal mode (omit `agent_mode` for normal). Omit
-  `agent_model` unless the user specified a model. Do not pass
-  any `agent_*` argument — including a lone `agent_model` — on
-  the default layout, where it is rejected pre-RPC.
-- Write `agent_prompt` as one concise, self-contained string:
-  item IDs/URLs, summary, and topology/base context (e.g.
-  *"Review PROJ-123 (<url>): <summary>. Inspect the relevant code
-  and propose a concrete implementation plan."*). Each argument
-  is one string even with whitespace or newlines — quote it.
+The plugin has no agent-launch concepts: it accepts no agent
+model/mode/prompt arguments (unknown arguments are rejected),
+and what each window runs is the user's layout decision in
+their Rex entry file. If the user wants an agent in the new
+session, that is their layout's static command — do not try to
+pass launch arguments through this action. Running additional
+commands or interacting with panes after creation is Rex-native
+(use the `rex` CLI / `rex` skill against the returned
+`session_id`, not `ws_rex`).
 
 ## Composed mode: new worktrees, then sessions
 
@@ -86,7 +67,7 @@ When the request is "create worktree(s) **and** open Rex
 session(s)", do not run two confirmation flows:
 
 1. Read and follow the `ws` skill for its Steps 1–4, appending a
-   `Rex / Agent` column (open session? seed agent, model/mode) to
+   `Rex` column (open session?) to
    its Step 4 plan table, so the user confirms **once**.
 2. Run the `ws` skill's Step 5 (`ws add-worktree ... --json`, and
    `ws create ... --json` first for a container placement).

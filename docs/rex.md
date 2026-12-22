@@ -4,19 +4,19 @@ Optional integration, no Nu runtime. The Lua plugin is **stateless**: it persist
 
 ## Entrypoints and responsibilities
 
-The palette (and `rex do`) dispatches registered Rex actions with structured arguments. The plugin is pure Lua with no Rust surface; it execs an installed `ws` binary (`--json`). Lua owns native pickers, layout callbacks and live Rex RPCs, and calls ordinary `ws` operations for workspace data/mutations. There is no helper binary, registry, or coordinator; neither side re-enters the other. No shell interpolation of paths/prompts. Targets are qualified `group:name` spellings, never paths, so resolution never depends on the Rex server cwd (or any other cwd).
+The palette (and `rex do`) dispatches registered Rex actions with structured arguments. The plugin is pure Lua with no Rust surface; it execs an installed `ws` binary (`--json`). Lua owns native pickers, layout callbacks and live Rex RPCs, and calls ordinary `ws` operations for workspace data/mutations. There is no helper binary, registry, or coordinator; neither side re-enters the other. No shell interpolation of paths. Targets are qualified `group:name` spellings, never paths, so resolution never depends on the Rex server cwd (or any other cwd).
 
 Everything session-shaped is a Lua action invoked via `rex do`; the CLI it drives is ordinary `ws` (`path`, `list`, `complete`, `create`). Only the wizard mutates disk (via `ws create`); worktree creation, moves, and removal are CLI operations — run `ws add-worktree` / `ws mv`, then open the result with `session_in_existing_workspace`.
 
 Every action creates a *new* session; none of them selects or resumes an existing one — switching to an already-open session is Rex-native (session UI / palette). "New" describes the session in the first two actions and the workspace in the third:
 
-- `session_in_existing_workspace` (`path`, `agent_model/mode/prompt`): resolve the canonical path of the existing workspace via `ws path`, build the layout payload, issue exactly one `session.create`, select the new session when interactive. Always creates (duplicates allowed). Sessions are not tracked by workspace, so there is no selecting by ID through this plugin — use Rex's native session UI to switch. Unknown action arguments and unknown `M.open` options are rejected before any `ws` call or RPC.
+- `session_in_existing_workspace` (`path`): resolve the canonical path of the existing workspace via `ws path`, build the layout payload, issue exactly one `session.create`, select the new session when interactive. Always creates (duplicates allowed). Sessions are not tracked by workspace, so there is no selecting by ID through this plugin — use Rex's native session UI to switch. Unknown action arguments are rejected before any `ws` call or RPC.
 - `session_in_picked_workspace`: list workspaces via `ws list`, pick one (item IDs are qualified `group:name` targets), then create a new session in it. Picker cancellation creates nothing. Detail text is group/kind/children only; there is no "already open" indicator — if the workspace already has a session, switch to it natively instead of duplicating it here.
 - `session_in_new_workspace`: interactive wizard — pick group, type name, pick plain directory vs. `git init` — then `ws create` once and create a new session in the new workspace. Disk state is kept on session failure (see Failure guidance).
 
 There is no close/associate/remove action. Closing sessions is Rex-native (`rex kill`, session UI); removal is CLI-only (`ws rm` never touches Rex sessions, and there is no combined remove+close shortcut).
 
-Launch options (`session_in_existing_workspace` only): `agent_model`, `agent_mode` (`plan`|`ask`), `agent_prompt` action arguments; each value is one string even with whitespace or newlines. Validate before any disk mutation or RPC; reject agent launch args when the default single-shell layout cannot consume them (a custom layout via `setup({ layout = ... })` receives `{path,name,agent,helpers}` and may return native split/window layouts, optionally with a `label`).
+A custom layout via `setup({ layout = ... })` receives `{path,name,helpers}` (with `terminal_block` and `shell_window` helpers) and may return native split/window layouts, optionally with a `label`. What each window runs is the layout's own decision — the plugin launches no agent and accepts no agent model/mode/prompt arguments.
 
 ## Creation and failure guidance
 

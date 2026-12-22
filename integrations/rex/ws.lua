@@ -268,89 +268,6 @@ function M.shell_window(title, cwd, command, extra_opts)
   }
 end
 
-local function normalize_agent(raw_agent)
-  local raw = type(raw_agent) == "table" and raw_agent or {}
-  if raw.model ~= nil and type(raw.model) ~= "string" then
-    error("agent_model must be a string", 0)
-  end
-  if raw.mode ~= nil and type(raw.mode) ~= "string" then
-    error("agent_mode must be a string", 0)
-  end
-  if raw.prompt ~= nil and type(raw.prompt) ~= "string" then
-    error("agent_prompt must be a string", 0)
-  end
-
-  local model = trim(raw.model or "")
-  local mode = trim(raw.mode or "")
-  local prompt = trim(raw.prompt or "")
-
-  if mode ~= "" and mode ~= "plan" and mode ~= "ask" then
-    error("invalid agent_mode '" .. mode .. "': expected plan or ask", 0)
-  end
-
-  local flags = {}
-  if model ~= "" then
-    table.insert(flags, "--model")
-    table.insert(flags, model)
-  end
-  if mode ~= "" then
-    table.insert(flags, "--mode")
-    table.insert(flags, mode)
-  end
-  if prompt ~= "" then
-    table.insert(flags, prompt)
-  end
-
-  return {
-    model = model ~= "" and model or nil,
-    mode = mode ~= "" and mode or nil,
-    prompt = prompt ~= "" and prompt or nil,
-    flags = flags,
-    has_args = #flags > 0,
-  }
-end
-
-function M.agent_argv(base_argv, agent)
-  local argv = {}
-  if base_argv == nil then
-    argv = { "agent" }
-  elseif type(base_argv) == "string" then
-    if trim(base_argv) == "" then
-      error("agent command must be non-empty", 0)
-    end
-    argv = { base_argv }
-  elseif type(base_argv) == "table" and #base_argv > 0 then
-    for i, item in ipairs(base_argv) do
-      if type(item) ~= "string" or (i == 1 and trim(item) == "") then
-        error("agent_argv base must be a non-empty array of strings", 0)
-      end
-      table.insert(argv, item)
-    end
-  else
-    error("agent_argv base must be a command string or non-empty array of strings", 0)
-  end
-
-  local normalized = (type(agent) == "table" and type(agent.flags) == "table") and agent or normalize_agent(agent)
-  for _, flag in ipairs(normalized.flags) do
-    table.insert(argv, flag)
-  end
-  return argv
-end
-
-local function validate_launch(agent_opts, opts)
-  local agent = normalize_agent(agent_opts)
-  if opts and opts.layout ~= nil and type(opts.layout) ~= "function" then
-    error("ws_rex.setup({ layout = ... }) must be a function", 0)
-  end
-  if agent.has_args and (not opts or opts.layout == nil) then
-    error(
-      "agent launch arguments (agent_model, agent_mode, agent_prompt) require a custom layout in ws_rex.setup({ layout = ... }); the default single-shell layout does not launch an agent",
-      0
-    )
-  end
-  return agent
-end
-
 local function default_layout(ctx)
   return {
     M.shell_window("Shell", ctx.path),
@@ -431,17 +348,15 @@ local function fresh_idempotency_key()
   }, "-")
 end
 
-local function build_create_payload(plan, agent, opts)
+local function build_create_payload(plan, opts)
   assert(trim(plan.path) ~= "", "Missing workspace path")
   local layout_fn = (opts and opts.layout) or default_layout
   local layout_ctx = {
     path = plan.path,
     name = basename(plan.path),
-    agent = agent,
     helpers = {
       terminal_block = M.terminal_block,
       shell_window = M.shell_window,
-      agent_argv = M.agent_argv,
     },
   }
 
@@ -524,14 +439,10 @@ end
 --   rejected        Rex conclusively refused; no session exists
 --   uncertain       ack lost / malformed reply; a session may exist
 --   selection_failed session exists (ID attached); never re-create blindly
-local function attempt_open(ctx, target, open_opts, setup_opts, resolved_path)
-  open_opts = open_opts or {}
-  for key in pairs(open_opts) do
-    if key ~= "agent" then
-      error("unknown option: " .. tostring(key), 0)
-    end
+local function attempt_open(ctx, target, setup_opts, resolved_path)
+  if setup_opts and setup_opts.layout ~= nil and type(setup_opts.layout) ~= "function" then
+    error("ws_rex.setup({ layout = ... }) must be a function", 0)
   end
-  local agent = validate_launch(open_opts.agent, setup_opts)
   local path = resolved_path
   if path == nil then
     local resolved, resolved_value = pcall(workspace_path, target, setup_opts)
@@ -540,7 +451,7 @@ local function attempt_open(ctx, target, open_opts, setup_opts, resolved_path)
     end
     path = resolved_value
   end
-  local built, payload = pcall(build_create_payload, { path = path }, agent, setup_opts)
+  local built, payload = pcall(build_create_payload, { path = path }, setup_opts)
   if not built then
     return nil, { kind = "pre_rpc", path = path, target = target, message = tostring(payload) }
   end
@@ -573,8 +484,8 @@ local function attempt_open(ctx, target, open_opts, setup_opts, resolved_path)
   return { session_id = sid, path = path }
 end
 
-function M.open(ctx, target, open_opts, opts)
-  local result, failure = attempt_open(ctx, target, open_opts, opts)
+function M.open(ctx, target, opts)
+  local result, failure = attempt_open(ctx, target, opts)
   if not result then
     error(failure.message, 0)
   end
@@ -620,23 +531,14 @@ function M.setup(opts)
     description = "Create a new Rex session in the given existing workspace (group:name target; always creates; duplicates allowed).",
     args = {
       path = "string",
-      agent_model = "string?",
-      agent_mode = "string?",
-      agent_prompt = "string?",
     },
     run = function(ctx, args)
       for key in pairs(args) do
-        if key ~= "path" and key ~= "agent_model" and key ~= "agent_mode" and key ~= "agent_prompt" then
+        if key ~= "path" then
           error("unknown option: " .. tostring(key), 0)
         end
       end
-      return M.open(ctx, args.path, {
-        agent = {
-          model = args.agent_model,
-          mode = args.agent_mode,
-          prompt = args.agent_prompt,
-        },
-      }, opts)
+      return M.open(ctx, args.path, opts)
     end,
   }
 
@@ -674,7 +576,7 @@ function M.setup(opts)
         error("Workspace picker failed (" .. tostring(why) .. (detail and (": " .. detail) or "") .. ")", 0)
       end
 
-      return M.open(ctx, chosen, nil, opts)
+      return M.open(ctx, chosen, opts)
     end,
   }
 
@@ -749,7 +651,7 @@ function M.setup(opts)
 
       local created = run_ws_json(argv, opts)
       local target = group_choice .. ":" .. trim(workspace_name)
-      local res, failure = attempt_open(ctx, target, nil, opts, created.path)
+      local res, failure = attempt_open(ctx, target, opts, created.path)
       if not res then
         local guidance = failure.message .. "\nWorkspace directory was created at: " .. created.path
         if failure.kind == "pre_rpc" or failure.kind == "rejected" then
