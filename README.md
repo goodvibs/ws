@@ -1,10 +1,13 @@
 # ws
 
-`ws` is a workspace manager for developers juggling many clones, branches, and half-finished tasks: declare a few root directories once, then create, find, branch, and clean up everything inside them by a stable `group:name` target — from any directory, in any shell.
+Manage many clones, branches, and half-finished tasks under a few root
+directories. Everything is addressed by a stable `group:name` target —
+from any directory, in any shell.
 
 ## Quick start
 
-Configure your group roots once (`~/.config/ws/config.toml`, or `WS_CONFIG` / `XDG_CONFIG_HOME`):
+Configure your group roots once (`~/.config/ws/config.toml`, or
+`WS_CONFIG` / `XDG_CONFIG_HOME`):
 
 ```toml
 [groups]
@@ -12,56 +15,76 @@ work = "~/Developer/Work"
 personal = "~/Developer/Personal"
 ```
 
-Then everything is addressed by target:
+Then:
 
 ```sh
-ws create work:notes                        # ~/Developer/Work/notes
-ws create work:task-123                     # container for a multi-repo task
+ws create work:notes                         # ~/Developer/Work/notes
+ws create work:task-123                      # container for a multi-repo task
 ws add-worktree feat/search --repo work:backend
 ws add-worktree feat/api --repo work:api --parent work:task-123
-ws list work --kind repo                    # discover what's actually there
-cd "$(ws path work:backend--feat-search)"   # or `ws cd work:backend--feat-search` in Nushell
-ws status work:backend                      # structured git status, children included
-ws rm work:notes --dry-run                  # preview first; drop --dry-run to remove
+ws list work --kind repo                     # discover what's actually there
+cd "$(ws path work:backend--feat-search)"    # or `ws cd ...` in Nushell
+ws status work:backend                       # git status, children included
+ws rm work:notes --dry-run                   # preview; drop --dry-run to remove
 ```
 
-The rules behind those spellings — qualified targets only, containment, removal guardrails — are in [Configure workspaces](#configure-workspaces) and [Usage](#usage) below.
+The rules behind those spellings are in
+[Configure workspaces](#configure-workspaces) and [Usage](#usage).
 
 ## Install
 
-Requires Rust (to build) and Git. The CLI alone needs neither Nushell nor Rex. Install whichever components you want — from a checkout with `install.sh` (plain `sh`, no Nushell interpreter needed), or from the Homebrew tap (built from `main`; `ws` reports a pre-release version):
+Requires Rust (to build) and Git. The CLI alone needs neither Nushell
+nor Rex.
 
 ```sh
 # From a clone:
-./install.sh               # CLI + Nushell plugin/module (+ shell completions)
-./install.sh --no-nu       # standalone CLI only
-./install.sh --no-cli      # Nushell plugin/module only
-./install.sh --no-autoload # skip the Nushell autoload shim
-./install.sh --no-completions # skip the bash/zsh/fish completion links
+./install.sh                # CLI + Nushell plugin/module + completions
+./install.sh --no-nu        # standalone CLI only
+./install.sh --no-cli       # Nushell plugin/module only
+./install.sh --no-autoload  # skip the Nushell autoload shim
+./install.sh --no-completions # skip the completion links
 
-# From Homebrew (separate formulae, install any combination):
+# From Homebrew:
 brew install goodvibs/tap/ws     # CLI only (no Nushell dependency)
 brew install goodvibs/tap/ws-nu  # Nushell plugin + module (pulls in ws)
 ```
 
-The installer builds release binaries with Cargo and installs into `~/.local/bin` (`ws`) and `~/.local/share/ws` (plugin binary), symlinking `nu/ws` into Nushell's scripts directory and the shell completions (below) into their standard directories. It never seeds a config file and never edits a shell or Rex startup file. Re-running it upgrades in place (config and manifests untouched); installs are atomic (temp file + rename) and the installed `ws` is smoke-checked with `--version`. Two steps stay explicit:
+The installer builds release binaries (`ws` →
+`~/.local/bin`, plugin → `~/.local/share/ws`), symlinks `nu/ws` and
+the completions, and never seeds a config or edits a shell/Rex
+startup file. Re-running upgrades in place (atomic, smoke-checked).
 
-- Nushell plugin registration (once): `plugin add ~/.local/share/ws/nu_plugin_ws` (Homebrew: `plugin add $(brew --prefix ws-nu)/libexec/nu_plugin_ws`). The plugin binary is protocol-locked to Nushell **0.117.0**.
-- Rex linking (opt-in): `./install.sh --rex` (see below)
+Two steps stay explicit:
+
+- **Nushell plugin** (once): `plugin add ~/.local/share/ws/nu_plugin_ws`
+  (Homebrew: `plugin add $(brew --prefix ws-nu)/libexec/nu_plugin_ws`).
+  Protocol-locked to Nushell **0.117.0**.
+- **Rex linking** (opt-in): `./install.sh --rex` — see
+  [Rex integration](#rex-integration-optional).
 
 ### Shell completions
 
-Tab-completion covers subcommands, flags, and — fetched live at tab time from the hidden `ws complete <targets|groups|kinds>` data source — your actual groups, targets, and kinds. Nushell gets this dynamically out of the box via the plugin. For the other shells you no longer copy files by hand:
+Subcommands, flags, and — fetched live from `ws complete <targets|groups|kinds>`
+— your actual groups, targets, and kinds. Nushell gets this dynamically
+via the plugin; the other shells need links:
 
-- **From a checkout, nothing to do:** `install.sh` links the generated scripts into `~/.config/fish/completions/`, `~/.local/share/bash-completion/completions/` (as `ws`), and `~/.zsh/completions/` automatically with the CLI (skip with `--no-completions`; uninstall is deleting the three links). It prints the one zsh caveat — that directory must be on `fpath` — rather than editing your `~/.zshrc`.
-- **From Homebrew, nothing to do either:** the `ws` formula installs the same scripts into Homebrew's own completion directories (`$(brew --prefix)/share/bash-completion/completions`, `.../share/zsh/site-functions`, `.../share/fish/vendor_completions.d`) on install and upgrade — restart your shell and they are live. One caveat, shared with most Homebrew completions: zsh needs Homebrew's `site-functions` on `fpath` (e.g. `fpath=(/opt/homebrew/share/zsh/site-functions $fpath)` in `~/.zshrc` on Apple Silicon) if it isn't already.
-- **Installing by other means** (e.g. `cargo install --path crates/ws-cli` from a clone, or custom `XDG`/`ZDOTDIR` directories): copy or symlink the three scripts from the checkout's `completions/` directory into the same per-shell locations above (zsh: `completions/_ws` → `~/.zsh/completions/_ws`, plus the `fpath` lines if that directory isn't on `fpath` yet; fish: `completions/ws.fish` → `~/.config/fish/completions/ws.fish`; bash: `completions/ws.bash` → `~/.local/share/bash-completion/completions/ws`, auto-loaded when `bash-completion` is enabled, otherwise `source` that path).
+- **Checkout / Homebrew:** installed automatically (checkout: skip
+  with `--no-completions`, uninstall = delete the links). zsh needs
+  the completion dir on `fpath` (`~/.zsh/completions/`, or Homebrew's
+  `site-functions` — the installer prints this rather than editing
+  `~/.zshrc`).
+- **Other installs** (`cargo install`, custom `XDG`/`ZDOTDIR`):
+  symlink from `completions/` — `_ws` → `~/.zsh/completions/_ws`,
+  `ws.fish` → `~/.config/fish/completions/ws.fish`, `ws.bash` →
+  `~/.local/share/bash-completion/completions/ws`.
 
-The scripts are generated by `just gen` from the same clap tree that parses the CLI (do not edit `completions/` by hand); the installer and the Homebrew formula both install these checked-in files, so they always match the installed `ws`.
+Scripts are generated by `just gen` from the same clap tree that parses
+the CLI — never edit `completions/` by hand.
 
 ## Configure workspaces
 
-Config lives at `~/.config/ws/config.toml` (or set `WS_CONFIG` / `XDG_CONFIG_HOME`); the `[groups]` table is shown in [Quick start](#quick-start). Optional `[worktree]` keys (defaults shown):
+Config lives at `~/.config/ws/config.toml` (or `WS_CONFIG` /
+`XDG_CONFIG_HOME`). Optional `[worktree]` keys (defaults shown):
 
 ```toml
 [worktree]
@@ -69,19 +92,18 @@ separator = "--"
 include_file = ".worktreeinclude"
 ```
 
-Each group value is a root directory path (absolute or `~`
-after expansion); its direct children are the group's
-workspaces. A directory outside every root is not discoverable:
-move it under a root, or symlink it into one (for a fixed path
-like `~/.dotfiles`, invert the symlink — real directory in a
-root, symlink at the old path). Configs using the removed
-explicit-list form (`pins = [...]` under `[groups]`, or a
-top-level `pins` key) fail with `invalid_config` migration
-guidance.
+- Each group value is a root directory; its direct children are the
+  group's workspaces.
+- A directory outside every root is undiscoverable. Move it under a
+  root, or symlink it in — for a fixed path like `~/.dotfiles`, invert
+  the symlink (real directory in a root, symlink at the old path).
+- Removed explicit-list configs (`pins = [...]`, top-level `pins`)
+  fail with `invalid_config` migration guidance.
 
 ## Usage
 
-Use the standalone CLI (`--json` on data-returning commands) or `use ws` inside Nushell for structured tables:
+Standalone CLI (`--json` on data-returning commands), or `use ws` in
+Nushell for structured tables:
 
 ```sh
 ws list
@@ -94,92 +116,187 @@ ws rm personal:notes
 ws mv work:backend personal:task/backend
 ```
 
-Inside Nushell (`use ws`):
-
 ```nu
+use ws
 ws list personal
 ws cd personal:notes
 ws status work:backend | where role == 'self' | ws exec --children {|w| $w.name }
 ```
 
-Targets are always qualified: `group:name` selects a direct child of a configured group root. A target may append a nested path with `/` (`work:cli/subdir`) — that is the only path-like spelling: bare names, absolute paths, `~` paths, and relative paths are rejected, so a target means the same thing from every working directory. `ws create` takes a qualified target only — there is no `--group` flag and no arbitrary-path creation. The nested form (`work:backend/shared`) requires the parent chain to already exist, creates only the leaf, and registers it in its immediate parent. To register an existing directory under a group root, move (or symlink) it there, then `ws mv` it into place. `ws mv <source> <dest>` renames a workspace to a new qualified target — another group, another name, or nested inside a workspace (`work:api` → `personal:task/api`), registering a contained child there and detaching from the old parent; both spellings are exact qualified targets, cross-filesystem moves are refused, and linked worktrees inside the moved tree are repaired (`--dry-run` previews the rename, Git repairs, and manifest edits). `ws path` requires a qualified target (or `--pick`). `ws path` prints the canonical directory; `ws info` and `ws list` retain the selected alias name. In Nushell, `ws exec` passes the workspace record as both `$in` and the closure argument. Piped status rows marked `missing` are skipped. `cd` and `exec` are module-only commands.
+Targets are always qualified. Only these spellings work:
 
-A new worktree branch starts from the selected checkout's local HEAD unless `--base` is given (an existing local branch is reused; an existing same-name remote branch is the alternative source). There is no implicit fetch.
+| Spelling | Meaning |
+| --- | --- |
+| `group:name` | Direct child of a group root |
+| `group:parent/child` | Nested inside a workspace (parent chain must exist) |
+| bare name, `~/…`, `/abs/path`, `./rel` | Rejected |
+
+- `create` takes a qualified target only (no `--group`, no arbitrary
+  paths); the nested form creates just the leaf under an existing
+  parent. To register an existing directory: move/symlink it under a
+  root, then `ws mv` it into place.
+- `mv` renames to a new qualified target (same-filesystem only;
+  linked worktrees repaired; `--dry-run` previews all of it).
+- `path` needs a target (or `--pick`) and prints the canonical path;
+  `info`/`list` keep the alias name. In Nushell, `ws exec` passes
+  the record as `$in` and the closure argument, `missing` rows are
+  skipped, and `cd`/`exec` are module-only.
+- New worktree branches start at the selected checkout's HEAD unless
+  `--base` is given (existing local branch reused; same-name remote
+  is the alternative). No implicit fetch.
 
 ## Children and safe removal
 
-Children are contained-only: every child lives strictly inside its parent workspace, addressed by a relative path in the parent's `.ws.toml` (`api`, `tools/cli`). registration happens three ways — nested `ws create`, `ws mv` into a workspace, and `ws add-worktree --parent` — and there is no way to adopt an existing directory into a manifest directly; containment is derived from the manifest structure and re-checked at parse, registration, removal, and `ws doctor` time — there is no external or "non-owned" child and no stored `owned` flag on records. Manifests written by earlier versions may carry an absolute `path` and/or an `owned = ...` key: the `owned` key is ignored by the parser, but an absolute or escaping path loads as `invalid_manifest`. Rewrite the entry as a relative path inside the parent (or remove it if the directory is genuinely external — move it under a group root instead), then re-run; `ws doctor` names the offending manifest. Reads never rewrite manifests. Deleting a registered workspace with `ws rm` detaches its registration automatically — including when the directory is already gone, which reports `removed: false`. There is no standalone detach: to unregister a directory without deleting it, hand-edit `.ws.toml`.
+Children are contained-only: every child lives strictly inside its
+parent workspace, addressed by a relative path in the parent's
+`.ws.toml`.
 
-Removal is planned, checked, then executed once per invocation (`ws rm --dry-run` prints the same plan without touching anything). Contained descendants are removed first. An unregistered clone inside a removed directory is ordinary content and is consumed with it (the preview says so via `consumes_contents`). `--force` permits deleting a repo or dirty worktree, not a protected path. A repo cannot be removed while it still has linked worktrees outside the plan.
+- **Registration:** nested `ws create`, `ws mv` into a workspace,
+  `ws add-worktree --parent`. No adopting existing directories, no
+  standalone detach — `ws rm` detaches automatically (even if the
+  directory is already gone: `removed: false`). To unregister
+  without deleting, hand-edit `.ws.toml`.
+- **Legacy manifests:** `owned = ...` is ignored; an absolute or
+  escaping `path` is `invalid_manifest` — rewrite it relative inside
+  the parent (or remove it and move the directory under a root);
+  `ws doctor` names the file. Reads never rewrite manifests.
+- Removal is independent of your current directory.
 
-If removal stops after a filesystem or Git error, already-deleted data is not rolled back. The `partial` diagnostic lists `completed`, `pending`, and `uncertain` effects. Fix the cause and retry the same command: retry replans from current disk state (there are no receipts or journals). A replacement recreated at a still-registered contained path may be removed on retry if it passes the fresh checks; a wholly missing, unregistered target is `not_found`, while a missing but still-registered target just detaches (`removed: false`).
+Removal is planned, checked, then executed once. Preview first:
 
-Removal does not depend on your current directory — there is no "can't remove the workspace you're standing in" guard. `ws` refuses to physically delete your home directory, the filesystem root, or configured group roots (including by deleting a containing directory). `ws rm` of a final symlink unlinks only that alias. `ws rm` of a worktree keeps its branch.
+```sh
+ws rm work:task-123 --recursive --dry-run
+ws rm work:task-123 --recursive
+```
 
-`ws doctor` returns check records even when the config is invalid or Git is unavailable, and follows child registrations to report nested problems. A Git failure in `ws status` produces an `error` and `dirty: null`, not a clean status.
+- Contained descendants are removed first. An unregistered clone
+  inside a removed directory is ordinary content and is consumed with
+  it (the preview says so via `consumes_contents`).
+- `--force` permits deleting a repo or dirty worktree — never a
+  protected path. A repo cannot be removed while it still has linked
+  worktrees outside the plan.
+- After a filesystem/Git error there is no rollback: the `partial`
+  diagnostic lists `completed`/`pending`/`uncertain`. Fix the cause
+  and retry — it replans from disk (no journals). Still-registered
+  missing target → detach (`removed: false`); wholly missing,
+  unregistered → `not_found`.
+- `ws` refuses to physically delete your home directory, the
+  filesystem root, or configured group roots (including by deleting a
+  containing directory). `ws rm` of a final symlink unlinks only that
+  alias; `ws rm` of a worktree keeps its branch.
+- `ws doctor` still reports when config is invalid or Git is
+  unavailable. A Git failure in `ws status` is an `error` with
+  `dirty: null` — never a clean status.
+
+Full removal/move invariants: [docs/mutations.md](docs/mutations.md).
 
 ## Worktree setup
 
-`ws add-worktree` requires `--repo group:name` (no current-directory inference) and takes no explicit destination: the checkout lands as a sibling of the repo (`<repo>-<slug>`) by default, or inside a parent workspace with `--parent` as a contained child named after the repo (`<parent>/<repo>`, erroring if taken).
+- `ws add-worktree` requires `--repo group:name` — no
+  current-directory inference — and takes no explicit destination.
+  The checkout lands as a sibling (`<repo>-<slug>`) by default, or
+  inside a parent workspace with `--parent` (`<parent>/<repo>`,
+  erroring if taken).
+- Copy local files into new worktrees via `.worktreeinclude` in the
+  source repo:
 
-Use `.worktreeinclude` in the source repo to copy local files such as ignored dotfiles into a new worktree. Safe leaf symlinks are copied as links; symlinks escaping the checkout are skipped. A copy or parent-registration error fails the add; `ws` cleans up the worktree and unchanged branch it created, or reports what still needs attention.
+  ```text
+  .env.local
+  *.local.toml
+  ```
+
+  Safe leaf symlinks copy as links; escaping ones are skipped. A
+  copy/registration error fails the add and cleans up (or reports
+  what remains).
 
 ## Rex integration (optional)
 
-With Rex installed, link the pure-Lua plugin beside your Rex entry file with `./install.sh --rex` (opt-in; or symlink `integrations/rex/ws.lua` to `ws_rex.lua` there yourself — the entry file itself is never edited). Add `require("ws_rex").setup({ ws_bin = "/absolute/path/to/ws" })` there; an absolute `ws_bin` matters when Rex launches without your shell `PATH` (e.g. from Finder), with `$WS_BIN` and bare `ws` on `PATH` as fallbacks. The plugin is stateless: picking a workspace starts one shell at the workspace root (custom layouts run at creation), and opening the same workspace again creates another session — use Rex's own UI to switch between sessions. There is no close/associate/remove action; plain `ws rm` never touches Rex sessions.
+Link the pure-Lua plugin beside your Rex entry file with
+`./install.sh --rex` (opt-in; or symlink `integrations/rex/ws.lua`
+to `ws_rex.lua` there yourself — the entry file is never edited):
+
+```lua
+require("ws_rex").setup({
+  ws_bin = "/absolute/path/to/ws",
+  bindings = { picker = "ctrl+shift+[KeyP]", create = "ctrl+shift+[KeyW]" },
+})
+```
+
+- Use an absolute `ws_bin` when Rex launches without your shell
+  `PATH` (e.g. from Finder); fallbacks are `$WS_BIN`, then bare `ws`.
+- Stateless: each open starts a new shell at the workspace root
+  (duplicates allowed; switch in Rex's UI). No close/associate/
+  remove action; `ws rm` never touches Rex sessions.
+
+Details: [docs/rex.md](docs/rex.md).
 
 ## Agent skills (optional)
 
-Two agent skills ship in `skills/` and compose: `ws` covers the CLI's rules and worktree orchestration (repo discovery, branch/base resolution, multi-item triage, `.worktreeinclude` audit, confirm-before-create) with no Rex or tracker assumptions — items of work may be issue keys/URLs, existing branches, or plain descriptions, and tracker fetching is used only when a tracker tool happens to be available. `ws-rex` covers opening Rex sessions in workspaces (standalone, or composed after `ws add-worktree`) through the plugin above.
+Two skills ship in `skills/` and compose:
 
-From a checkout, link them opt-in, mirroring `--rex`:
+- **`ws`** — CLI rules + worktree orchestration (discovery,
+  branch/base resolution, multi-item triage, `.worktreeinclude`
+  audit, confirm-before-create). No Rex/tracker assumptions: items
+  may be keys/URLs, branches, or descriptions.
+- **`ws-rex`** — opening Rex sessions (standalone or after
+  `ws add-worktree`).
 
 ```sh
 ./install.sh --skills          # core ws skill -> ~/.agents/skills/ws
-./install.sh --skills --rex    # also the Rex skill -> ~/.agents/skills/ws-rex (plus the Lua plugin)
+./install.sh --skills --rex    # also ws-rex -> ~/.agents/skills/ws-rex (plus Lua plugin)
 ```
 
-Set `WS_SKILLS_DIR` to link into a different skills directory. The installer refuses to replace a real file or directory at a link path, and the links target the checkout (keep it in place, or copy the skill directories instead; uninstall is deleting the links). The Rex skill is never linked without the core skill beside it.
-
-Homebrew installs have no checkout to link from: copy (or symlink from a clone) `skills/ws` — and `skills/ws-rex` for Rex users — into `~/.agents/skills/` yourself.
-
-`just test` pins the skills to the live surfaces (`tests/skills_check.sh`): frontmatter must match the directory, every `ws` subcommand and `rex do` action named in a skill must exist, the core skill must stay Rex-free, and `--skills` installs are exercised in a temporary `HOME`.
+- `WS_SKILLS_DIR` overrides the link target. The installer refuses
+  to replace a real file/directory; links point at the checkout
+  (keep it, or copy instead; uninstall = delete links). `ws-rex`
+  never links without `ws`.
+- Homebrew: copy/symlink `skills/ws` (+ `ws-rex` for Rex) into
+  `~/.agents/skills/` yourself.
+- `just test` pins skills to live surfaces (`tests/skills_check.sh`).
 
 ## Architecture
 
-Dependency direction is adapters → transport → domain, enforced by tests (`crates/ws-cli/tests/boundaries.rs`):
+Dependency direction is adapters → transport → domain, enforced by
+tests (`crates/ws-cli/tests/boundaries.rs`):
 
 ```text
-ws-core      domain truth: typed requests/results, WsError, config/discovery,
-             manifest, removal & worktree-add ledgers, Git execution.
-             Strictly transport-free: no `nu-bridge` dependency (strict
-             `FromStr` spellings in core, which both parsers delegate to).
-ws-commands  transport: typed args structs, the hand-written clap tree
-             (`cli.rs`), argv parsing, and the shared diagnostic projection
-             ({code,message,details}).
-ws-surface   front-door spec: host overlays over the clap tree
-             (`overlays()`, `tree_spec()`, plugin prefix), consumed
-             only by `ws-nu`'s build script and `ws-gen`.
-front doors  ws-cli (standalone `ws`), ws-nu (`nu_plugin_ws`), ws-gen
-             (regeneration tooling). Thin: parse, dispatch, render.
+ws-core      domain: typed requests/results, WsError, config/discovery,
+             manifest, removal/worktree ledgers, Git execution.
+             Strictly transport-free (no nu-bridge dependency).
+ws-commands  transport: hand-written clap tree (cli.rs), argv parsing,
+             shared {code,message,details} diagnostic projection.
+ws-surface   host overlays over the clap tree (overlays(), tree_spec());
+             consumed only by ws-nu's build script and ws-gen.
+front doors  ws-cli (standalone ws), ws-nu (nu_plugin_ws), ws-gen.
+             Thin: parse, dispatch, render.
 ```
 
-Each command's arguments are declared once on a typed args struct carrying `clap::Args`, assembled into one hand-written `Parser`/`Subcommand` tree (`crates/ws-commands/src/cli.rs`) — the single clap surface. The standalone binary parses argv with clap directly. The Nushell plugin reaches the same parser at compile time: `ws-nu`'s build script runs `nu-bridge-build`'s inspector over the built clap `Command`, which validates that every construct is representable in Nushell (aliases, optional-value flags, and multi-value `Set` flags fail the build) and emits const signature/argument-plan tables (built as `quote!` tokens by the inspector). At call time Nushell parses against the generated signature, `nu-bridge` reconstructs a clap argv from the evaluated call, clap parses it (all of clap's semantics — conflicts, groups, required-unless — apply identically), and the plugin dispatches on the typed root struct through one generic command instantiation fed by `ws-nu` hooks (context, error mapping, outcome rendering). Parity between the two doors is pinned by tests that rebuild argv from Nushell-shaped calls and compare the parsed structs. The only host adjustments are the data overlays in `ws-surface` on the generated tables (the global `--json` and the terminal-only `path --pick`/`--lenient` flags stay CLI-only, completion sources are tagged, `path` renders as text); `ws-commands` itself carries no front-door knowledge. Context and settings are built once at each composition root from a captured environment; core never reads process env itself. The Lua Rex plugin is stateless — Rex RPCs, the picker, the validated layout callback, exactly one `session.create` per open — and persists nothing; there is no helper binary or registry.
-
-The mechanical regions of `nu/ws/mod.nu` and the completion scripts are generated by `ws-gen` from the same inspected clap tree (plus a small validated host table for `mod.nu` return shapes and shell ownership) — regenerate and verify with `cargo run -p ws-gen -- write` / `-- check`. The Rex Lua plugin (`integrations/rex/ws.lua`) is hand-written pure Lua with no Rust surface: it execs the installed `ws` binary (`list`/`path`/`complete`/`create` with `--json`) and is symlinked beside the Rex entry file by `./install.sh --rex`.
+- One hand-written clap tree (`crates/ws-commands/src/cli.rs`) on
+  typed `clap::Args` structs. The CLI parses argv directly; the
+  Nushell plugin inspects the same tree at compile time
+  (`nu-bridge-build` rejects unrepresentable constructs — aliases,
+  optional-value, multi-value `Set` flags) and rebuilds a clap argv
+  at call time, so semantics match exactly. Parity is test-pinned.
+- Host differences are only `ws-surface` overlays: `--json` and
+  `path --pick`/`--lenient` stay CLI-only, completion sources are
+  tagged, `path` renders as text. Core never reads process env.
+- `nu/ws/mod.nu` regions + completions are generated by `ws-gen`
+  (`cargo run -p ws-gen -- write` / `-- check`). The Rex Lua plugin
+  is hand-written and stateless.
 
 ## Verification
 
-Requires Rust via cargo/rustup (including the `rustfmt` and `Clippy` components), Git, Lua (`lua`; LuaJIT optional), Nushell 0.117.0, and `brew install just stylua selene`. Rex is only needed for `just smoke`.
+Requires Rust (rustfmt + Clippy), Git, Lua, Nushell 0.117.0, and
+`brew install just stylua selene`. Rex only for `just smoke`.
 
 ```sh
 just check   # static: fmt checks (cargo fmt + StyLua), clippy + Selene, ws-gen freshness
 just test    # cargo test, Lua harness, Nushell interface test
 just smoke   # disposable Rex server smoke test (needs `rex` on PATH)
-just fmt     # apply all formatters and regenerate the generated regions
+just fmt     # apply all formatters and regenerate generated regions
 ```
 
-Lua linting uses Selene with the checked-in `rex.yml` std (stock `lua51` plus the host-injected `rex` API), selected by `selene.toml`.
+Selene lints Lua via `selene.toml` + the checked-in `rex.yml` std.
 
 ## Tested baseline
 
