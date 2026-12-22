@@ -12,6 +12,10 @@
 #   --skills        also symlink the agent skills (opt-in; the Rex
 #                   skill is added only with --skills --rex)
 #
+# When stdout is a terminal, the Cargo build reports terminal program
+# status (OSC 7501 working/done/error; see emit_status below) so Rex
+# can show build state on unfocused tabs. Piped output is untouched.
+#
 # Plugin registration stays explicit: this script prints the
 # command, it does not run it or edit your Nushell configuration.
 # --rex only symlinks the plugin module; it never edits your Rex
@@ -49,6 +53,50 @@ if [ "$want_cli" = 0 ] && [ "$want_nu" = 0 ] && [ "$want_rex" = 0 ] && [ "$want_
     exit 2
 fi
 
+# --- Terminal program status (OSC 7501) and temp-file cleanup --------
+# The build section arms status_active (TTY stdout only) and emits
+# `working`; this exit trap then emits `done`/`error` (which survive
+# the next shell prompt, unlike `working`), interrupt emits `idle`.
+# Messages are fixed pre-base64-encoded literals, so no base64 tool is
+# needed at runtime. Terminals that do not know OSC 7501 ignore it.
+# The same trap removes a partial temp install file (see copy_exe).
+install_tmp=""
+status_active=0
+status_final=0
+
+emit_status() {
+    # $1 = state, $2 = base64 message. Never fail the install on output.
+    printf "\033]7501;state=%s:app=ws-install:msg=%s\033\\" "$1" "$2" || true
+}
+
+cleanup_on_exit() {
+    rc=$?
+    trap '' 0 INT TERM
+    if [ "$status_active" = 1 ] && [ "$status_final" = 0 ]; then
+        if [ "$rc" = 0 ]; then
+            emit_status 'done' 'SW5zdGFsbGF0aW9uIGNvbXBsZXRl'
+        else
+            emit_status error 'SW5zdGFsbGF0aW9uIGZhaWxlZA=='
+        fi
+    fi
+    if [ -n "$install_tmp" ]; then
+        rm -f "$install_tmp"
+    fi
+    exit "$rc"
+}
+
+status_interrupted() {
+    # $1 = exit code to propagate (130 for INT, 143 for TERM).
+    if [ "$status_active" = 1 ]; then
+        emit_status idle 'SW5zdGFsbGF0aW9uIGludGVycnVwdGVk'
+        status_final=1
+    fi
+    exit "$1"
+}
+trap cleanup_on_exit 0
+trap 'status_interrupted 130' INT
+trap 'status_interrupted 143' TERM
+
 repo_root=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)
 home=${HOME:?install.sh needs HOME}
 local_bin=$home/.local/bin
@@ -60,8 +108,13 @@ release=$repo_root/target/release
 # ($XDG_CONFIG_HOME/nushell, else <config_dir>/nushell).
 nu_config_dir() {
     if command -v nu >/dev/null 2>&1; then
-        nu --no-config-file -c '$nu.default-config-dir'
-        return
+        # A broken nu install must not abort the installer: fall back
+        # to the platform default below.
+        ncd=$(nu --no-config-file -c '$nu.default-config-dir' 2>/dev/null || true)
+        if [ -n "$ncd" ]; then
+            printf '%s\n' "$ncd"
+            return
+        fi
     fi
     if [ -n "${XDG_CONFIG_HOME:-}" ]; then
         printf '%s/nushell\n' "$XDG_CONFIG_HOME"
@@ -117,22 +170,44 @@ skills_dir() {
     printf '%s\n' "$sdir"
 }
 
+# Refuse to replace a real directory at a file/symlink destination.
+# A symlink to a directory is fine: the link itself gets replaced.
+refuse_if_real_dir() {
+    if [ -d "$1" ] && [ ! -L "$1" ]; then
+        printf 'install.sh: refusing to replace directory: %s\n' "$1" >&2
+        exit 1
+    fi
+}
+
+# Install via a temp file in the destination directory + rename, so an
+# interrupted copy never leaves a partial file at $dest (the exit trap
+# removes the temp). The rm immediately before mv ensures a symlink
+# destination itself is replaced instead of the temp being moved into
+# a symlinked directory.
 copy_exe() {
     src=$1
     dest=$2
+    refuse_if_real_dir "$dest"
     mkdir -p "$(dirname -- "$dest")"
+    install_tmp="$dest.tmp.$$"
+    cp "$src" "$install_tmp"
+    chmod +x "$install_tmp"
     rm -f "$dest"
-    cp "$src" "$dest"
-    chmod +x "$dest"
+    mv "$install_tmp" "$dest"
+    install_tmp=""
     printf 'Installed %s\n' "$dest"
 }
 
 link_force() {
     src=$1
     dest=$2
+    refuse_if_real_dir "$dest"
     mkdir -p "$(dirname -- "$dest")"
+    install_tmp="$dest.tmp.$$"
+    ln -s "$src" "$install_tmp"
     rm -f "$dest"
-    ln -s "$src" "$dest"
+    mv "$install_tmp" "$dest"
+    install_tmp=""
     printf 'Linked %s -> %s\n' "$dest" "$src"
 }
 
@@ -155,7 +230,19 @@ packages=""
 [ "$want_cli" = 1 ] && packages="$packages -p ws-cli"
 [ "$want_nu" = 1 ] && packages="$packages -p ws-nu"
 if [ "$skip_build" = 0 ] && [ -n "$packages" ]; then
+    if ! command -v cargo >/dev/null 2>&1; then
+        printf 'install.sh: cargo not found on PATH; install Rust first (https://rustup.rs)\n' >&2
+        exit 1
+    fi
     printf 'Building release binaries (cargo)...\n'
+    # Arm program status for the build and the install steps that
+    # follow (the exit trap emits done/error; interrupts emit idle).
+    # TTY-only and build-path-only: link-only and --skip-build runs
+    # finish too fast to be worth a status record.
+    if [ -t 1 ]; then
+        status_active=1
+        emit_status working 'QnVpbGRpbmcgcmVsZWFzZSBiaW5hcmllcyAoY2FyZ28pLi4u'
+    fi
     # Intentional word splitting: $packages is a flag list.
     # shellcheck disable=SC2086
     cargo build --release --locked --manifest-path "$repo_root/Cargo.toml" $packages
@@ -202,10 +289,7 @@ if [ "$want_rex" = 1 ]; then
     rex_entry=$(rex_entry_file)
     rex_dir=$(dirname -- "$rex_entry")
     rex_link=$rex_dir/ws_rex.lua
-    if [ -d "$rex_link" ]; then
-        printf 'install.sh: refusing to replace directory: %s\n' "$rex_link" >&2
-        exit 1
-    fi
+    refuse_if_real_dir "$rex_link"
     link_force "$repo_root/integrations/rex/ws.lua" "$rex_link"
     if [ "$want_cli" = 1 ]; then
         ws_hint_path=$local_bin/ws
@@ -268,4 +352,15 @@ if [ -f "$cfg_path" ]; then
     printf 'Keeping existing config at %s\n' "$cfg_path"
 else
     printf 'No config at %s yet. Create it with a [groups] scan root when ready.\n' "$cfg_path"
+fi
+
+# 7. Smoke-check the installed CLI, so a broken copy (bad permissions,
+# missing loader libraries) fails here instead of at first use. The
+# Nushell plugin binary is not run: it speaks the plugin protocol on
+# stdin and is verified by registration, which stays explicit above.
+if [ "$want_cli" = 1 ]; then
+    if ! "$local_bin/ws" --version >/dev/null 2>&1; then
+        printf 'install.sh: installed ws at %s failed to run (--version)\n' "$local_bin/ws" >&2
+        exit 1
+    fi
 fi

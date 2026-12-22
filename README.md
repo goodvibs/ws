@@ -23,7 +23,7 @@ The installer builds release binaries with Cargo and installs into `~/.local/bin
 - Nushell plugin registration (once): `plugin add ~/.local/share/ws/nu_plugin_ws` (Homebrew: `plugin add $(brew --prefix ws-nu)/libexec/nu_plugin_ws`). The plugin binary is protocol-locked to Nushell **0.117.0**.
 - Rex linking (opt-in): `./install.sh --rex` (see below)
 
-Re-running the installer upgrades in place; your config and manifests are untouched.
+Re-running the installer upgrades in place; your config and manifests are untouched. Binaries and links are installed via a temp file + rename in the destination directory (an interrupted install never leaves a partial binary), and the installed `ws` is smoke-checked with `--version` before the installer reports success. When run interactively in Rex, the Cargo build reports terminal program status (OSC 7501).
 
 ### Shell completions
 

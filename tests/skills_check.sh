@@ -73,7 +73,26 @@ fi
 
 # --- install.sh --skills in a temporary HOME. ---
 tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT INT TERM
+release_dir="$root/target/release"
+had_ws=""
+had_nu=""
+# The fake-cargo section below overwrites $release_dir artifacts with
+# stubs; put back whatever was there (or remove the stubs) on any exit.
+# had_* stay empty until that section backs up, so untouched artifacts
+# are never removed.
+restore_release_artifacts() {
+    if [ "$had_ws" = 1 ]; then
+        cp "$tmp/ws.bak" "$release_dir/ws" 2>/dev/null || true
+    elif [ "$had_ws" = 0 ]; then
+        rm -f "$release_dir/ws"
+    fi
+    if [ "$had_nu" = 1 ]; then
+        cp "$tmp/nu_plugin_ws.bak" "$release_dir/nu_plugin_ws" 2>/dev/null || true
+    elif [ "$had_nu" = 0 ]; then
+        rm -f "$release_dir/nu_plugin_ws"
+    fi
+}
+trap 'restore_release_artifacts; rm -rf "$tmp"' EXIT INT TERM
 run_install() {
     HOME="$tmp/home" WS_SKILLS_DIR="$tmp/skills" REX_CONFIG="$tmp/rex/init.lua" \
         "$root/install.sh" "$@" >"$tmp/out" 2>&1
@@ -111,6 +130,110 @@ fi
 if run_install --no-cli --no-nu; then
     err "install.sh --no-cli --no-nu unexpectedly succeeded"
 fi
+
+# --- install.sh build path: fake cargo, status gating, atomic copies. ---
+# The fake cargo drops stub release artifacts so a full CLI+Nu install
+# runs without a real build; pre-existing artifacts are restored by
+# the trap above. PATH is restored after each fake-cargo run.
+saved_path=$PATH
+fakebin="$tmp/fakebin"
+mkdir -p "$fakebin" "$release_dir"
+had_ws=0
+had_nu=0
+if [ -f "$release_dir/ws" ]; then
+    cp "$release_dir/ws" "$tmp/ws.bak"
+    had_ws=1
+fi
+if [ -f "$release_dir/nu_plugin_ws" ]; then
+    cp "$release_dir/nu_plugin_ws" "$tmp/nu_plugin_ws.bak"
+    had_nu=1
+fi
+cat >"$fakebin/cargo" <<'EOF'
+#!/bin/sh
+if [ "${FAKE_CARGO_FAIL:-0}" = 1 ]; then
+    printf 'fake cargo failure\n' >&2
+    exit 3
+fi
+if [ "${FAKE_CARGO_SLEEP:-0}" = 1 ]; then
+    sleep 30
+fi
+manifest=""
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --manifest-path)
+            manifest=$2
+            shift 2
+            ;;
+        *)
+            shift
+            ;;
+    esac
+done
+release="$(dirname -- "$manifest")/target/release"
+mkdir -p "$release"
+printf '#!/bin/sh\necho ws-stub\n' >"$release/ws"
+printf '#!/bin/sh\necho nu-plugin-stub\n' >"$release/nu_plugin_ws"
+chmod +x "$release/ws" "$release/nu_plugin_ws"
+EOF
+chmod +x "$fakebin/cargo"
+
+# Full install (non-TTY): succeeds, no status bytes, no temp litter.
+# Clear the real-directory fixture above so --skills can link ws-rex.
+rm -rf "$tmp/skills/ws-rex"
+PATH="$fakebin:$PATH"
+if ! run_install --rex --skills; then
+    err "install.sh full install with fake cargo failed:"; cat "$tmp/out" >&2
+fi
+PATH=$saved_path
+grep -q 'ws-stub' "$tmp/home/.local/bin/ws" 2>/dev/null || err "installed ws is not the fake-cargo stub"
+[ -x "$tmp/home/.local/bin/ws" ] || err "installed ws is not executable"
+if grep -aq '7501' "$tmp/out"; then
+    err "install.sh emitted program status to non-TTY output"
+fi
+if find "$tmp/home" -name '*.tmp.*' | grep -q .; then
+    err "install.sh left temp files behind"
+fi
+
+# A real directory at the binary destination is refused, intact.
+rm -f "$tmp/home/.local/bin/ws"
+mkdir -p "$tmp/home/.local/bin/ws"
+PATH="$fakebin:$PATH"
+if run_install; then
+    err "install.sh replaced a directory at the ws destination"
+fi
+PATH=$saved_path
+[ -d "$tmp/home/.local/bin/ws" ] || err "install.sh clobbered the ws destination directory"
+rmdir "$tmp/home/.local/bin/ws"
+
+# Cargo failure propagates (and, on a TTY below, becomes state=error).
+FAKE_CARGO_FAIL=1
+export FAKE_CARGO_FAIL
+PATH="$fakebin:$PATH"
+if run_install; then
+    err "install.sh succeeded despite failing cargo"
+fi
+PATH=$saved_path
+unset FAKE_CARGO_FAIL
+grep -q 'fake cargo failure' "$tmp/out" || err "install.sh cargo failure output missing"
+if grep -aq '7501' "$tmp/out"; then
+    err "install.sh emitted program status on non-TTY failure"
+fi
+
+# On a TTY (macOS script(1) allocates one), program status IS emitted:
+# working during the build, done on success, error on cargo failure.
+if [ "$(uname -s)" = Darwin ] && command -v script >/dev/null 2>&1; then
+    script -q "$tmp/tty.out" env HOME="$tmp/home-tty" WS_SKILLS_DIR="$tmp/skills-tty" \
+        REX_CONFIG="$tmp/rex-tty/init.lua" PATH="$fakebin:$PATH" \
+        "$root/install.sh" >/dev/null 2>&1 || true
+    grep -aq 'state=working:app=ws-install' "$tmp/tty.out" || err "install.sh emitted no working status on a TTY"
+    grep -aq 'state=done:app=ws-install' "$tmp/tty.out" || err "install.sh emitted no done status on a TTY"
+    script -q "$tmp/tty-fail.out" env HOME="$tmp/home-tty" WS_SKILLS_DIR="$tmp/skills-tty" \
+        REX_CONFIG="$tmp/rex-tty/init.lua" FAKE_CARGO_FAIL=1 PATH="$fakebin:$PATH" \
+        "$root/install.sh" >/dev/null 2>&1 || true
+    grep -aq 'state=error:app=ws-install' "$tmp/tty-fail.out" || err "install.sh emitted no error status on failing TTY build"
+fi
+
+restore_release_artifacts
 
 if [ "$fail" != 0 ]; then
     exit 1
