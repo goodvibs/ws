@@ -282,8 +282,8 @@ fn cli_help_surface() {
         &["list", "--help"][..],
         &["list", "-h"][..],
         &["help", "list"][..],
-        &["worktree", "add", "--help"][..],
-        &["help", "worktree", "add"][..],
+        &["add-worktree", "--help"][..],
+        &["help", "add-worktree"][..],
         &["rm", "--help"][..],
     ] {
         let out = fx.run(args);
@@ -312,11 +312,7 @@ fn cli_help_surface() {
         String::from_utf8_lossy(&out.stdout)
     );
 
-    // Bare `ws` and bare groups are clap usage errors on stderr,
-    // exit 2. (Accepted divergence: the generated Nushell group
-    // stubs still emit their own `usage: ws <group> a|b ...`
-    // message with code `usage` — same exit posture, different
-    // text, because Nushell has no implicit group nodes.)
+    // Bare `ws` is a clap usage error on stderr, exit 2.
     let out = fx.run(&[]);
     assert_eq!(out.status.code(), Some(2));
     assert!(out.stdout.is_empty());
@@ -325,23 +321,19 @@ fn cli_help_surface() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let group = "worktree";
-    let out = fx.run(&[group]);
-    assert_eq!(out.status.code(), Some(2), "{group}");
-    assert!(
-        String::from_utf8_lossy(&out.stderr).contains(&format!("Usage: ws {group}")),
-        "{group}: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
 
-    // `ws child` no longer exists: unknown subcommand, exit 2.
-    let out = fx.run(&["child"]);
-    assert_eq!(out.status.code(), Some(2));
-    assert!(
-        String::from_utf8_lossy(&out.stderr).contains("unrecognized subcommand 'child'"),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    // `ws child` and `ws worktree` no longer exist: unknown
+    // subcommands, exit 2.
+    for gone in ["child", "worktree"] {
+        let out = fx.run(&[gone]);
+        assert_eq!(out.status.code(), Some(2), "{gone}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr)
+                .contains(&format!("unrecognized subcommand '{gone}'")),
+            "{gone}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 
     // Unknown command suggests the closest match (clap's tip), exit 2.
     let out = fx.run(&["lst"]);

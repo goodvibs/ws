@@ -87,12 +87,12 @@ _ws() {
             case "$cmd:$w" in
             "list:--kind") skip_next=1 ;;
             "list:-k") skip_next=1 ;;
-            "worktree add:--repo") skip_next=1 ;;
-            "worktree add:-r") skip_next=1 ;;
-            "worktree add:--base") skip_next=1 ;;
-            "worktree add:-b") skip_next=1 ;;
-            "worktree add:--parent") skip_next=1 ;;
-            "worktree add:-p") skip_next=1 ;;
+            "add-worktree:--repo") skip_next=1 ;;
+            "add-worktree:-r") skip_next=1 ;;
+            "add-worktree:--base") skip_next=1 ;;
+            "add-worktree:-b") skip_next=1 ;;
+            "add-worktree:--parent") skip_next=1 ;;
+            "add-worktree:-p") skip_next=1 ;;
             esac
             continue
         fi
@@ -101,13 +101,11 @@ _ws() {
             ":info") cmd="info"; consumed=1 ;;
             ":path") cmd="path"; consumed=1 ;;
             ":create") cmd="create"; consumed=1 ;;
-            ":worktree") cmd="worktree"; consumed=1 ;;
+            ":add-worktree") cmd="add-worktree"; consumed=1 ;;
             ":rm") cmd="rm"; consumed=1 ;;
             ":mv") cmd="mv"; consumed=1 ;;
             ":status") cmd="status"; consumed=1 ;;
             ":doctor") cmd="doctor"; consumed=1 ;;
-            "worktree:add") cmd="worktree add"; consumed=1 ;;
-            "worktree:rm") cmd="worktree rm"; consumed=1 ;;
         esac
         if [[ ${COMP_WORDS[i+1]} == ":" ]]; then
             if [[ $consumed == 0 ]]; then
@@ -122,8 +120,8 @@ _ws() {
     COMPREPLY=()
     case "$cmd:$lcur" in
         "list:--kind="*) _ws_complete_dynamic kinds "${lcur#*=}"; return ;;
-        "worktree add:--repo="*) _ws_complete_dynamic targets "${lcur#*=}"; return ;;
-        "worktree add:--parent="*) _ws_complete_dynamic targets "${lcur#*=}"; return ;;
+        "add-worktree:--repo="*) _ws_complete_dynamic targets "${lcur#*=}"; return ;;
+        "add-worktree:--parent="*) _ws_complete_dynamic targets "${lcur#*=}"; return ;;
     esac
     local eff_prev=$lprev
     if [[ $lprev == "=" && $j -ge 3 ]]; then
@@ -132,20 +130,18 @@ _ws() {
     eff_prev="${eff_prev%=}"
     case "$cmd:$eff_prev" in
         "list:--kind"|"list:-k" ) _ws_complete_dynamic kinds "$lcur"; return ;;
-        "worktree add:--repo"|"worktree add:-r" ) _ws_complete_dynamic targets "$lcur"; return ;;
-        "worktree add:--base"|"worktree add:-b" ) return ;;
-        "worktree add:--parent"|"worktree add:-p" ) _ws_complete_dynamic targets "$lcur"; return ;;
+        "add-worktree:--repo"|"add-worktree:-r" ) _ws_complete_dynamic targets "$lcur"; return ;;
+        "add-worktree:--base"|"add-worktree:-b" ) return ;;
+        "add-worktree:--parent"|"add-worktree:-p" ) _ws_complete_dynamic targets "$lcur"; return ;;
     esac
     if [[ $cur == -* ]]; then
         case "$cmd" in
             "") _ws_reply_words "-h" "--help" "-V" "--version" "--json" ;;
-            "worktree") _ws_reply_words "-h" "--help" "--json" ;;
             "list") _ws_reply_words "-h" "--help" "--kind" "-k" "--json" ;;
             "info") _ws_reply_words "-h" "--help" "--json" ;;
             "path") _ws_reply_words "-h" "--help" "--pick" "-p" "--lenient" "--json" ;;
             "create") _ws_reply_words "-h" "--help" "--git" "--json" ;;
-            "worktree add") _ws_reply_words "-h" "--help" "--repo" "-r" "--base" "-b" "--parent" "-p" "--json" ;;
-            "worktree rm") _ws_reply_words "-h" "--help" "--force" "-f" "--dry-run" "--json" ;;
+            "add-worktree") _ws_reply_words "-h" "--help" "--repo" "-r" "--base" "-b" "--parent" "-p" "--json" ;;
             "rm") _ws_reply_words "-h" "--help" "--recursive" "-r" "--force" "-f" "--dry-run" "--json" ;;
             "mv") _ws_reply_words "-h" "--help" "--dry-run" "--json" ;;
             "status") _ws_reply_words "-h" "--help" "--json" ;;
@@ -154,8 +150,7 @@ _ws() {
         return
     fi
     case "$cmd" in
-        "") if [[ $pos == 0 ]]; then _ws_reply_words "list" "info" "path" "create" "worktree" "rm" "mv" "status" "doctor" "help"; fi ;;
-        "worktree") if [[ $pos == 0 ]]; then _ws_reply_words "add" "rm"; fi ;;
+        "") if [[ $pos == 0 ]]; then _ws_reply_words "list" "info" "path" "create" "add-worktree" "rm" "mv" "status" "doctor" "help"; fi ;;
         "list")
             if [[ $pos == 0 ]]; then _ws_complete_dynamic groups "$lcur"; fi
             ;;
@@ -168,11 +163,8 @@ _ws() {
         "create")
             if [[ $pos == 0 ]]; then _ws_complete_dynamic groups "$lcur"; fi
             ;;
-        "worktree add")
+        "add-worktree")
             if [[ $pos == 0 ]]; then _ws_reply_file "$cur"; fi
-            ;;
-        "worktree rm")
-            if [[ $pos == 0 ]]; then _ws_complete_dynamic targets "$lcur"; fi
             ;;
         "rm")
             if [[ $pos == 0 ]]; then _ws_complete_dynamic targets "$lcur"; fi

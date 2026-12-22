@@ -53,14 +53,7 @@ const HOST_TABLE: &[(&str, HostLeaf)] = &[
         },
     ),
     (
-        "worktree add",
-        HostLeaf {
-            nu_return: "record",
-            shell_owned: false,
-        },
-    ),
-    (
-        "worktree rm",
+        "add-worktree",
         HostLeaf {
             nu_return: "record",
             shell_owned: false,
@@ -138,7 +131,8 @@ fn path_starts_with(path: &[String], prefix: &[&str]) -> bool {
     path.len() >= prefix.len() && path[..prefix.len()].iter().zip(prefix).all(|(a, b)| a == b)
 }
 
-/// Tree prefixes that are groups, not leaves (`worktree`),
+/// Tree prefixes that are groups, not leaves (none in the
+/// current tree; the machinery is generic over the tree),
 /// in first-appearance order.
 fn tree_groups(tree: &TreeSpec) -> Vec<Vec<String>> {
     let leaves = visible_leaves(tree);
@@ -216,8 +210,8 @@ fn completion_suffix(completion: Option<&str>) -> String {
 /// duplicating flags. Nu-excluded arguments (transport-only flags)
 /// are absent from the wrappers.
 ///
-/// Group commands (`worktree`) exist because Nushell has
-/// no implicit group nodes: a bare `ws worktree` otherwise falls
+/// Group commands exist because Nushell has
+/// no implicit group nodes: a bare `ws <group>` otherwise falls
 /// through to module `main` and dies in the parser as an extra
 /// positional before any `ws` code runs. Accepted divergence: the
 /// binary's bare-group errors are clap-rendered (stderr, exit 2),
@@ -1248,16 +1242,24 @@ mod tests {
         );
     }
 
-    /// The region covers the whole tree, not only handler leaves: every
-    /// group prefix has a command (so bare `ws child` parses in
-    /// Nushell instead of falling through to `main`).
+    /// The current tree is flat (no group prefixes), so the region
+    /// carries handler leaves only: no group stub commands.
     #[test]
-    fn generated_region_covers_groups() {
+    fn generated_region_has_no_group_stubs() {
         let tree = test_tree();
         let region = mod_nu_region(&tree);
-        for needle in ["export def worktree [] {", "usage: ws worktree add|rm ..."] {
-            assert!(region.contains(needle), "region missing {needle:?}");
-        }
+        assert!(
+            region.contains("export def add-worktree"),
+            "region missing add-worktree leaf"
+        );
+        assert!(
+            !region.contains("export def worktree []"),
+            "unexpected group stub"
+        );
+        assert!(
+            !region.contains("usage: ws worktree"),
+            "unexpected group usage stub"
+        );
     }
 
     fn assert_file_fresh(path: &str, generated: &str) {
@@ -1303,7 +1305,7 @@ mod tests {
         assert!(!zsh_completions(&tree).contains("'complete'"));
         assert!(
             fish_completions(&tree)
-                .contains("-a 'list info path create worktree rm mv status doctor help'"),
+                .contains("-a 'list info path create add-worktree rm mv status doctor help'"),
             "fish root candidates exclude hidden complete"
         );
         // Advisor regression cases: bash Readline inserts after `=`, so the
@@ -1355,16 +1357,20 @@ mod tests {
     fn completions_offer_global_json() {
         let tree = test_tree();
         // `--json` is a global root flag on the CLI, so completions
-        // offer it at the root, on group prefixes, and on every
-        // leaf — `path` included (accepted and ignored there).
+        // offer it at the root and on every leaf — `path` included
+        // (accepted and ignored there).
         let bash = bash_completions(&tree);
         assert!(
             bash.contains("_ws_reply_words \"-h\" \"--help\" \"-V\" \"--version\" \"--json\""),
             "bash root offers --json"
         );
+        let aw_at = bash
+            .find("\"add-worktree\") _ws_reply_words")
+            .expect("add-worktree flag candidates");
+        let aw_line = &bash[aw_at..bash[aw_at..].find(";;").unwrap() + aw_at];
         assert!(
-            bash.contains("\"worktree\") _ws_reply_words \"-h\" \"--help\" \"--json\""),
-            "bash group prefix offers --json"
+            aw_line.contains("--json"),
+            "bash add-worktree leaf offers --json"
         );
         let path_at = bash
             .find("\"path\") _ws_reply_words")
@@ -1377,9 +1383,13 @@ mod tests {
             zsh.contains("'--json[Emit one JSON value on stdout]'"),
             "zsh offers --json"
         );
+        let aw_at = zsh
+            .find("\"add-worktree\") _values 'flag'")
+            .expect("zsh add-worktree flag candidates");
+        let aw_line = &zsh[aw_at..zsh[aw_at..].find(";;").unwrap() + aw_at];
         assert!(
-            zsh.contains("\"worktree\") _values 'flag' '-h' '--help[Show help]' '--json"),
-            "zsh group prefix offers --json"
+            aw_line.contains("--json"),
+            "zsh add-worktree leaf offers --json"
         );
         let path_at = zsh
             .find("\"path\") _values 'flag'")

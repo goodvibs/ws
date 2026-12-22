@@ -89,8 +89,7 @@ end
 complete -c ws -s h -l help -d 'Show help' -f
 complete -c ws -l json -d 'Emit one JSON value on stdout' -f
 complete -c ws -n '__fish_use_subcommand' -s V -l version -d 'Print version' -f
-complete -c ws -n '__fish_use_subcommand' -a 'list info path create worktree rm mv status doctor help' -f
-complete -c ws -n '_ws_exact_path worktree' -a 'add rm' -f
+complete -c ws -n '__fish_use_subcommand' -a 'list info path create add-worktree rm mv status doctor help' -f
 complete -c ws -n '_ws_first_positional list -- --kind -k' -a '(ws complete groups)' -f
 complete -c ws -n '_ws_at_path list' -f
 complete -c ws -n '_ws_at_path list' -l kind -s k -d 'Filter by kind (default, repo, worktree)' -r -f -a '(ws complete kinds)'
@@ -103,13 +102,9 @@ complete -c ws -n '_ws_at_path path' -l lenient -d 'Resolve allowing a missing t
 complete -c ws -n '_ws_first_positional create --' -a '(ws complete groups)' -f
 complete -c ws -n '_ws_at_path create' -f
 complete -c ws -n '_ws_at_path create' -l git -d 'Initialize a git repository' -f
-complete -c ws -n '_ws_at_path worktree add' -l repo -s r -d 'Source repository (group:name)' -r -f -a '(ws complete targets)'
-complete -c ws -n '_ws_at_path worktree add' -l base -s b -d 'Base ref for new branches' -r
-complete -c ws -n '_ws_at_path worktree add' -l parent -s p -d 'Parent workspace (group:name) to place the worktree inside as a contained child' -r -f -a '(ws complete targets)'
-complete -c ws -n '_ws_first_positional worktree rm --' -a '(ws complete targets)' -f
-complete -c ws -n '_ws_at_path worktree rm' -f
-complete -c ws -n '_ws_at_path worktree rm' -l force -s f -d 'Remove even with uncommitted changes' -f
-complete -c ws -n '_ws_at_path worktree rm' -l dry-run -d 'Preview the removal without mutating anything' -f
+complete -c ws -n '_ws_at_path add-worktree' -l repo -s r -d 'Source repository (group:name)' -r -f -a '(ws complete targets)'
+complete -c ws -n '_ws_at_path add-worktree' -l base -s b -d 'Base ref for new branches' -r
+complete -c ws -n '_ws_at_path add-worktree' -l parent -s p -d 'Parent workspace (group:name) to place the worktree inside as a contained child' -r -f -a '(ws complete targets)'
 complete -c ws -n '_ws_first_positional rm --' -a '(ws complete targets)' -f
 complete -c ws -n '_ws_at_path rm' -f
 complete -c ws -n '_ws_at_path rm' -l recursive -s r -d 'Remove contained children before the workspace' -f

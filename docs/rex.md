@@ -6,7 +6,7 @@ Optional integration, no Nu runtime. The Lua plugin is **stateless**: it persist
 
 The palette (and `rex do`) dispatches registered Rex actions with structured arguments. The plugin is pure Lua with no Rust surface; it execs an installed `ws` binary (`--json`). Lua owns native pickers, layout callbacks and live Rex RPCs, and calls ordinary `ws` operations for workspace data/mutations. There is no helper binary, registry, or coordinator; neither side re-enters the other. No shell interpolation of paths/prompts. Targets are qualified `group:name` spellings, never paths, so resolution never depends on the Rex server cwd (or any other cwd).
 
-Everything session-shaped (`open`, worktree create, picker) is a Lua action invoked via `rex do`; the CLI it drives is ordinary `ws` (`path`, `list`, `create`, `worktree add`).
+Everything session-shaped (`open`, worktree create, picker) is a Lua action invoked via `rex do`; the CLI it drives is ordinary `ws` (`path`, `list`, `create`, `add-worktree`).
 
 - `workspace_session_open` (`path`, `agent_model/mode/prompt`): resolve the canonical workspace path via `ws path`, build the layout payload, issue exactly one `session.create`, select the new session when interactive. Always creates. Sessions are not tracked by workspace, so there is no selecting by ID through this plugin — use Rex's native session UI to switch. Unknown action arguments and unknown `M.open` options are rejected before any `ws` call or RPC.
 - `workspace_session_picker`: list workspaces via `ws list`, pick one (item IDs are qualified `group:name` targets), then open — which creates a new session. Picker cancellation creates nothing. Detail text is group/kind/children only; there is no "already open" indicator.
@@ -51,7 +51,7 @@ Invariants the suites pin:
 
 - The smoke's sandbox setup symlinks the module beside its entry file (the `install.sh --rex` install path) under a `PATH` that excludes the build dir, finding `ws` via `$WS_BIN`.
 - Opening the same workspace twice plus a second workspace yields three distinct session IDs and no registry file under the state home; after a server restart a previously opened workspace still gets a fresh session.
-- A custom layout throwing after a successful worktree add leaves the worktree with session-only retry guidance and no session; a lost creation ack issues exactly one create RPC with "may have been created" guidance pointing at `rex ls --short=false`.
+- A custom layout throwing after a successful add-worktree leaves the worktree with session-only retry guidance and no session; a lost creation ack issues exactly one create RPC with "may have been created" guidance pointing at `rex ls --short=false`.
 - Plain `ws rm` on a workspace with open sessions removes the directory and leaves every session live.
 
 Run the end-to-end workflows with no Nu runtime on the product PATH (the GUI-PATH case `WS_BIN`/`ws_bin` exists for). Test drivers may use Nu independently.

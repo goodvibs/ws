@@ -84,7 +84,7 @@ def exercise [--restored] {
         assert not ($proj | path exists)
         assert equal (ids) $before
         # Arg-driven worktree create: exercises the real
-        # `ws worktree add` flag spellings through Lua (the mocked
+        # `ws add-worktree` flag spellings through Lua (the mocked
         # harness only pins argv shape; list/create flag drift is
         # accepted risk on stable spellings).
         let wt = (action worktree_session_create $"repo=work:repo" "branch=feat/smoke")

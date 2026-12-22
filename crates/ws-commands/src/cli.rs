@@ -29,11 +29,8 @@ pub enum Cmd {
     Path(crate::args::PathArgs),
     #[command(name = "create", about = "Create a new workspace directory")]
     Create(crate::args::CreateArgs),
-    #[command(name = "worktree", about = "Manage git worktrees")]
-    Worktree {
-        #[command(subcommand)]
-        cmd: WorktreeCmd,
-    },
+    #[command(name = "add-worktree", about = "Create a linked git worktree")]
+    AddWorktree(crate::args::WorktreeAddArgs),
     #[command(
         name = "rm",
         about = "Remove a workspace with child and repository guardrails",
@@ -62,12 +59,4 @@ pub enum Cmd {
         hide = true
     )]
     Complete(crate::args::CompleteArgs),
-}
-
-#[derive(Debug, PartialEq, clap::Subcommand)]
-pub enum WorktreeCmd {
-    #[command(name = "add", about = "Create a linked git worktree")]
-    Add(crate::args::WorktreeAddArgs),
-    #[command(name = "rm", about = "Remove a linked git worktree (branch kept)")]
-    Rm(crate::args::WorktreeRmArgs),
 }

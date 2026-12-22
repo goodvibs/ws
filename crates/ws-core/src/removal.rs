@@ -1,4 +1,4 @@
-//! Removal: one planner/executor for `rm` and `worktree rm`,
+//! Removal: the planner/executor for `rm`,
 //! structured in strata:
 //! - *Plan* — expansion, authorization, and observation: ephemeral
 //!   replanning from current disk state on every invocation (there
@@ -18,7 +18,7 @@ use crate::error::{ErrorCode, WsError, WsResult};
 use crate::git;
 use crate::manifest::{self, ChildEntry};
 use crate::paths;
-use crate::requests::{RmRequest, WorktreeRmRequest};
+use crate::requests::RmRequest;
 use crate::types::{Effect, EffectKind, Kind, Preview, RemovalOutcome, RemovalResult};
 use std::path::{Path, PathBuf};
 
@@ -498,7 +498,6 @@ fn build_rm_plan(
     target: &str,
     recursive: bool,
     force: bool,
-    worktree_only: bool,
 ) -> WsResult<Plan> {
     let sel = match select_target(ctx, cfg, target, true) {
         Ok(sel) => sel,
@@ -512,12 +511,6 @@ fn build_rm_plan(
         Err(e) => return Err(e),
     };
     let root_key = removal_key(sel.entry.as_path())?;
-    if worktree_only && paths::is_symlink_entry(&root_key) {
-        return Err(WsError::protected(format!(
-            "refusing worktree removal through a symlink; use the real path: ({})",
-            root_key.display()
-        )));
-    }
     if !paths::entry_exists(&root_key)? {
         return Err(WsError::not_found(format!(
             "workspace directory does not exist: ({})",
@@ -531,12 +524,6 @@ fn build_rm_plan(
         .find(|n| n.path == root_key)
         .map(|n| n.kind)
         .unwrap_or(Kind::Default);
-    if worktree_only && root_kind != Kind::Worktree {
-        return Err(WsError::git_refused(format!(
-            "refusing to remove (not a linked git worktree): ({})",
-            root_key.display()
-        )));
-    }
     let order = order_nodes(&mut nodes, force)?;
     let ordered: Vec<Node> = order.iter().map(|&i| nodes[i].clone()).collect();
     // Auto-detach: a target registered in an ancestor manifest is
@@ -1425,26 +1412,7 @@ pub fn remove_workspace(ctx: &Context, args: &RmRequest) -> WsResult<RemovalOutc
     };
     let cfg = load_config(ctx)?;
     let target = target.to_string();
-    let build = || build_rm_plan(ctx, &cfg, &target, args.recursive, args.force, false);
-    match run_plan(ctx, args.dry_run, args.force, build)? {
-        RanPlan::Preview(plan) => Ok(RemovalOutcome::Preview(preview_of(&plan))),
-        RanPlan::Done(plan, effects) => {
-            let (removed_children, detached_children) = summaries(&plan, &effects);
-            Ok(RemovalOutcome::Done(RemovalResult {
-                path: plan.root_key.to_string_lossy().into_owned(),
-                kind: plan.root_kind,
-                removed: !plan.nodes.is_empty(),
-                removed_children,
-                detached_children,
-                effects,
-            }))
-        }
-    }
-}
-
-pub fn worktree_remove(ctx: &Context, args: &WorktreeRmRequest) -> WsResult<RemovalOutcome> {
-    let cfg = load_config(ctx)?;
-    let build = || build_rm_plan(ctx, &cfg, &args.target, false, args.force, true);
+    let build = || build_rm_plan(ctx, &cfg, &target, args.recursive, args.force);
     match run_plan(ctx, args.dry_run, args.force, build)? {
         RanPlan::Preview(plan) => Ok(RemovalOutcome::Preview(preview_of(&plan))),
         RanPlan::Done(plan, effects) => {

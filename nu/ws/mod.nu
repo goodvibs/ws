@@ -9,7 +9,7 @@
 #
 # Shell-owned extras live here: `main`/`help` entry points, `cd`, scoped
 # `exec`, and the interactive picker behind `path --pick`. Group
-# commands (`worktree`) are generated from the command tree
+# commands are generated from the command tree
 # like every leaf.
 
 use complete.nu [complete-targets complete-groups complete-kinds]
@@ -113,21 +113,13 @@ export def create [
     ws-core-create $target --git=$git
 }
 # Create a linked git worktree
-export def "worktree add" [
+export def add-worktree [
     branch: string                          # Branch name to check out or create
     --repo (-r): string@complete-targets    # Source repository (group:name)
     --base (-b): string                     # Base ref for new branches
     --parent (-p): string@complete-targets  # Parent workspace (group:name) to place the worktree inside as a contained child
 ]: nothing -> record {
-    ws-core-worktree-add $branch --repo=$repo --base=$base --parent=$parent
-}
-# Remove a linked git worktree (branch kept)
-export def "worktree rm" [
-    target: string@complete-targets  # Worktree target (group:name)
-    --force (-f)                     # Remove even with uncommitted changes
-    --dry-run                        # Preview the removal without mutating anything
-]: nothing -> record {
-    ws-core-worktree-rm $target --force=$force --dry-run=$dry_run
+    ws-core-add-worktree $branch --repo=$repo --base=$base --parent=$parent
 }
 # Remove a workspace with child and repository guardrails
 export def rm [
@@ -156,10 +148,6 @@ export def status [
 export def doctor []: nothing -> list<record> {
     ws-core-doctor
 }
-# `ws worktree` subcommands: worktree add, worktree rm.
-export def worktree [] {
-    error make {msg: "usage: ws worktree add|rm ...", code: "usage"}
-}
 # GENERATED-END
 
 # Show module help, or the ws version with --version.
@@ -173,7 +161,7 @@ export def main [
 }
 
 # Show module help, or native Nushell help for a command/group topic
-# (`ws help`, `ws help worktree add`, ...), mirroring the
+# (`ws help`, `ws help add-worktree`, ...), mirroring the
 # standalone CLI's `help` command for this shell's actual surface —
 # including Nu-only commands (`cd`, `exec`) and excluding CLI-only
 # flags (`--json`) the Nu wrappers do not accept. Bare `ws help` is

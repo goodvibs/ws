@@ -783,7 +783,7 @@ pub fn register_child(
 }
 
 /// Register a canonical target as a contained child of the
-/// snapshot's parent (the final step of worktree add) against the
+/// snapshot's parent (the final step of add-worktree) against the
 /// caller's verified snapshot. An existing registration keeps its
 /// stored spelling.
 pub fn register_contained_child(

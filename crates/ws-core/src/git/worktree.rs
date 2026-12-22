@@ -1,5 +1,5 @@
 //! Worktree and branch operations: registration listing, branch
-//! create/delete, worktree add/remove, and branch tracking-config
+//! create/delete, worktree creation/removal, and branch tracking-config
 //! snapshots.
 
 use crate::context::Context;

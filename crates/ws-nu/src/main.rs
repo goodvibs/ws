@@ -298,18 +298,19 @@ mod parity_tests {
             &["create", "work:new-ws", "--git"],
         );
         agree(
-            "worktree-add",
+            "add-worktree",
             &[s("feat")],
             &[("repo", s("r1")), ("base", s("main")), ("parent", s("p1"))],
             &[
-                "worktree", "add", "feat", "--repo", "r1", "--base", "main", "--parent", "p1",
+                "add-worktree",
+                "feat",
+                "--repo",
+                "r1",
+                "--base",
+                "main",
+                "--parent",
+                "p1",
             ],
-        );
-        agree(
-            "worktree-rm",
-            &[s("wt1")],
-            &[("force", b(true))],
-            &["worktree", "rm", "wt1", "-f"],
         );
         agree(
             "rm",
@@ -362,8 +363,8 @@ mod parity_tests {
         // Missing required positional (`create` target).
         let msg = expect_parse_err("create", &[], &[]);
         assert!(msg.contains("GROUP:NAME"), "{msg}");
-        // `worktree add` requires `--repo` (no cwd default).
-        let msg = expect_parse_err("worktree-add", &[s("feat")], &[]);
+        // `add-worktree` requires `--repo` (no cwd default).
+        let msg = expect_parse_err("add-worktree", &[s("feat")], &[]);
         assert!(msg.contains("--repo"), "{msg}");
         // Extra positionals cannot even be reconstructed.
         let err = reconstruct("info", &[s("a"), s("b")], &[]).unwrap_err();

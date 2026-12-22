@@ -17,13 +17,13 @@ use ws_core::error::{ErrorCode, WsError, WsResult};
 
 use ws_core::requests::{
     CompleteRequest, CreateRequest, ListRequest, MoveRequest, RmRequest, TargetRequest,
-    WorktreeAddRequest, WorktreePlacement, WorktreeRmRequest,
+    WorktreeAddRequest, WorktreePlacement,
 };
 
 use crate::diagnostic::Diagnostic;
 use crate::Outcome;
 
-pub use crate::cli::{Cli, Cmd, WorktreeCmd};
+pub use crate::cli::{Cli, Cmd};
 
 /// The outcome of parsing one argv: rendered help text (front door
 /// prints it to stdout, exit 0), a version request (front door
@@ -178,28 +178,18 @@ pub fn execute(ctx: &Context, cmd: Cmd) -> WsResult<Outcome> {
                 git: args.git,
             },
         )?)),
-        Cmd::Worktree { cmd } => match cmd {
-            WorktreeCmd::Add(args) => Ok(Outcome::Workspace(ws_core::worktree::worktree_add(
-                ctx,
-                &WorktreeAddRequest {
-                    branch: args.branch,
-                    repo: args.repo,
-                    base: args.base,
-                    placement: match args.parent {
-                        Some(p) => WorktreePlacement::Parent(p),
-                        None => WorktreePlacement::Default,
-                    },
+        Cmd::AddWorktree(args) => Ok(Outcome::Workspace(ws_core::worktree::worktree_add(
+            ctx,
+            &WorktreeAddRequest {
+                branch: args.branch,
+                repo: args.repo,
+                base: args.base,
+                placement: match args.parent {
+                    Some(p) => WorktreePlacement::Parent(p),
+                    None => WorktreePlacement::Default,
                 },
-            )?)),
-            WorktreeCmd::Rm(args) => Ok(Outcome::Removal(ws_core::removal::worktree_remove(
-                ctx,
-                &WorktreeRmRequest {
-                    target: args.target,
-                    force: args.force,
-                    dry_run: args.dry_run,
-                },
-            )?)),
-        },
+            },
+        )?)),
         Cmd::Rm(args) => Ok(Outcome::Removal(ws_core::removal::remove_workspace(
             ctx,
             &RmRequest {
@@ -249,7 +239,7 @@ mod tests {
             Ok(CliParse::Help(_))
         ));
         assert!(matches!(
-            parse(&argv(&["help", "worktree", "add"])),
+            parse(&argv(&["help", "add-worktree"])),
             Ok(CliParse::Help(_))
         ));
         assert!(matches!(
@@ -258,18 +248,16 @@ mod tests {
         ));
         assert!(matches!(parse(&argv(&["-V"])), Ok(CliParse::Version)));
 
-        // Bare root and bare group are failures (stderr, exit 2 at
-        // the front door), with the clean fixed JSON message.
-        for parts in [&[] as &[&str], &["worktree"] as &[&str]] {
-            let failure = parse(&argv(parts)).err().expect("bare invocation fails");
-            assert!(!failure.json);
-            assert_eq!(failure.diagnostic.code, ErrorCode::Usage);
-            assert_eq!(failure.diagnostic.message, "missing required subcommand");
-            assert!(failure.diagnostic.to_value()["message"]
-                .as_str()
-                .expect("message text")
-                .starts_with("missing required subcommand"));
-        }
+        // Bare root is a failure (stderr, exit 2 at the front
+        // door), with the clean fixed JSON message.
+        let failure = parse(&argv(&[])).err().expect("bare invocation fails");
+        assert!(!failure.json);
+        assert_eq!(failure.diagnostic.code, ErrorCode::Usage);
+        assert_eq!(failure.diagnostic.message, "missing required subcommand");
+        assert!(failure.diagnostic.to_value()["message"]
+            .as_str()
+            .expect("message text")
+            .starts_with("missing required subcommand"));
 
         // Unknown flag with --json: JSON diagnostic, clap wording.
         let failure = parse(&argv(&["list", "--bogus", "--json"]))
@@ -299,7 +287,7 @@ mod tests {
             &["--json", "list"] as &[&str],
             &["list", "--json"] as &[&str],
             &["path", "--json"] as &[&str],
-            &["worktree", "--json", "add", "feat", "--repo", "work:api"] as &[&str],
+            &["add-worktree", "--json", "feat", "--repo", "work:api"] as &[&str],
         ] {
             match parse(&argv(parts)) {
                 Ok(CliParse::Run { json, .. }) => assert!(json, "{parts:?}"),

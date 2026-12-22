@@ -75,7 +75,7 @@ pub fn is_inside_work_tree(ctx: &Context, dir: &Path) -> bool {
 
 /// The main checkout directory for any checkout inside the repository.
 /// Add-source resolution only: it answers "which main checkout does
-/// this source belong to" for `worktree add`. It does not prove
+/// this source belong to" for `add-worktree`. It does not prove
 /// removal membership — that is [`inspect_checkout`]'s question.
 pub fn resolve_main_repo(ctx: &Context, repo_dir: &Path) -> WsResult<PathBuf> {
     if !is_inside_work_tree(ctx, repo_dir) {

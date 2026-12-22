@@ -64,7 +64,7 @@ def main [] {
         ^git -C $repo add . | complete | ignore
         ^git -C $repo commit -qm init | complete | ignore
 
-        let wt = (ws worktree add feat/x --repo 'g:src' --parent 'g:task')
+        let wt = (ws add-worktree feat/x --repo 'g:src' --parent 'g:task')
         assert equal $wt.kind worktree
         assert equal (open --raw ($wt.path | path join .env) | str trim) secret
         let children = (ws info 'g:task' | get children)
@@ -156,12 +156,9 @@ def main [] {
         assert (not ($bare | str contains 'USAGE:'))
         with-env {PATH: ($env.PATH | prepend $debug_bin | uniq)} {
             assert equal (ws --version) (^ws --version | str trim)
-            # Bare groups exist as commands (generated from the tree):
-            # usage errors with the binary's message and code, not
-            # parser extra-positional fall-through to `main`.
-            # (`ws child` cannot even be parsed here anymore: the
-            # generated command is gone, so Nu rejects the call.)
-            rejects 'usage: ws worktree add|rm ...' { ws worktree }
+            # (`ws child` / `ws worktree` cannot even be parsed here
+            # anymore: those generated commands are gone, so Nu
+            # rejects the calls at parse time.)
             # `ws help [topic]` mirrors the binary's help command, but
             # rendered natively for this shell's surface: no `--json`
             # (a CLI-only flag), and Nu-only `cd` resolves.
@@ -169,12 +166,10 @@ def main [] {
             assert (not ((ws help list) | str contains '--json'))
             assert ((ws help cd) | str contains 'cd')
             rejects 'unknown help topic: bogus' { ws help bogus }
-            # The original regression, automated: group `--help`
-            # parses and lists subcommands (typed leaves capture
-            # their help text via `any`).
-            assert ((ws worktree --help) | str contains 'worktree add')
-            let worktree_add_help: any = (ws worktree add --help)
-            assert ($worktree_add_help | str contains '--repo')
+            # Leaf `--help` parses and lists flags (typed leaves
+            # capture their help text via `any`).
+            let add_worktree_help: any = (ws add-worktree --help)
+            assert ($add_worktree_help | str contains '--repo')
         }
     }
     print 'rust interfaces: ok'

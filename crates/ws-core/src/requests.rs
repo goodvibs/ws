@@ -39,7 +39,7 @@ pub struct CreateRequest {
     pub git: bool,
 }
 
-/// Where `worktree add` places the new worktree. The transport
+/// Where `add-worktree` places the new worktree. The transport
 /// `--parent` flag selects the contained placement; there is no
 /// free-form destination path.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -58,13 +58,6 @@ pub struct WorktreeAddRequest {
     pub repo: String,
     pub base: Option<String>,
     pub placement: WorktreePlacement,
-}
-
-#[derive(Debug, Clone, PartialEq, Default)]
-pub struct WorktreeRmRequest {
-    pub target: String,
-    pub force: bool,
-    pub dry_run: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]

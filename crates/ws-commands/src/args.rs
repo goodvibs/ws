@@ -100,16 +100,6 @@ pub struct WorktreeAddArgs {
 }
 
 #[derive(Debug, Clone, PartialEq, clap::Args)]
-pub struct WorktreeRmArgs {
-    #[arg(help = "Worktree target (group:name)")]
-    pub target: String,
-    #[arg(long, short = 'f', help = "Remove even with uncommitted changes")]
-    pub force: bool,
-    #[arg(long, help = "Preview the removal without mutating anything")]
-    pub dry_run: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, clap::Args)]
 pub struct RmArgs {
     #[arg(help = "Workspace target (required; name it explicitly)")]
     pub target: Option<String>,
@@ -221,12 +211,12 @@ mod tests {
         );
     }
 
-    /// `worktree add` requires `--repo`: there is no cwd default,
-    /// so a bare `worktree add <branch>` is a parse failure naming
+    /// `add-worktree` requires `--repo`: there is no cwd default,
+    /// so a bare `add-worktree <branch>` is a parse failure naming
     /// the missing flag on both front doors.
     #[test]
     fn worktree_add_requires_repo() {
-        let failure = clap_err(&["worktree", "add", "feat"]);
+        let failure = clap_err(&["add-worktree", "feat"]);
         assert!(
             failure.rendered.contains("--repo"),
             "{:?}",
@@ -234,17 +224,14 @@ mod tests {
         );
         assert!(matches!(
             clap_cmd(&[
-                "worktree",
-                "add",
+                "add-worktree",
                 "feat",
                 "--repo",
                 "work:api",
                 "--parent",
                 "work:task"
             ]),
-            crate::cli_parse::Cmd::Worktree {
-                cmd: crate::cli_parse::WorktreeCmd::Add(_)
-            }
+            crate::cli_parse::Cmd::AddWorktree(_)
         ));
     }
 

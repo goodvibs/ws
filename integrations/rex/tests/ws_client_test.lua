@@ -602,8 +602,8 @@ state.ws_queue = {
 local wt = M.create_worktree(nil, "g:api", "feat/x", nil, nil, nil, OPTS)
 check(wt.session_id == "s-auto-1" and wt.path == "/wt1", "create_worktree opens the new worktree")
 check(
-  argv_eq(state.ws_calls[1], { "/fake/ws", "worktree", "add", "feat/x", "--repo", "g:api", "--json" }),
-  "worktree add argv assembled with --json last"
+  argv_eq(state.ws_calls[1], { "/fake/ws", "add-worktree", "feat/x", "--repo", "g:api", "--json" }),
+  "add-worktree argv assembled with --json last"
 )
 
 reset()

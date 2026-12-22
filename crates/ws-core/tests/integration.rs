@@ -11,7 +11,6 @@ use ws_core::error::{WsError, WsResult};
 use ws_core::requests::{
     CreateRequest as CreateArgs, ListRequest as ListArgs, MoveRequest as MoveArgs,
     RmRequest as RmArgs, TargetRequest, WorktreeAddRequest as WorktreeAddArgs, WorktreePlacement,
-    WorktreeRmRequest as WorktreeRmArgs,
 };
 
 /// The merged target request under the per-operation local names the
@@ -46,7 +45,7 @@ fn create_workspace(ctx: &Context, args: &CreateArgs) -> WsResult<Workspace> {
 /// Fixture-level registration: write `child` into `parent`'s
 /// manifest directly (there is no `child add` operation anymore;
 /// registration happens via nested `create`, `mv`, or
-/// `worktree add --parent`).
+/// `add-worktree --parent`).
 fn register_child(fx: &Fixture, parent: &Path, child: &Path) {
     let guard = ws_core::locking::acquire_writer(&fx.ctx).unwrap();
     let leaf = child.file_name().unwrap().to_string_lossy().to_string();
@@ -72,10 +71,6 @@ fn doctor(ctx: &Context) -> Vec<Check> {
 
 fn remove_workspace(ctx: &Context, args: &RmArgs) -> WsResult<RemovalOutcome> {
     ws_core::removal::remove_workspace(ctx, args)
-}
-
-fn worktree_remove(ctx: &Context, args: &WorktreeRmArgs) -> WsResult<RemovalOutcome> {
-    ws_core::removal::worktree_remove(ctx, args)
 }
 
 fn worktree_add(ctx: &Context, args: &WorktreeAddArgs) -> WsResult<Workspace> {
@@ -886,12 +881,13 @@ fn removal_requires_recursive_and_preview_orders_children_first() {
 fn removal_retry_replans_replacement_at_contained_path() {
     let fx = Fixture::new();
     let (repo, parent, wt) = make_task_with_contained_worktree(&fx);
-    // Remove only the child worktree via worktree rm, then recreate a plain
+    // Remove only the child worktree via rm, then recreate a plain
     // directory at the contained path (simulating a recreated replacement).
-    worktree_remove(
+    remove_workspace(
         &fx.ctx,
-        &WorktreeRmArgs {
-            target: fx.q(&wt),
+        &RmArgs {
+            target: Some(fx.q(&wt)),
+            recursive: false,
             force: false,
             dry_run: false,
         },
@@ -1005,10 +1001,11 @@ fn dirty_worktree_needs_force_and_branch_survives() {
     let fx = Fixture::new();
     let (repo, _parent, wt) = make_task_with_contained_worktree(&fx);
     std::fs::write(wt.join("file.txt"), "dirty\n").unwrap();
-    let e = worktree_remove(
+    let e = remove_workspace(
         &fx.ctx,
-        &WorktreeRmArgs {
-            target: fx.q(&wt),
+        &RmArgs {
+            target: Some(fx.q(&wt)),
+            recursive: false,
             force: false,
             dry_run: false,
         },
@@ -1016,10 +1013,11 @@ fn dirty_worktree_needs_force_and_branch_survives() {
     .unwrap_err();
     assert_eq!(e.code.as_str(), "git_refused");
     assert!(wt.exists());
-    worktree_remove(
+    remove_workspace(
         &fx.ctx,
-        &WorktreeRmArgs {
-            target: fx.q(&wt),
+        &RmArgs {
+            target: Some(fx.q(&wt)),
+            recursive: false,
             force: true,
             dry_run: false,
         },
@@ -2222,15 +2220,16 @@ fn rm_registered_external_symlink_child_never_touches_target() {
 }
 
 #[test]
-fn worktree_rm_auto_detaches_contained() {
+fn rm_worktree_auto_detaches_contained() {
     let fx = Fixture::new();
     let (repo, parent, wt) = make_task_with_contained_worktree(&fx);
     assert!(fx.manifest_text(&parent).contains("api"));
 
-    let out = worktree_remove(
+    let out = remove_workspace(
         &fx.ctx,
-        &WorktreeRmArgs {
-            target: fx.q(&wt),
+        &RmArgs {
+            target: Some(fx.q(&wt)),
+            recursive: false,
             force: false,
             dry_run: false,
         },

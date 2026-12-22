@@ -1,4 +1,4 @@
-//! `worktree add`: validate, reserve missing directories, create branch if
+//! `add-worktree`: validate, reserve missing directories, create branch if
 //! needed, register/checkout via Git, copy includes, and publish the owned
 //! child registration last. Every acquired resource is recorded with its
 //! ownership evidence in an [`AcquisitionLedger`] at acquisition time;
@@ -99,7 +99,7 @@ enum CheckoutState {
     Confirmed,
 }
 
-/// Everything one `worktree add` attempt acquired, recorded at the
+/// Everything one `add-worktree` attempt acquired, recorded at the
 /// moment of acquisition with its ownership evidence. Compensation
 /// is centralized in [`AcquisitionLedger::compensate`]: a single
 /// dependency-safe teardown (reconcile publication → remove our

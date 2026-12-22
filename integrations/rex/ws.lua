@@ -24,7 +24,7 @@ local WS_COMMANDS = {
   path = { "path" },
   complete = { "complete" },
   create = { "create" },
-  worktree_add = { "worktree", "add" },
+  worktree_add = { "add-worktree" },
   mv = { "mv" },
 }
 
@@ -620,7 +620,7 @@ function M.create_worktree(ctx, repo, branch, base, parent, agent_opts, setup_op
 
   local created = run_ws_json(argv, setup_opts)
   if created == nil or created.path == nil then
-    error("ws worktree add did not return a workspace path", 0)
+    error("ws add-worktree did not return a workspace path", 0)
   end
 
   local target = nil
