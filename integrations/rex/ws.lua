@@ -764,12 +764,6 @@ function M.setup(opts)
   }
 
   local bindings = opts.bindings
-  if bindings == nil then
-    bindings = {
-      picker = "ctrl+shift+[KeyP]",
-    }
-  end
-
   if type(bindings) == "table" then
     if bindings.picker then
       rex.bind(bindings.picker, "session_in_picked_workspace")

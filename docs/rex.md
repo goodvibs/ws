@@ -41,6 +41,15 @@ From a checkout, `./install.sh --rex` (opt-in) symlinks `ws.lua` as `ws_rex.lua`
 require("ws_rex").setup({ ws_bin = "/absolute/path/to/ws" })
 ```
 
+No keybindings are bound by default. Bind the picker and/or the new-workspace wizard explicitly via `bindings` in the setup options (`session_in_existing_workspace` has no binding option — invoke it with `rex do`):
+
+```lua
+require("ws_rex").setup({
+  ws_bin = "/absolute/path/to/ws",
+  bindings = { picker = "ctrl+shift+[KeyP]", create = "ctrl+shift+[KeyW]" },
+})
+```
+
 Manually, symlink (or copy) `integrations/rex/ws.lua` to `ws_rex.lua` in the same directory as `init.lua`, add the line above, then run `rex config check` and `rex config reload`. Homebrew users without a checkout: copy `ws.lua` from this repo the same way. Uninstall is deleting the `ws_rex.lua` link/copy and the `require` line. Upgrading a symlinked install is `git pull` + `rex config reload` (a running Rex keeps the Lua it loaded at startup until reload); the checkout must stay in place for a symlink install — copy the file instead if it cannot.
 
 ## Verification

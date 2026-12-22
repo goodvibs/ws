@@ -702,6 +702,17 @@ check(
 )
 check(rpc_count("session.create") == 0, "no-groups create session creates nothing")
 
+reset()
+M.setup(OPTS)
+check(#state.binds == 0, "setup without bindings binds no keys by default")
+
+reset()
+M.setup { ws_bin = "/fake/ws", bindings = { picker = "k1", create = "k2" } }
+check(
+  #state.binds == 2 and state.binds[1] == "session_in_picked_workspace" and state.binds[2] == "session_in_new_workspace",
+  "setup binds picker and create only when configured"
+)
+
 if failures > 0 then
   print(failures .. " check(s) failed")
   os.exit(1)
